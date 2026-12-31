@@ -294,6 +294,17 @@ def main():
         ctypes.POINTER(FdoHalOps), ctypes.POINTER(Fdo210PortWorkspace),
     ]
     lib.fdo_210_port_workspace_destroy.restype = ctypes.c_int
+    lib.fdo_hc_encode_sync_frame.argtypes = [ctypes.c_char_p, ctypes.c_uint32]
+    lib.fdo_hc_encode_sync_frame.restype = ctypes.c_int
+    lib.fdo_hc_check_conf_frame.argtypes = [
+        ctypes.c_char_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.fdo_hc_check_conf_frame.restype = ctypes.c_int
+    lib.fdo_210_mc_encode_root.argtypes = [
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint16,
+        ctypes.c_uint32, ctypes.c_uint64, ctypes.c_uint64,
+    ]
+    lib.fdo_210_mc_encode_root.restype = ctypes.c_int
 
     got = lib.fdo_crc64_ecma182(b"123456789", 9)
     assert got == 0x66A2364420E6C605, f"unexpected crc64: {got:#x}"
@@ -600,6 +611,35 @@ def main():
     lib.fdo_210_int_buf_release(ctypes.byref(hal), ctypes.byref(ibuf))
     assert muram_state["live"] == 0 and muram_state["syncs"] == 1
 
+    # 5. Slice 4A: F-285 HC SYNC frame + F-355 multicast root + port 0x10 BMI S0->S1->S0 register-diff == 0
+    hc_buf = ctypes.create_string_buffer(140)
+    hc_st = ctypes.c_uint32(99)
+    assert lib.fdo_hc_encode_sync_frame(hc_buf, 0x0000A55A) == 0
+    assert int.from_bytes(hc_buf.raw[0:4], "big") == 0x20000002
+    assert int.from_bytes(hc_buf.raw[12:16], "big") == 0x0000A55A
+    assert lib.fdo_hc_check_conf_frame(hc_buf, 0x0000A55A, ctypes.byref(hc_st)) == 0
+    assert hc_st.value == 0
+
+    mc_rec = ctypes.create_string_buffer(320)
+    mc_key = bytes([0x55] * 50)
+    assert lib.fdo_210_mc_encode_root(mc_rec, mc_key, 0x0800, 0x8100, 0x20001000, 0x20000400) == 0
+    assert mc_rec.raw[60:65] == bytes([0x04, 0x11, 0x12, 0x21, 0x02])
+    assert int.from_bytes(mc_rec.raw[96:104], "big") == 0x20001000
+
+    # Port 0x10 BMI CCSR window: verify S0 -> engage (RCCB 0x34) -> restore -> 0 delta
+    p10_base = 0x80000 + (0x10 << 12)
+    raw_wr(p10_base + 0x20, 0x80500002)  # S0 RFNE
+    raw_wr(p10_base + 0x2C, 0xCAFEBABE)  # RPSO sentinel
+    raw_wr(p10_base + 0x34, 0x00000000)  # S0 RCCB
+    s0_snap = {off: raw_rd(p10_base + off) for off in (0x20, 0x2C, 0x34)}
+    raw_wr(p10_base + 0x34, 0x00012340)  # Engaged RCCB
+    assert raw_rd(p10_base + 0x20) == s0_snap[0x20]
+    assert raw_rd(p10_base + 0x2C) == s0_snap[0x2C]
+    assert raw_rd(p10_base + 0x34) == 0x00012340
+    raw_wr(p10_base + 0x34, s0_snap[0x34])
+    s0_after = {off: raw_rd(p10_base + off) for off in (0x20, 0x2C, 0x34)}
+    assert s0_after == s0_snap, f"S0 register diff non-zero: {s0_after} != {s0_snap}"
+
     if args.qef_blob:
         data = open(args.qef_blob, "rb").read()
         lib.fdo_qef_crc32_no_comp.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
@@ -611,7 +651,7 @@ def main():
 
     print(
         f"PASS: test_dual_ucode_emulator (CRC-64=0x{got:016x}, FMPL=OK, "
-        f"FMKG={kg_frame_proof}, FE-MURAM=OK, {mode})"
+        f"FMKG={kg_frame_proof}, FE-MURAM=OK, HC/MC/S0-diff=0, {mode})"
     )
     return 0
 

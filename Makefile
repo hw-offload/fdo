@@ -16,6 +16,7 @@ CORE_SRCS := \
 	core/src/ucode_210/fdo_210_fe_emit.c \
 	core/src/ucode_210/fdo_210_ehash_tbl.c \
 	core/src/ucode_210/fdo_210_ipsec_oh.c \
+	core/src/ucode_210/fdo_210_mc.c \
 	core/src/ucode_210/fdo_210_backend.c \
 	core/src/ucode_106/fdo_106_rx_assist.c \
 	core/src/ucode_106/fdo_106_cc_acl.c \
@@ -30,7 +31,8 @@ UNIT_TESTS := \
 	test_plcr_hw \
 	test_keygen_hw \
 	test_ehash_lifecycle \
-	test_ehash_stress
+	test_ehash_stress \
+	test_ipsec_mc_hc
 
 .PHONY: all check check-freestanding test-unit test-asan test-emulator cocci-check libfdo_core fdo-ctl kmod clean
 

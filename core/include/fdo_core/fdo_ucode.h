@@ -6,6 +6,7 @@
 #include "fdo_abi.h"
 #include "fdo_flow_ir.h"
 #include "fdo_hal.h"
+#include "fdo_hc.h"
 #include "fdo_keygen.h"
 #include "fdo_muram.h"
 
@@ -67,6 +68,7 @@ struct fdo_instance {
 	const struct fdo_ucode_ops *ops;
 	struct fdo_muram_budget     muram;
 	struct fdo_kg_allocator     kg_alloc;
+	struct fdo_hc_state         hc;
 	struct fdo_port_s0_snapshot s0_snap[FDO_MAX_PORTS];
 	bool                        initialized;
 	bool                        experimental_106_hm_cache;
@@ -79,6 +81,7 @@ void fdo_core_teardown(struct fdo_instance *fdo);
 int  fdo_core_port_engage(struct fdo_instance *fdo, uint8_t hw_port_id,
 			  uint32_t family_mask);
 int  fdo_core_port_disengage_s0(struct fdo_instance *fdo, uint8_t hw_port_id);
+int  fdo_core_port_recover(struct fdo_instance *fdo, uint8_t hw_port_id);
 int  fdo_core_flow_add(struct fdo_instance *fdo, const struct fdo_flow_spec *spec,
 		       struct fdo_flow_handle **out_handle);
 int  fdo_core_flow_del(struct fdo_instance *fdo, struct fdo_flow_handle *handle);
@@ -92,6 +95,5 @@ extern const struct fdo_ucode_ops fdo_ucode_106_ops;
 const struct fdo_ucode_ops *fdo_ucode_select_ops(const struct fdo_substrate_info *sub);
 int  fdo_s0_capture_port(struct fdo_instance *fdo, const struct fdo_port_hw_info *pinfo);
 int  fdo_s0_restore_port(struct fdo_instance *fdo, uint8_t hw_port_id);
-int  fdo_hc_sync_barrier(const struct fdo_instance *fdo);
 
 #endif /* FDO_CORE_UCODE_H */

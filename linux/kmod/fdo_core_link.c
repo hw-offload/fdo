@@ -16,6 +16,7 @@
 #include "../../core/src/ucode_210/fdo_210_fe_emit.c"
 #include "../../core/src/ucode_210/fdo_210_ehash_tbl.c"
 #include "../../core/src/ucode_210/fdo_210_ipsec_oh.c"
+#include "../../core/src/ucode_210/fdo_210_mc.c"
 #include "../../core/src/ucode_210/fdo_210_backend.c"
 #include "../../core/src/ucode_106/fdo_106_rx_assist.c"
 #include "../../core/src/ucode_106/fdo_106_cc_acl.c"

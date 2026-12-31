@@ -154,6 +154,17 @@ int fdo_core_port_disengage_s0(struct fdo_instance *fdo, uint8_t hw_port_id)
 	return fdo->ops->port_disengage_s0(fdo, hw_port_id);
 }
 
+int fdo_core_port_recover(struct fdo_instance *fdo, uint8_t hw_port_id)
+{
+	if (!fdo || !fdo->initialized || !fdo->ops)
+		return FDO_ENODEV;
+	if (fdo->ops->port_recover)
+		return fdo->ops->port_recover(fdo, hw_port_id);
+	if (fdo->ops->port_disengage_s0)
+		return fdo->ops->port_disengage_s0(fdo, hw_port_id);
+	return FDO_EOPNOTSUPP;
+}
+
 int fdo_core_flow_add(struct fdo_instance *fdo, const struct fdo_flow_spec *spec,
 		      struct fdo_flow_handle **out_handle)
 {
