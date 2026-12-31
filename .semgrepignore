@@ -1,0 +1,5 @@
+# Exclude kernel patch stacks, legacy vendor reference snapshots, docs, and build outputs.
+linux/substrate/
+freebsd/substrate/
+docs/
+build/

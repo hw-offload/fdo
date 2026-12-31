@@ -55,9 +55,12 @@ jobs:
         with:
           inputs: .github/workflows
 
-      - name: Semgrep CE (LS1046A silicon rules + C + Actions)
+      - name: Semgrep (LS1046A silicon rules + Semgrep Cloud CI)
+        env:
+          SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
         run: |
           mkdir -p build/scan
+          semgrep_img="semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402"
           docker run --rm \
             -v "${PWD}:/src" \
             --workdir /src \
@@ -65,7 +68,7 @@ jobs:
             -e GIT_CONFIG_COUNT=1 \
             -e GIT_CONFIG_KEY_0=safe.directory \
             -e GIT_CONFIG_VALUE_0=/src \
-            semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402 \
+            "${semgrep_img}" \
             semgrep scan \
               --config .semgrep/ls1046a.yaml \
               --config p/c \
@@ -74,6 +77,27 @@ jobs:
               --exclude freebsd/substrate \
               --sarif --output build/scan/semgrep.sarif \
               --error
+          if [[ -n "${SEMGREP_APP_TOKEN}" ]]; then
+            docker run --rm \
+              -v "${PWD}:/src" \
+              --workdir /src \
+              -e SEMGREP_APP_TOKEN \
+              -e GITHUB_ACTIONS \
+              -e GITHUB_REPOSITORY \
+              -e GITHUB_REF \
+              -e GITHUB_SHA \
+              -e GITHUB_SERVER_URL \
+              -e GITHUB_RUN_ID \
+              -e GITHUB_EVENT_NAME \
+              -e GITHUB_BASE_REF \
+              -e GITHUB_HEAD_REF \
+              -e GIT_CONFIG_COUNT=1 \
+              -e GIT_CONFIG_KEY_0=safe.directory \
+              -e GIT_CONFIG_VALUE_0=/src \
+              "${semgrep_img}" \
+              semgrep ci \
+                --sarif --output build/scan/semgrep-ci.sarif
+          fi
 
       - name: Upload Semgrep SARIF
         if: always() && hashFiles('build/scan/semgrep.sarif') != ''
@@ -81,6 +105,13 @@ jobs:
         with:
           sarif_file: build/scan/semgrep.sarif
           category: semgrep
+
+      - name: Upload Semgrep Cloud SARIF
+        if: always() && hashFiles('build/scan/semgrep-ci.sarif') != ''
+        uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
+        with:
+          sarif_file: build/scan/semgrep-ci.sarif
+          category: semgrep-cloud
 
   codeql:
     name: CodeQL (${{ matrix.language }})
