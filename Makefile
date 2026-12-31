@@ -21,7 +21,7 @@ CORE_SRCS := \
 	core/src/ucode_106/fdo_106_hm_cache.c \
 	core/src/ucode_106/fdo_106_backend.c
 
-.PHONY: all check check-freestanding test-unit test-emulator libfdo_core fdo-ctl kmod clean
+.PHONY: all check check-freestanding test-unit test-emulator cocci-check libfdo_core fdo-ctl kmod clean
 
 all: check
 
@@ -53,6 +53,9 @@ test-unit:
 
 test-emulator: build/libfdo_core.so
 	python3 tests/emulator/test_dual_ucode_emulator.py
+
+cocci-check:
+	@scripts/cocci/run-cocci.sh
 
 fdo-ctl:
 	$(MAKE) -C tools/fdo-ctl
