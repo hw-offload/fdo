@@ -1453,7 +1453,7 @@ index 43a4e8d..7aea5ca 100644
 +}
 +EXPORT_SYMBOL_GPL(qman_ceetm_drain_ern);
 diff --git a/drivers/soc/fsl/qbman/qman_ccsr.c b/drivers/soc/fsl/qbman/qman_ccsr.c
-index aa5348f..06a996d 100644
+index aa5348f..69d424d 100644
 --- a/drivers/soc/fsl/qbman/qman_ccsr.c
 +++ b/drivers/soc/fsl/qbman/qman_ccsr.c
 @@ -45,6 +45,9 @@ EXPORT_SYMBOL(qm_channel_caam);
@@ -1500,7 +1500,45 @@ index aa5348f..06a996d 100644
  #endif
  	memunmap(ptr);
  
-@@ -709,6 +715,21 @@ static int qman_resource_init(struct device *dev)
+@@ -492,6 +498,7 @@ static void log_edata_bits(struct device *dev, u32 bit_count)
+ 		dev_warn(dev, "  0x%08x\n", qm_ccsr_in(REG_EDATA(j)));
+ }
+ 
++/* F-363: a hardware drop rule raises one of these per packet. */
+ static void log_additional_error_info(struct device *dev, u32 isr_val,
+ 				      u32 ecsr_val)
+ {
+@@ -506,12 +513,12 @@ static void log_additional_error_info(struct device *dev, u32 isr_val,
+ 
+ 		ecir2_val.info = qm_ccsr_in(REG_ECIR2);
+ 		if (ecsr_val & PORTAL_ECSR_ERR) {
+-			dev_warn(dev, "ErrInt: %s id %d\n",
++			dev_warn_ratelimited(dev, "ErrInt: %s id %d\n",
+ 				 qm_ecir2_is_dcp(&ecir2_val) ? "DCP" : "SWP",
+ 				 qm_ecir2_get_pnum(&ecir2_val));
+ 		}
+ 		if (ecsr_val & (FQID_ECSR_ERR | QM_EIRQ_IECE))
+-			dev_warn(dev, "ErrInt: ecir.fqid 0x%x\n",
++			dev_warn_ratelimited(dev, "ErrInt: ecir.fqid 0x%x\n",
+ 				 qm_ecir_get_fqid(&ecir_val));
+ 
+ 		if (ecsr_val & (QM_EIRQ_SBEI|QM_EIRQ_MBEI)) {
+@@ -525,12 +532,12 @@ static void log_additional_error_info(struct device *dev, u32 isr_val,
+ 		}
+ 	} else {
+ 		if (ecsr_val & PORTAL_ECSR_ERR) {
+-			dev_warn(dev, "ErrInt: %s id %d\n",
++			dev_warn_ratelimited(dev, "ErrInt: %s id %d\n",
+ 				 qm_ecir_is_dcp(&ecir_val) ? "DCP" : "SWP",
+ 				 qm_ecir_get_pnum(&ecir_val));
+ 		}
+ 		if (ecsr_val & FQID_ECSR_ERR)
+-			dev_warn(dev, "ErrInt: ecir.fqid 0x%x\n",
++			dev_warn_ratelimited(dev, "ErrInt: ecir.fqid 0x%x\n",
+ 				 qm_ecir_get_fqid(&ecir_val));
+ 
+ 		if (ecsr_val & (QM_EIRQ_SBEI|QM_EIRQ_MBEI)) {
+@@ -709,6 +716,21 @@ static int qman_resource_init(struct device *dev)
  	return 0;
  }
  
@@ -1522,7 +1560,7 @@ index aa5348f..06a996d 100644
  int qman_is_probed(void)
  {
  	return __qman_probed;
-@@ -738,6 +759,11 @@ static int fsl_qman_probe(struct platform_device *pdev)
+@@ -738,6 +760,11 @@ static int fsl_qman_probe(struct platform_device *pdev)
  
  	__qman_probed = -1;
  
@@ -1534,7 +1572,7 @@ index aa5348f..06a996d 100644
  	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
  	if (!res) {
  		dev_err(dev, "Can't get %pOF property 'IORESOURCE_MEM'\n",
-@@ -876,6 +902,67 @@ static const struct of_device_id fsl_qman_ids[] = {
+@@ -876,6 +903,67 @@ static const struct of_device_id fsl_qman_ids[] = {
  	{}
  };
  

@@ -7719,7 +7719,9 @@ static int fdo_flow_offload_replace(struct net_device *ingress_dev,
 						 * ESP (+ optional 8B NAT-T UDP) encap. For outer
 						 * IPv6 (RFC 8200: no post-SEC frag) or inner
 						 * IPv6 (210.10.1 05 drops oversize instead of
-						 * PTB), also keep LAN MTU <= emtu in SW. */
+						 * PTB), offload only if no packet the LAN
+						 * MAC admits exceeds emtu: it takes 1508 B
+						 * at any smaller port MTU. */
 						const struct net_device *phys_in =
 							is_vlan_dev(bind_dev) ?
 							vlan_dev_real_dev(bind_dev) : bind_dev;
@@ -7732,7 +7734,7 @@ static int fdo_flow_offload_replace(struct net_device *ingress_dev,
 						    log_mtu > max_in_mtu ||
 						    phys_mtu > max_in_mtu ||
 						    ((nh_v6 || is_v6) &&
-						     (log_mtu > emtu || phys_mtu > emtu)) ||
+						     fdo_tnl_rx_max_ip(max(log_mtu, phys_mtu)) > emtu) ||
 						    emtu < FDO_IPSEC_MIN_MTU ||
 						    emtu == 0xffff) {
 							if (true_iif_dev)
@@ -9991,6 +9993,31 @@ static int fdo_tc_egress_walk_fn(struct tcf_proto *tp, void *fh,
 }
 #endif
 
+#ifdef CONFIG_NET_XGRESS
+/*
+ * The filter block of @dev's clsact egress hook. sch_ingress.c sets
+ * mini_Qdisc::block for the ingress hook only, so ask the qdisc. A clsact
+ * qdisc and its blocks go away only under rtnl.
+ */
+static struct tcf_block *fdo_tc_clsact_egress_block(struct net_device *dev)
+{
+	struct netdev_queue *queue = dev_ingress_queue(dev);
+	const struct Qdisc_class_ops *cops;
+	struct Qdisc *sch;
+	unsigned long cl;
+
+	ASSERT_RTNL();
+	sch = queue ? rtnl_dereference(queue->qdisc_sleeping) : NULL;
+	if (!sch || !sch->ops || strcmp(sch->ops->id, "clsact"))
+		return NULL;
+	cops = sch->ops->cl_ops;
+	if (!cops || !cops->find || !cops->tcf_block)
+		return NULL;
+	cl = cops->find(sch, TC_H_MIN_EGRESS);
+	return cl ? cops->tcf_block(sch, cl, NULL) : NULL;
+}
+#endif
+
 static bool fdo_tc_qdisc_is_soft(struct net_device *dev)
 {
 	struct Qdisc *q;
@@ -10007,17 +10034,17 @@ static bool fdo_tc_qdisc_is_soft(struct net_device *dev)
 		if (entry) {
 			struct tcx_entry *tcx = tcx_entry(entry);
 			struct tcf_block *block;
-			struct mini_Qdisc *miniq;
 
 			if (bpf_mprog_total(entry))
 				return true;
-			/* clsact + flower are DOIT_UNLOCKED: snapshot block
-			 * under RCU and walk chains/protos with refcounted
-			 * iterators, draining to NULL so refs always drop. */
-			rcu_read_lock();
-			miniq = rcu_dereference(tcx->miniq);
-			block = miniq ? miniq->block : NULL;
-			rcu_read_unlock();
+			/* A filter is attached: without its block nothing can
+			 * show that it runs in hardware. */
+			block = fdo_tc_clsact_egress_block(dev);
+			if (!block && rcu_access_pointer(tcx->miniq))
+				return true;
+			/* clsact + flower are DOIT_UNLOCKED: walk chains and
+			 * protos with refcounted iterators, draining to NULL so
+			 * refs always drop. */
 			if (block) {
 				struct tcf_chain *chain;
 				bool soft = false;

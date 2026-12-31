@@ -1,5 +1,5 @@
 diff --git a/drivers/soc/fsl/qbman/Kconfig b/drivers/soc/fsl/qbman/Kconfig
-index 27774ec6f..8a5b1acb0 100644
+index 27774ec..8a5b1ac 100644
 --- a/drivers/soc/fsl/qbman/Kconfig
 +++ b/drivers/soc/fsl/qbman/Kconfig
 @@ -65,4 +65,14 @@ config FSL_QMAN_TEST_STASH
@@ -18,7 +18,7 @@ index 27774ec6f..8a5b1acb0 100644
 +
  endif # FSL_DPAA
 diff --git a/drivers/soc/fsl/qbman/Makefile b/drivers/soc/fsl/qbman/Makefile
-index 811312ad5..dcfaffce9 100644
+index 811312a..dcfaffc 100644
 --- a/drivers/soc/fsl/qbman/Makefile
 +++ b/drivers/soc/fsl/qbman/Makefile
 @@ -2,6 +2,7 @@
@@ -30,7 +30,7 @@ index 811312ad5..dcfaffce9 100644
  obj-$(CONFIG_FSL_BMAN_TEST)                     += bman-test.o
  bman-test-y                                      = bman_test.o
 diff --git a/drivers/soc/fsl/qbman/bman.c b/drivers/soc/fsl/qbman/bman.c
-index f22eff294..38494fb54 100644
+index f22eff2..38494fb 100644
 --- a/drivers/soc/fsl/qbman/bman.c
 +++ b/drivers/soc/fsl/qbman/bman.c
 @@ -558,7 +558,8 @@ static int bman_create_portal(struct bman_portal *portal,
@@ -44,7 +44,7 @@ index f22eff294..38494fb54 100644
  		goto fail_irq;
  	}
 diff --git a/drivers/soc/fsl/qbman/bman_portal.c b/drivers/soc/fsl/qbman/bman_portal.c
-index 046034a7c..7d4e84c00 100644
+index 046034a..7d4e84c 100644
 --- a/drivers/soc/fsl/qbman/bman_portal.c
 +++ b/drivers/soc/fsl/qbman/bman_portal.c
 @@ -217,6 +217,8 @@ static struct platform_driver bman_portal_driver = {
@@ -57,7 +57,7 @@ index 046034a7c..7d4e84c00 100644
  	.probe = bman_portal_probe,
  };
 diff --git a/drivers/soc/fsl/qbman/dpaa_sys.h b/drivers/soc/fsl/qbman/dpaa_sys.h
-index 16485bde9..10d96659e 100644
+index 16485bd..10d9665 100644
 --- a/drivers/soc/fsl/qbman/dpaa_sys.h
 +++ b/drivers/soc/fsl/qbman/dpaa_sys.h
 @@ -116,10 +116,7 @@ static inline int dpaa_set_portal_irq_affinity(struct device *dev,
@@ -73,7 +73,7 @@ index 16485bde9..10d96659e 100644
  	if (cpu == -1 || !cpu_online(cpu))
  		cpu = cpumask_any(cpu_online_mask);
 diff --git a/drivers/soc/fsl/qbman/qman.c b/drivers/soc/fsl/qbman/qman.c
-index 9ddafcb18..5be99e70f 100644
+index 9ddafcb..5be99e7 100644
 --- a/drivers/soc/fsl/qbman/qman.c
 +++ b/drivers/soc/fsl/qbman/qman.c
 @@ -39,7 +39,8 @@
@@ -618,7 +618,7 @@ index 9ddafcb18..5be99e70f 100644
  		ret = -EIO;
  out:
  	put_affine_portal();
-@@ -2200,27 +2372,146 @@ int qman_query_fq_np(struct qman_fq *fq, struct qm_mcr_queryfq_np *np)
+@@ -2200,27 +2372,146 @@ out:
  }
  EXPORT_SYMBOL(qman_query_fq_np);
  
@@ -917,7 +917,7 @@ index 9ddafcb18..5be99e70f 100644
  	preempt_enable();
  
  	cgr->chan = p->config->channel;
-@@ -2566,23 +2950,50 @@ int qman_delete_cgr(struct qman_cgr *cgr)
+@@ -2566,23 +2950,50 @@ release_lock:
  }
  EXPORT_SYMBOL(qman_delete_cgr);
  
@@ -1453,7 +1453,7 @@ index 9ddafcb18..5be99e70f 100644
 +}
 +EXPORT_SYMBOL_GPL(qman_ceetm_drain_ern);
 diff --git a/drivers/soc/fsl/qbman/qman_ccsr.c b/drivers/soc/fsl/qbman/qman_ccsr.c
-index aa5348f49..06a996d25 100644
+index aa5348f..69d424d 100644
 --- a/drivers/soc/fsl/qbman/qman_ccsr.c
 +++ b/drivers/soc/fsl/qbman/qman_ccsr.c
 @@ -45,6 +45,9 @@ EXPORT_SYMBOL(qm_channel_caam);
@@ -1500,7 +1500,45 @@ index aa5348f49..06a996d25 100644
  #endif
  	memunmap(ptr);
  
-@@ -709,6 +715,21 @@ static int qman_resource_init(struct device *dev)
+@@ -492,6 +498,7 @@ static void log_edata_bits(struct device *dev, u32 bit_count)
+ 		dev_warn(dev, "  0x%08x\n", qm_ccsr_in(REG_EDATA(j)));
+ }
+ 
++/* F-363: a hardware drop rule raises one of these per packet. */
+ static void log_additional_error_info(struct device *dev, u32 isr_val,
+ 				      u32 ecsr_val)
+ {
+@@ -506,12 +513,12 @@ static void log_additional_error_info(struct device *dev, u32 isr_val,
+ 
+ 		ecir2_val.info = qm_ccsr_in(REG_ECIR2);
+ 		if (ecsr_val & PORTAL_ECSR_ERR) {
+-			dev_warn(dev, "ErrInt: %s id %d\n",
++			dev_warn_ratelimited(dev, "ErrInt: %s id %d\n",
+ 				 qm_ecir2_is_dcp(&ecir2_val) ? "DCP" : "SWP",
+ 				 qm_ecir2_get_pnum(&ecir2_val));
+ 		}
+ 		if (ecsr_val & (FQID_ECSR_ERR | QM_EIRQ_IECE))
+-			dev_warn(dev, "ErrInt: ecir.fqid 0x%x\n",
++			dev_warn_ratelimited(dev, "ErrInt: ecir.fqid 0x%x\n",
+ 				 qm_ecir_get_fqid(&ecir_val));
+ 
+ 		if (ecsr_val & (QM_EIRQ_SBEI|QM_EIRQ_MBEI)) {
+@@ -525,12 +532,12 @@ static void log_additional_error_info(struct device *dev, u32 isr_val,
+ 		}
+ 	} else {
+ 		if (ecsr_val & PORTAL_ECSR_ERR) {
+-			dev_warn(dev, "ErrInt: %s id %d\n",
++			dev_warn_ratelimited(dev, "ErrInt: %s id %d\n",
+ 				 qm_ecir_is_dcp(&ecir_val) ? "DCP" : "SWP",
+ 				 qm_ecir_get_pnum(&ecir_val));
+ 		}
+ 		if (ecsr_val & FQID_ECSR_ERR)
+-			dev_warn(dev, "ErrInt: ecir.fqid 0x%x\n",
++			dev_warn_ratelimited(dev, "ErrInt: ecir.fqid 0x%x\n",
+ 				 qm_ecir_get_fqid(&ecir_val));
+ 
+ 		if (ecsr_val & (QM_EIRQ_SBEI|QM_EIRQ_MBEI)) {
+@@ -709,6 +716,21 @@ static int qman_resource_init(struct device *dev)
  	return 0;
  }
  
@@ -1522,7 +1560,7 @@ index aa5348f49..06a996d25 100644
  int qman_is_probed(void)
  {
  	return __qman_probed;
-@@ -738,6 +759,11 @@ static int fsl_qman_probe(struct platform_device *pdev)
+@@ -738,6 +760,11 @@ static int fsl_qman_probe(struct platform_device *pdev)
  
  	__qman_probed = -1;
  
@@ -1534,7 +1572,7 @@ index aa5348f49..06a996d25 100644
  	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
  	if (!res) {
  		dev_err(dev, "Can't get %pOF property 'IORESOURCE_MEM'\n",
-@@ -876,6 +902,67 @@ static const struct of_device_id fsl_qman_ids[] = {
+@@ -876,6 +903,67 @@ static const struct of_device_id fsl_qman_ids[] = {
  	{}
  };
  
@@ -1604,7 +1642,7 @@ index aa5348f49..06a996d25 100644
  		.name = KBUILD_MODNAME,
 diff --git a/drivers/soc/fsl/qbman/qman_ceetm.c b/drivers/soc/fsl/qbman/qman_ceetm.c
 new file mode 100644
-index 000000000..dd5a17727
+index 0000000..dd5a177
 --- /dev/null
 +++ b/drivers/soc/fsl/qbman/qman_ceetm.c
 @@ -0,0 +1,1548 @@
@@ -3157,7 +3195,7 @@ index 000000000..dd5a17727
 +MODULE_LICENSE("Dual BSD/GPL");
 +MODULE_DESCRIPTION("QMan CEETM hierarchical egress shaper support");
 diff --git a/drivers/soc/fsl/qbman/qman_portal.c b/drivers/soc/fsl/qbman/qman_portal.c
-index d2063a868..4cd14566e 100644
+index d2063a8..4cd1456 100644
 --- a/drivers/soc/fsl/qbman/qman_portal.c
 +++ b/drivers/soc/fsl/qbman/qman_portal.c
 @@ -316,6 +316,8 @@ static struct platform_driver qman_portal_driver = {
@@ -3170,7 +3208,7 @@ index d2063a868..4cd14566e 100644
  	.probe = qman_portal_probe,
  };
 diff --git a/drivers/soc/fsl/qbman/qman_priv.h b/drivers/soc/fsl/qbman/qman_priv.h
-index fd1cf543f..f2a993f18 100644
+index fd1cf54..f2a993f 100644
 --- a/drivers/soc/fsl/qbman/qman_priv.h
 +++ b/drivers/soc/fsl/qbman/qman_priv.h
 @@ -280,3 +280,331 @@ int qman_shutdown_fq(u32 fqid);
@@ -3506,7 +3544,7 @@ index fd1cf543f..f2a993f18 100644
 +int qman_ceetm_mc_exec(u8 verb, const void *cmd, size_t cmd_len,
 +		       void *rsp, size_t rsp_len);
 diff --git a/include/soc/fsl/qman.h b/include/soc/fsl/qman.h
-index 7f7a4932d..b907444c5 100644
+index 7f7a493..b907444 100644
 --- a/include/soc/fsl/qman.h
 +++ b/include/soc/fsl/qman.h
 @@ -33,6 +33,7 @@
