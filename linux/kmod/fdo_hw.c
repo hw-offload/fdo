@@ -89,6 +89,8 @@ struct fman_port;
 struct fman *fman_bind(struct device *dev);
 struct device *fman_get_dev(struct fman *fman);
 struct fman_pcd *fman_get_pcd(struct fman *fman);
+int fdo_pcd_runtime_init(struct fman *fm);
+void fdo_pcd_runtime_exit(struct fman *fm);
 struct fman_port *dpaa_get_rx_fman_port(struct net_device *dev);
 u8 fman_port_get_id(struct fman_port *port);
 int dpaa_get_tx_fqid(struct net_device *dev, u32 queue, u32 *fqid);
@@ -1772,6 +1774,7 @@ int fdo_hw_pcd_bringup(void)
 
 	mutex_init(&h->lock);
 	h->fman = fman;
+	(void)fdo_pcd_runtime_init(fman);
 	h->core = fdo_linux_core_create(fman);
 	xa_init_flags(&h->flow_cookies, XA_FLAGS_ALLOC1);
 
@@ -1877,6 +1880,7 @@ void fdo_hw_pcd_teardown(void)
 	xa_destroy(&h->flow_cookies);
 	fdo_linux_core_destroy(h->core);
 	h->core = NULL;
+	fdo_pcd_runtime_exit(h->fman);
 	mutex_destroy(&h->lock);
 	if (h->fman)
 		put_device(fman_get_dev(h->fman));

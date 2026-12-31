@@ -124,7 +124,7 @@ make ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" olddefconfig >/dev/null
 make ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" -j"$(nproc)" prepare modules_prepare >/dev/null
 
 # Verify critical substrate symbols stuck in .config
-for sym in CONFIG_FSL_FMAN=y CONFIG_FSL_FMAN_PCD=y CONFIG_FSL_DPAA_ETH=y \
+for sym in CONFIG_FSL_FMAN=y CONFIG_FSL_DPAA_ETH=y \
            CONFIG_FSL_QMAN_CEETM=y CONFIG_DPAA_FLAVOR_OPS=y \
            CONFIG_CRYPTO_DEV_FSL_CAAM_CRYPTO_API_QI=y CONFIG_XFRM_OFFLOAD=y; do
     if ! grep -qx "$sym" "$KDIR/.config"; then
@@ -161,11 +161,11 @@ FDO_O="$WORK_DIR/fdo-src/linux/kmod/fdo.o"
 NM_BIN="${CROSS_COMPILE}nm"
 
 # 6. Symbol audits
-if "$NM_BIN" -u "$FDO_O" | grep -E 'fman_pcd_plcr_'; then
-    echo "FAIL: fdo.o still imports fman_pcd_plcr_*!" >&2
+if "$NM_BIN" -u "$FDO_O" | grep -E 'fman_pcd_'; then
+    echo "FAIL: fdo.o still imports in-kernel fman_pcd_* symbols!" >&2
     exit 1
 fi
-echo "PASS: 0 fman_pcd_plcr_* imports in fdo.o"
+echo "PASS: 0 in-kernel fman_pcd_* imports in fdo.o"
 
 EXP_SYMS="$WORK_DIR/exported_syms.txt"
 "$NM_BIN" \

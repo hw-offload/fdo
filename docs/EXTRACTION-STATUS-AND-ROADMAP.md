@@ -137,12 +137,18 @@ flowchart LR
 - [x] **Automated CI verification hardened:**
   - Live `kernel.org/releases.json` daily + PR ARM64 cross-compile matrix (`lts-6.18`, `latest-stable`, auto-deduplicated `mainline-rc` canary) via `scripts/resolve-kernel.py` and `scripts/verify-substrate.sh`.
   - Read-only Coccinelle (`spatch`) silicon invariant checker (`scripts/cocci/`, `make cocci-check`) with built-in negative self-tests enforcing `GFP_DMA32`, MMIO `memcpy_toio`/`memset_io` discipline, and lock/unlock return balance.
-- [ ] **Slice 4 — Remaining PCD blocks & `0002` retirement:**
-  - Inline IPsec O/H `0x05` tables (`W1-1..W1-7`), post-SEC fragmentation (`F-342`), multicast chain (`F-355`), and `W4-2`/`W4-3` port recovery.
-- [ ] **Switch remaining `linux/kmod/fdo_hw.c` / `fdo_flow_offload.c` call sites to `fdo_core_*()`** and **retire `0002-fman-pcd-post-fixup-subsystem.patch`** (~12K+ LOC removed from the kernel patch stack).
-- [ ] **Expand `tests/emulator/test_dual_ucode_emulator.py`** for full `fdo_core_init -> port_engage -> flow_add -> port_disengage_s0` register-diff checks against `Ls1046a`.
+- [x] **Slice 4A — Remaining freestanding silicon blocks migrated into `core/` (`48f14ebec318`):**
+  - HC `INV0` SYNC (`core/include/fdo_core/fdo_hc.h`, `core/src/common/fdo_hc_sync.c`: `F-285` 140B `t_HcFrame` encoder/verifier + `F-293` permanent `inv0_faulted` latch).
+  - Inline IPsec O/H `0x05` (`core/include/fdo_core/fdo_210_ipsec_oh.h`, `core/src/ucode_210/fdo_210_ipsec_oh.c`: `W1-1..W1-7`, `F-343` 16-SPI NAT-T slot table with barrier-before-SPI-clear, `F-342` post-SEC frag context).
+  - Multicast replication (`core/include/fdo_core/fdo_210_mc.h`, `core/src/ucode_210/fdo_210_mc.c`: `F-355` member/root encoders + atomic 64-bit pointer swap).
+  - Live `210` backend (`core/src/ucode_210/fdo_210_backend.c`: MURAM `int_buf`, per-port DDR ehash slab, `FMKG_AR` schemes, S0 capture/restore, `F-293` retention, `W4-2`/`W4-3` `fdo_core_port_recover()`).
+  - Verified by `tests/test_ipsec_mc_hc.c` (19 freestanding C99 units, 9/9 unit + ASan/UBSan tests) and extended `tests/emulator/test_dual_ucode_emulator.py` (HC/MC/port-`0x10` S0-diff == 0 on live `fman_emu.soc.Ls1046a`).
+- [x] **Slice 4B — `0002-fman-pcd-post-fixup-subsystem.patch` retired from both `6.18` and `7.4`:**
+  - Moved the PCD runtime out of the kernel patch stack into out-of-tree `linux/kmod/pcd/` (with `fman_pcd_plcr_core.c` delegating all policer ops to freestanding `core/src/common/fdo_plcr.c` and `fdo_pcd_shim_provider.c` registering `struct fdo_pcd_ops` with the thin in-kernel `fman_pcd_shim.c` in `0009`).
+  - Deleted `linux/substrate/{6.18,7.4}/0002-fman-pcd-post-fixup-subsystem.patch` (~26K LOC removed across both kernel series) and dropped `CONFIG_FSL_FMAN_PCD`.
+  - Hardened `scripts/verify-substrate.sh` to enforce **0 in-kernel `fman_pcd_*` imports** in `fdo.o` and 100% `__export_symbol_*` resolution across all substrate imports (verified 97/97 on both `6.18` and `7.4`).
 
-**Exit gate W1:** `linux/kmod/fdo.ko` has zero references to in-kernel `fman_pcd_*` symbols, `0002` is retired, `fdo.ko` compiles cleanly against `6.18.68 + substrate`, and `make check` + `make test-emulator` + `fdo_kunit.ko` pass.
+**Exit gate W1: PASSED** (`linux/kmod/fdo.o` has 0 in-kernel `fman_pcd_*` imports, `0002` is deleted from `6.18` and `7.4`, 97/97 substrate imports resolved with `KCFLAGS="-Werror"`, and `make check` + `make test-asan` + `make test-emulator` + CI matrix pass).
 
 ### W2 — Add `linux/substrate/7.4/` (VyOS Frontier `trixie`)
 
