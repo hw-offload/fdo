@@ -6,7 +6,8 @@
 # and all FDO offload subsystems.
 
 ccflags-y += -I$(src)/include
-ccflags-y += -I$(src)/include/uapi
+ccflags-y += -I$(src)/../../uapi/include
+ccflags-y += -I$(src)/../../uapi/include/uapi
 ccflags-y += -I$(src)/pcd
 ccflags-y += -I$(src)/../../core/include
 ccflags-y += -include $(src)/pcd/fdo_pcd_local.h

@@ -74,8 +74,8 @@ static void fdo_query_fq_depth(u32 fqid, u32 *frames_out, u32 *bytes_out,
 	memset(&fq, 0, sizeof(fq));
 	fq.fqid = fqid;
 	if (qman_query_fq_np(&fq, &np) == 0) {
-		*frames_out = qm_mcr_np_get(&np, frm_cnt);
-		*bytes_out  = qm_mcr_np_get(&np, byte_cnt);
+		*frames_out = be32_to_cpu(np.frm_cnt) & qm_mcr_frm_cnt_mask;
+		*bytes_out  = be32_to_cpu(np.byte_cnt);
 		if (state_out)
 			*state_out = np.state & QM_MCR_NP_STATE_MASK;
 	}

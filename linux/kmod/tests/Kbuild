@@ -14,7 +14,8 @@
 # /sys/kernel/debug/kunit/.
 
 ccflags-y += -I$(src)/../include
-ccflags-y += -I$(src)/../include/uapi
+ccflags-y += -I$(src)/../../../uapi/include
+ccflags-y += -I$(src)/../../../uapi/include/uapi
 
 obj-$(CONFIG_NET_FDO_KUNIT_TEST) += fdo_kunit.o
 
