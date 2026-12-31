@@ -1,5 +1,5 @@
 diff --git a/drivers/net/ethernet/freescale/dpaa/Kconfig b/drivers/net/ethernet/freescale/dpaa/Kconfig
-index 2b560661c..81fb1d515 100644
+index 2b56066..81fb1d5 100644
 --- a/drivers/net/ethernet/freescale/dpaa/Kconfig
 +++ b/drivers/net/ethernet/freescale/dpaa/Kconfig
 @@ -9,3 +9,98 @@ menuconfig FSL_DPAA_ETH
@@ -102,7 +102,7 @@ index 2b560661c..81fb1d515 100644
 +	  hierarchies are rejected with -EOPNOTSUPP. Safe to leave on: with no
 +	  HTB offload qdisc installed there is zero datapath cost.
 diff --git a/drivers/net/ethernet/freescale/dpaa/Makefile b/drivers/net/ethernet/freescale/dpaa/Makefile
-index 4f23e7923..95d6cfedd 100644
+index 4f23e79..95d6cfe 100644
 --- a/drivers/net/ethernet/freescale/dpaa/Makefile
 +++ b/drivers/net/ethernet/freescale/dpaa/Makefile
 @@ -10,4 +10,7 @@ ccflags-y += -I$(FMAN)
@@ -115,10 +115,10 @@ index 4f23e7923..95d6cfedd 100644
  CFLAGS_dpaa_eth.o := -I$(src)
 diff --git a/drivers/net/ethernet/freescale/dpaa/dpaa_ceetm.c b/drivers/net/ethernet/freescale/dpaa/dpaa_ceetm.c
 new file mode 100644
-index 000000000..515408ef8
+index 0000000..860e8ca
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/dpaa/dpaa_ceetm.c
-@@ -0,0 +1,3244 @@
+@@ -0,0 +1,3247 @@
 +// SPDX-License-Identifier: (GPL-2.0-only OR BSD-3-Clause)
 +/*
 + * DPAA1 Ethernet -- QMan CEETM HTB-offload egress shaper consumer.
@@ -3349,23 +3349,26 @@ index 000000000..515408ef8
 +{
 +	struct dpaa_priv *priv;
 +	struct dpaa_ceetm *ceetm;
++	bool live = false;
 +	u32 minor;
 +
 +	if (!dev || !classid || !dpaa_get_rx_fman_port(dev))
 +		return false;
 +	priv = netdev_priv(dev);
-+	ceetm = READ_ONCE(priv->ceetm);
-+	if (!ceetm)
-+		return false;
-+	minor = dpaa_ceetm_decode_classid(ceetm, classid);
-+	if (!minor)
-+		return false;
-+	return dpaa_ceetm_find_live_slot(ceetm, minor) >= 0;
++	rcu_read_lock();
++	ceetm = smp_load_acquire(&priv->ceetm);
++	if (ceetm) {
++		minor = dpaa_ceetm_decode_classid(ceetm, classid);
++		if (minor)
++			live = dpaa_ceetm_find_live_slot(ceetm, minor) >= 0;
++	}
++	rcu_read_unlock();
++	return live;
 +}
 +EXPORT_SYMBOL_GPL(dpaa_ceetm_classid_is_live);
 diff --git a/drivers/net/ethernet/freescale/dpaa/dpaa_ceetm.h b/drivers/net/ethernet/freescale/dpaa/dpaa_ceetm.h
 new file mode 100644
-index 000000000..e2a9fb5af
+index 0000000..e2a9fb5
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/dpaa/dpaa_ceetm.h
 @@ -0,0 +1,99 @@
@@ -3470,7 +3473,7 @@ index 000000000..e2a9fb5af
 +#endif /* __DPAA_CEETM_H */
 diff --git a/drivers/net/ethernet/freescale/dpaa/dpaa_flavor.c b/drivers/net/ethernet/freescale/dpaa/dpaa_flavor.c
 new file mode 100644
-index 000000000..cff803661
+index 0000000..cff8036
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/dpaa/dpaa_flavor.c
 @@ -0,0 +1,141 @@
@@ -3618,7 +3621,7 @@ index 000000000..cff803661
 \ No newline at end of file
 diff --git a/drivers/net/ethernet/freescale/dpaa/dpaa_flavor.h b/drivers/net/ethernet/freescale/dpaa/dpaa_flavor.h
 new file mode 100644
-index 000000000..9caadf22a
+index 0000000..9caadf2
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/dpaa/dpaa_flavor.h
 @@ -0,0 +1,124 @@
@@ -3748,7 +3751,7 @@ index 000000000..9caadf22a
 +#endif /* __DPAA_FLAVOR_H */
 diff --git a/drivers/net/ethernet/freescale/dpaa/dpaa_fman_caps.c b/drivers/net/ethernet/freescale/dpaa/dpaa_fman_caps.c
 new file mode 100644
-index 000000000..a81705de6
+index 0000000..a81705d
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/dpaa/dpaa_fman_caps.c
 @@ -0,0 +1,1168 @@
@@ -4923,7 +4926,7 @@ index 000000000..a81705de6
 \ No newline at end of file
 diff --git a/drivers/net/ethernet/freescale/dpaa/dpaa_fman_caps.h b/drivers/net/ethernet/freescale/dpaa/dpaa_fman_caps.h
 new file mode 100644
-index 000000000..0092149d5
+index 0000000..0092149
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/dpaa/dpaa_fman_caps.h
 @@ -0,0 +1,614 @@
@@ -5544,7 +5547,7 @@ index 000000000..0092149d5
 \ No newline at end of file
 diff --git a/include/linux/fsl/dpaa_flow_offload.h b/include/linux/fsl/dpaa_flow_offload.h
 new file mode 100644
-index 000000000..271d7866e
+index 0000000..271d786
 --- /dev/null
 +++ b/include/linux/fsl/dpaa_flow_offload.h
 @@ -0,0 +1,209 @@

@@ -184,10 +184,10 @@ index 0000000..19bfc4a
 +#endif /* _FMAN_PCD_FE_STATIC_ASSERTS_H */
 diff --git a/drivers/net/ethernet/freescale/fman/fman_pcd.c b/drivers/net/ethernet/freescale/fman/fman_pcd.c
 new file mode 100644
-index 0000000..3b249fa
+index 0000000..b290c8e
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/fman/fman_pcd.c
-@@ -0,0 +1,10889 @@
+@@ -0,0 +1,10895 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * FMan Parse / Classify / Distribute (PCD) subsystem - orchestration layer.
@@ -8739,6 +8739,8 @@ index 0000000..3b249fa
 +	b = *cursor & 0xffff;
 +
 +	spin_lock(&pcd->fe_stats_lock);	/* F-312: what get_stats_checked() holds */
++	/* Order DMA counter loads once per batch instead of stalling per record. */
++	dma_rmb();
 +	t = fman_pcd_ehash_table_by_index(pcd, tbl);
 +	while (t && seen < budget && visited < FMAN_PCD_FE_SCAN_MAX_BUCKETS) {
 +		/* also a cursor left by a larger table that has since gone */
@@ -8750,10 +8752,14 @@ index 0000000..3b249fa
 +		hlist_for_each_entry(f, &t->bidx[b], bnode) {
 +			const u8 *r = f->record;
 +
++			if (f->bnode.next) {
++				struct fman_pcd_ehash_flow *nf =
++					hlist_entry(f->bnode.next,
++						    struct fman_pcd_ehash_flow, bnode);
++				prefetch((const u8 *)nf->record + 256);
++			}
 +			if (f->owner != owner || !f->owner_token)
 +				continue;
-+			/* Order the counter loads after the DMA writer's stores. */
-+			dma_rmb();
 +			fn(arg, f->owner_token,
 +			   be64_to_cpu(*(const __be64 *)(r + 256)),
 +			   be64_to_cpu(*(const __be64 *)(r + 264)));

@@ -1,5 +1,5 @@
 diff --git a/drivers/net/ethernet/freescale/fman/fman.c b/drivers/net/ethernet/freescale/fman/fman.c
-index be4b313ef..76caf04b7 100644
+index be4b313..705cc8b 100644
 --- a/drivers/net/ethernet/freescale/fman/fman.c
 +++ b/drivers/net/ethernet/freescale/fman/fman.c
 @@ -21,6 +21,8 @@
@@ -11,7 +11,7 @@ index be4b313ef..76caf04b7 100644
  #include <linux/fsl/fman_pcd.h>
  #include "fman_keygen.h"
  
-@@ -1449,6 +1451,141 @@ static int clear_iram(struct fman *fman)
+@@ -1449,6 +1451,157 @@ static int clear_iram(struct fman *fman)
  #define QE_FW_UC_COUNT_OFF	104	/* __be32 instruction word count */
  #define QE_FW_UC_CODE_OFF	108	/* __be32 code byte offset in blob */
  #define QE_FW_UC_MAJOR_OFF	112	/* u8 major, minor, revision */
@@ -65,15 +65,18 @@ index be4b313ef..76caf04b7 100644
 +	return crc;
 +}
 +
-+static bool fman_qef_override_valid(const u8 *blob, size_t len)
++static bool fman_qef_override_valid(const u8 *blob, size_t len, u32 iram_size)
 +{
-+	u32 hdr_len, crc_stored, crc_calc;
++	const u8 *ucode;
++	u32 hdr_len, iram_off, wcount, code_off, size, padded_size;
++	u32 crc_stored, crc_calc;
 +	u16 soc_model;
++	const u32 min_code_off = QE_FW_UCODE_OFF + QE_FW_UC_MAJOR_OFF + 4;
 +
-+	if (len < QE_FW_UCODE_OFF + QE_FW_UC_MAJOR_OFF + 8)
++	if (!blob || len < min_code_off + 8 || len > INT_MAX)
 +		return false;
 +	hdr_len = be32_to_cpup((const __be32 *)blob);
-+	if (hdr_len != len)
++	if ((u64)hdr_len != (u64)len)
 +		return false;
 +	if (blob[QE_FW_MAGIC_OFF] != 'Q' || blob[QE_FW_MAGIC_OFF + 1] != 'E' ||
 +	    blob[QE_FW_MAGIC_OFF + 2] != 'F' || blob[QE_FW_MAGIC_OFF + 3] != 1)
@@ -82,6 +85,19 @@ index be4b313ef..76caf04b7 100644
 +		return false;
 +	soc_model = be16_to_cpup((const __be16 *)(blob + QE_FW_SOC_MODEL_OFF));
 +	if (soc_model != QE_FW_SOC_LS1043 && soc_model != QE_FW_SOC_LS1046)
++		return false;
++	ucode = blob + QE_FW_UCODE_OFF;
++	iram_off = be32_to_cpup((const __be32 *)(ucode + QE_FW_UC_IRAM_OFF));
++	wcount = be32_to_cpup((const __be32 *)(ucode + QE_FW_UC_COUNT_OFF));
++	code_off = be32_to_cpup((const __be32 *)(ucode + QE_FW_UC_CODE_OFF));
++	size = wcount * 4;
++	if (!wcount || size / 4 != wcount || (code_off & 3) || (iram_off & 3))
++		return false;
++	if (code_off < min_code_off || code_off > len - 4 || size > len - 4 - code_off)
++		return false;
++	padded_size = ALIGN(size, 16);
++	if (padded_size < size || iram_off > iram_size ||
++	    padded_size > iram_size - iram_off)
 +		return false;
 +	crc_stored = be32_to_cpup((const __be32 *)(blob + len - 4));
 +	crc_calc = fman_qef_crc32_no_comp(blob, len - 4);
@@ -153,7 +169,7 @@ index be4b313ef..76caf04b7 100644
  
  /* Upload the FMan controller (FM_CTL) microcode from the DTB into IRAM.
   *
-@@ -1473,26 +1610,55 @@ static int load_fman_ctrl_code(struct fman *fman)
+@@ -1473,26 +1626,56 @@ static int load_fman_ctrl_code(struct fman *fman)
  {
  	struct fman_iram_regs __iomem *iram;
  	struct device_node *fw_node;
@@ -177,7 +193,8 @@ index be4b313ef..76caf04b7 100644
 +		if (request_firmware_direct(&fw_override, fman_ucode_override,
 +					    fman->dev) == 0) {
 +			if (fman_qef_override_valid(fw_override->data,
-+						    fw_override->size)) {
++						    fw_override->size,
++						    fman->state->fm_iram_size)) {
 +				blob = fw_override->data;
 +				blob_len = (int)fw_override->size;
 +				ucode_src = FDO_UCODE_SRC_OVERRIDE;
@@ -225,7 +242,34 @@ index be4b313ef..76caf04b7 100644
  	}
  
  	if (blob[QE_FW_MAGIC_OFF] != 'Q' || blob[QE_FW_MAGIC_OFF + 1] != 'E' ||
-@@ -1530,7 +1696,7 @@ static int load_fman_ctrl_code(struct fman *fman)
+@@ -1500,6 +1683,7 @@ static int load_fman_ctrl_code(struct fman *fman)
+ 		dev_warn(fman->dev,
+ 			 "%s: fsl,firmware blob has bad magic; FM_CTL microcode not loaded\n",
+ 			 __func__);
++		release_firmware(fw_override);
+ 		return 0;
+ 	}
+ 
+@@ -1509,13 +1693,15 @@ static int load_fman_ctrl_code(struct fman *fman)
+ 	code_off = be32_to_cpup((const __be32 *)(ucode + QE_FW_UC_CODE_OFF));
+ 	size = wcount * 4;
+ 
+-	if (!wcount || size / 4 != wcount ||
++	if (!wcount || size / 4 != wcount || (code_off & 3) || (iram_off & 3) ||
++	    code_off < QE_FW_UCODE_OFF + QE_FW_UC_MAJOR_OFF + 4 ||
+ 	    code_off > (u32)blob_len || size > (u32)blob_len - code_off ||
+-	    iram_off > fman->state->fm_iram_size ||
+-	    size > fman->state->fm_iram_size - iram_off) {
++	    ALIGN(size, 16) < size || iram_off > fman->state->fm_iram_size ||
++	    ALIGN(size, 16) > fman->state->fm_iram_size - iram_off) {
+ 		dev_warn(fman->dev,
+ 			 "%s: implausible microcode geometry (iram_off %u count %u code_off %u blob %d); FM_CTL microcode not loaded\n",
+ 			 __func__, iram_off, wcount, code_off, blob_len);
++		release_firmware(fw_override);
+ 		return 0;
+ 	}
+ 
+@@ -1530,7 +1716,7 @@ static int load_fman_ctrl_code(struct fman *fman)
  	} while ((ioread32be(&iram->iadd) != (IRAM_IADD_AIE | iram_off)) &&
  		 --count);
  	if (count == 0)
@@ -234,7 +278,7 @@ index be4b313ef..76caf04b7 100644
  
  	for (i = 0; i < wcount; i++)
  		iowrite32be(be32_to_cpup(&code[i]), &iram->idata);
-@@ -1548,7 +1714,7 @@ static int load_fman_ctrl_code(struct fman *fman)
+@@ -1548,7 +1734,7 @@ static int load_fman_ctrl_code(struct fman *fman)
  	} while ((ioread32be(&iram->idata) != be32_to_cpup(&code[wcount - 1])) &&
  		 --count);
  	if (count == 0)
@@ -243,7 +287,7 @@ index be4b313ef..76caf04b7 100644
  
  	/* Full verify pass before declaring the controllers ready */
  	iowrite32be(IRAM_IADD_AIE | iram_off, &iram->iadd);
-@@ -1558,7 +1724,7 @@ static int load_fman_ctrl_code(struct fman *fman)
+@@ -1558,7 +1744,7 @@ static int load_fman_ctrl_code(struct fman *fman)
  	} while ((ioread32be(&iram->iadd) != (IRAM_IADD_AIE | iram_off)) &&
  		 --count);
  	if (count == 0)
@@ -252,7 +296,7 @@ index be4b313ef..76caf04b7 100644
  	for (i = 0; i < wcount; i++) {
  		u32 word = ioread32be(&iram->idata);
  
-@@ -1566,19 +1732,29 @@ static int load_fman_ctrl_code(struct fman *fman)
+@@ -1566,19 +1752,29 @@ static int load_fman_ctrl_code(struct fman *fman)
  			dev_err(fman->dev,
  				"%s: IRAM verify mismatch at word %d (read 0x%08x expect 0x%08x)\n",
  				__func__, i, word, be32_to_cpup(&code[i]));
@@ -287,7 +331,7 @@ index be4b313ef..76caf04b7 100644
  
  static u32 get_exception_flag(enum fman_exceptions exception)
 diff --git a/drivers/net/ethernet/freescale/fman/fman_muram.c b/drivers/net/ethernet/freescale/fman/fman_muram.c
-index 6ac7c2b0c..f26512041 100644
+index 6ac7c2b..f265120 100644
 --- a/drivers/net/ethernet/freescale/fman/fman_muram.c
 +++ b/drivers/net/ethernet/freescale/fman/fman_muram.c
 @@ -129,3 +129,10 @@ void fman_muram_free_mem(struct muram_info *muram, unsigned long offset,
@@ -302,7 +346,7 @@ index 6ac7c2b0c..f26512041 100644
 +	return gen_pool_avail(muram->pool);
 +}
 diff --git a/drivers/net/ethernet/freescale/fman/fman_muram.h b/drivers/net/ethernet/freescale/fman/fman_muram.h
-index 3643af61b..4dac48dc2 100644
+index 3643af6..4dac48d 100644
 --- a/drivers/net/ethernet/freescale/fman/fman_muram.h
 +++ b/drivers/net/ethernet/freescale/fman/fman_muram.h
 @@ -23,4 +23,6 @@ unsigned long fman_muram_alloc(struct muram_info *muram, size_t size);
@@ -314,7 +358,7 @@ index 3643af61b..4dac48dc2 100644
  #endif /* __FM_MURAM_EXT */
 diff --git a/include/linux/fsl/fdo_substrate.h b/include/linux/fsl/fdo_substrate.h
 new file mode 100644
-index 000000000..b01c36e04
+index 0000000..b01c36e
 --- /dev/null
 +++ b/include/linux/fsl/fdo_substrate.h
 @@ -0,0 +1,68 @@

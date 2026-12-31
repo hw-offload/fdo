@@ -57,7 +57,8 @@ int fman_port_set_rx_start_margin(struct fman_port *port, u16 margin);	/* F-308 
  * FMBM_REBM end margin if MTUs between 3000 and ~3500 matter. */
 #define FDO_ALIGN_B_MAX_MTU	3000
 
-static atomic64_t fdo_align_bytes[FDO_ALIGN_PORTS][2];
+static DEFINE_PER_CPU(u64 [FDO_ALIGN_PORTS][2], fdo_align_pcpu_bytes);
+static u64 fdo_align_last_bytes[FDO_ALIGN_PORTS][2];
 static u16 fdo_align_margin[FDO_ALIGN_PORTS];	/* 0 = never changed (256) */
 static u8 fdo_align_streak[FDO_ALIGN_PORTS];
 static bool fdo_align_on = true;
@@ -122,9 +123,31 @@ static u16 fdo_align_gate(u16 want, unsigned int mtu)
 
 void fdo_align_account(u8 port_id, u8 vlan_edit_flags, u64 bytes)
 {
+	u64 (*c)[2];
+	unsigned int cls;
+
 	if (!bytes || port_id >= FDO_ALIGN_PORTS || !READ_ONCE(fdo_align_on))
 		return;
-	atomic64_add(bytes, &fdo_align_bytes[port_id][fdo_align_class(vlan_edit_flags)]);
+	cls = fdo_align_class(vlan_edit_flags);
+	c = get_cpu_ptr(fdo_align_pcpu_bytes);
+	WRITE_ONCE(c[port_id][cls], c[port_id][cls] + bytes);
+	put_cpu_ptr(fdo_align_pcpu_bytes);
+}
+
+static u64 fdo_align_read_window(unsigned int port_id, unsigned int cls)
+{
+	u64 sum = 0, prev, delta;
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		u64 (*c)[2] = per_cpu_ptr(fdo_align_pcpu_bytes, cpu);
+
+		sum += READ_ONCE(c[port_id][cls]);
+	}
+	prev = fdo_align_last_bytes[port_id][cls];
+	fdo_align_last_bytes[port_id][cls] = sum;
+	delta = sum - prev;
+	return delta;
 }
 
 /* RTNL held. The netdev and RX fman_port with BMI id @port_id, or NULL. */
@@ -178,39 +201,52 @@ static void fdo_align_restore_all(void)
 		if (fdo_align_margin[p] && fdo_align_margin[p] != FDO_ALIGN_MARGIN_A)
 			fdo_align_set(p, FDO_ALIGN_MARGIN_A, 0, 0);
 		fdo_align_streak[p] = 0;
-		atomic64_set(&fdo_align_bytes[p][0], 0);
-		atomic64_set(&fdo_align_bytes[p][1], 0);
+		(void)fdo_align_read_window(p, 0);
+		(void)fdo_align_read_window(p, 1);
 	}
 	rtnl_unlock();
 }
 
 static void fdo_align_work_fn(struct work_struct *w)
 {
+	u64 win_a[FDO_ALIGN_PORTS], win_b[FDO_ALIGN_PORTS];
+	u16 wants[FDO_ALIGN_PORTS], curs[FDO_ALIGN_PORTS];
+	bool need_rtnl = false;
 	unsigned int p;
 
 	if (!READ_ONCE(fdo_align_on)) {
 		fdo_align_restore_all();
 		return;		/* re-armed by the param setter */
 	}
-	rtnl_lock();
 	for (p = 0; p < FDO_ALIGN_PORTS; p++) {
-		u64 a = atomic64_xchg(&fdo_align_bytes[p][0], 0);
-		u64 b = atomic64_xchg(&fdo_align_bytes[p][1], 0);
-		u16 cur = fdo_align_margin[p] ?: FDO_ALIGN_MARGIN_A;
-		u16 want = fdo_align_decide(a, b, cur, &fdo_align_streak[p]);
-		struct fman_port *port;
-		struct net_device *dev;
-
-		/* the MTU gate also pulls a 260 port back after an MTU increase */
-		if (want == FDO_ALIGN_MARGIN_B || cur == FDO_ALIGN_MARGIN_B) {
-			dev = fdo_align_dev(p, &port);
-			if (dev)
-				want = fdo_align_gate(want, READ_ONCE(dev->mtu));
-		}
-		if (want != cur)
-			fdo_align_set(p, want, a, b);
+		win_a[p] = fdo_align_read_window(p, 0);
+		win_b[p] = fdo_align_read_window(p, 1);
+		curs[p] = fdo_align_margin[p] ?: FDO_ALIGN_MARGIN_A;
+		wants[p] = fdo_align_decide(win_a[p], win_b[p], curs[p],
+					    &fdo_align_streak[p]);
+		if (wants[p] != curs[p] || wants[p] == FDO_ALIGN_MARGIN_B ||
+		    curs[p] == FDO_ALIGN_MARGIN_B)
+			need_rtnl = true;
 	}
-	rtnl_unlock();
+	if (need_rtnl) {
+		rtnl_lock();
+		for (p = 0; p < FDO_ALIGN_PORTS; p++) {
+			u16 cur = curs[p];
+			u16 want = wants[p];
+			struct fman_port *port;
+			struct net_device *dev;
+
+			/* the MTU gate also pulls a 260 port back after an MTU increase */
+			if (want == FDO_ALIGN_MARGIN_B || cur == FDO_ALIGN_MARGIN_B) {
+				dev = fdo_align_dev(p, &port);
+				if (dev)
+					want = fdo_align_gate(want, READ_ONCE(dev->mtu));
+			}
+			if (want != cur)
+				fdo_align_set(p, want, win_a[p], win_b[p]);
+		}
+		rtnl_unlock();
+	}
 	if (READ_ONCE(fdo_align_running))
 		queue_delayed_work(fdo_ctrl_wq, &fdo_align_work, FDO_ALIGN_PERIOD);
 }

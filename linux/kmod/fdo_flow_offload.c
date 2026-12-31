@@ -7704,7 +7704,8 @@ static int fdo_flow_offload_replace(struct net_device *ingress_dev,
 						fdo_fallback_inc(FDO_FALLBACK_UNSUPPORTED_ACTION);
 						return -EOPNOTSUPP;
 					}
-					if (key.tnl_type && emtu && emtu < in_mtu) {
+					if (key.tnl_type && emtu &&
+					    emtu < fdo_tnl_rx_max_ip(in_mtu)) {
 						/* W3-3: 0x44 neither fragments nor
 						 * checks DF; Linux must see oversize. */
 						if (true_iif_dev)
@@ -7760,10 +7761,13 @@ static int fdo_flow_offload_replace(struct net_device *ingress_dev,
 				 * reset it back to 0xff between nft
 				 * flowtable load cycles.
 				 */
-				if (cmpxchg(&fdo_flow_first_pid, expected, pid) == expected)
-					winner = pid;
-				else
-					winner = READ_ONCE(fdo_flow_first_pid);
+				winner = READ_ONCE(fdo_flow_first_pid);
+				if (unlikely(winner == expected)) {
+					if (cmpxchg(&fdo_flow_first_pid, expected, pid) == expected)
+						winner = pid;
+					else
+						winner = READ_ONCE(fdo_flow_first_pid);
+				}
 
 				/*
 				 * PR14z14 candidate fix (symmetric graft):

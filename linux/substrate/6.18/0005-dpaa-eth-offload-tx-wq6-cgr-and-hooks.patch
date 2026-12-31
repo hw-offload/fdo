@@ -1,5 +1,5 @@
 diff --git a/drivers/net/ethernet/freescale/dpaa/dpaa_eth.c b/drivers/net/ethernet/freescale/dpaa/dpaa_eth.c
-index 3edc8d142..7fe790657 100644
+index 3edc8d1..8a5ed35 100644
 --- a/drivers/net/ethernet/freescale/dpaa/dpaa_eth.c
 +++ b/drivers/net/ethernet/freescale/dpaa/dpaa_eth.c
 @@ -17,6 +17,7 @@
@@ -27,7 +27,7 @@ index 3edc8d142..7fe790657 100644
  #include "fman.h"
  #include "fman_port.h"
  #include "mac.h"
-@@ -42,7 +51,20 @@
+@@ -42,7 +51,22 @@
   */
  #define CREATE_TRACE_POINTS
  #include "dpaa_eth_trace.h"
@@ -46,10 +46,12 @@ index 3edc8d142..7fe790657 100644
 +#define FMAN_PCD_PROBE2_LEN 176
 +extern u8 fman_pcd_probe2_buf[FMAN_PCD_PROBE2_LEN];
 +extern bool fman_pcd_probe2_valid;
++static bool dpaa_pcd_probe2_en;
++module_param_named(pcd_probe2_enable, dpaa_pcd_probe2_en, bool, 0600);
  static int debug = -1;
  module_param(debug, int, 0444);
  MODULE_PARM_DESC(debug, "Module/Driver verbosity level (0=none,...,16=all)");
-@@ -66,15 +88,18 @@ MODULE_PARM_DESC(tx_timeout, "The Tx timeout in ms");
+@@ -66,15 +90,18 @@ MODULE_PARM_DESC(tx_timeout, "The Tx timeout in ms");
  			  NETIF_MSG_LINK | NETIF_MSG_IFUP | \
  			  NETIF_MSG_IFDOWN | NETIF_MSG_HW)
  
@@ -75,7 +77,7 @@ index 3edc8d142..7fe790657 100644
  
  #define DPAA_CS_THRESHOLD_1G 0x06000000
  /* Egress congestion threshold on 1G ports, range 0x1000 .. 0x10000000
-@@ -144,7 +169,7 @@ MODULE_PARM_DESC(tx_timeout, "The Tx timeout in ms");
+@@ -144,7 +171,7 @@ MODULE_PARM_DESC(tx_timeout, "The Tx timeout in ms");
  #define DPAA_BUFF_RELEASE_MAX 8 /* maximum number of buffers released at once */
  
  #define FSL_DPAA_BPID_INV		0xff
@@ -84,7 +86,7 @@ index 3edc8d142..7fe790657 100644
  #define FSL_DPAA_ETH_REFILL_THRESHOLD	80
  
  #define DPAA_TX_PRIV_DATA_SIZE	16
-@@ -153,7 +178,7 @@ MODULE_PARM_DESC(tx_timeout, "The Tx timeout in ms");
+@@ -153,7 +180,7 @@ MODULE_PARM_DESC(tx_timeout, "The Tx timeout in ms");
  #define DPAA_HASH_RESULTS_SIZE 8
  #define DPAA_HWA_SIZE (DPAA_PARSE_RESULTS_SIZE + DPAA_TIME_STAMP_SIZE \
  		       + DPAA_HASH_RESULTS_SIZE)
@@ -93,7 +95,7 @@ index 3edc8d142..7fe790657 100644
  					XDP_PACKET_HEADROOM - DPAA_HWA_SIZE)
  #ifdef CONFIG_DPAA_ERRATUM_A050385
  #define DPAA_RX_PRIV_DATA_A050385_SIZE (DPAA_A050385_ALIGN - DPAA_HWA_SIZE)
-@@ -164,11 +189,8 @@ MODULE_PARM_DESC(tx_timeout, "The Tx timeout in ms");
+@@ -164,11 +191,8 @@ MODULE_PARM_DESC(tx_timeout, "The Tx timeout in ms");
  #define DPAA_RX_PRIV_DATA_SIZE DPAA_RX_PRIV_DATA_DEFAULT_SIZE
  #endif
  
@@ -105,7 +107,7 @@ index 3edc8d142..7fe790657 100644
  
  struct fm_port_fqs {
  	struct dpaa_fq *tx_defq;
-@@ -181,7 +203,20 @@ struct fm_port_fqs {
+@@ -181,7 +205,20 @@ struct fm_port_fqs {
  /* All the dpa bps in use at any moment */
  static struct dpaa_bp *dpaa_bp_array[BM_MAX_NUM_OF_POOLS];
  
@@ -127,7 +129,7 @@ index 3edc8d142..7fe790657 100644
  
  #ifdef CONFIG_DPAA_ERRATUM_A050385
  #define dpaa_bp_size(raw_size) (SKB_WITH_OVERHEAD(raw_size) & \
-@@ -206,6 +241,12 @@ static int dpaa_netdev_init(struct net_device *net_dev,
+@@ -206,6 +243,12 @@ static int dpaa_netdev_init(struct net_device *net_dev,
  	struct dpaa_priv *priv = netdev_priv(net_dev);
  	struct device *dev = net_dev->dev.parent;
  	struct mac_device *mac_dev = priv->mac_dev;
@@ -140,7 +142,7 @@ index 3edc8d142..7fe790657 100644
  	struct dpaa_percpu_priv *percpu_priv;
  	const u8 *mac_addr;
  	int i, err;
-@@ -231,6 +272,30 @@ static int dpaa_netdev_init(struct net_device *net_dev,
+@@ -231,6 +274,30 @@ static int dpaa_netdev_init(struct net_device *net_dev,
  				 NETIF_F_RXHASH);
  
  	net_dev->hw_features |= NETIF_F_SG | NETIF_F_HIGHDMA;
@@ -171,7 +173,7 @@ index 3edc8d142..7fe790657 100644
  	/* The kernels enables GSO automatically, if we declare NETIF_F_SG.
  	 * For conformity, we'll still declare GSO explicitly.
  	 */
-@@ -247,7 +312,8 @@ static int dpaa_netdev_init(struct net_device *net_dev,
+@@ -247,7 +314,8 @@ static int dpaa_netdev_init(struct net_device *net_dev,
  
  	net_dev->xdp_features = NETDEV_XDP_ACT_BASIC |
  				NETDEV_XDP_ACT_REDIRECT |
@@ -181,7 +183,7 @@ index 3edc8d142..7fe790657 100644
  
  	if (is_valid_ether_addr(mac_addr)) {
  		memcpy(net_dev->perm_addr, mac_addr, net_dev->addr_len);
-@@ -346,6 +412,9 @@ static void dpaa_tx_timeout(struct net_device *net_dev, unsigned int txqueue)
+@@ -346,6 +414,9 @@ static void dpaa_tx_timeout(struct net_device *net_dev, unsigned int txqueue)
  /* Calculates the statistics for the given device by adding the statistics
   * collected by each CPU.
   */
@@ -191,7 +193,7 @@ index 3edc8d142..7fe790657 100644
  static void dpaa_get_stats64(struct net_device *net_dev,
  			     struct rtnl_link_stats64 *s)
  {
-@@ -365,10 +434,14 @@ static void dpaa_get_stats64(struct net_device *net_dev,
+@@ -365,10 +436,14 @@ static void dpaa_get_stats64(struct net_device *net_dev,
  		for (j = 0; j < numstats; j++)
  			netstats[j] += cpustats[j];
  	}
@@ -208,7 +210,7 @@ index 3edc8d142..7fe790657 100644
  {
  	struct dpaa_priv *priv = netdev_priv(net_dev);
  	int num_txqs_per_tc = dpaa_num_txqs_per_tc();
-@@ -376,12 +449,17 @@ static int dpaa_setup_tc(struct net_device *net_dev, enum tc_setup_type type,
+@@ -376,12 +451,17 @@ static int dpaa_setup_tc(struct net_device *net_dev, enum tc_setup_type type,
  	u8 num_tc;
  	int i;
  
@@ -229,7 +231,7 @@ index 3edc8d142..7fe790657 100644
  	if (num_tc == priv->num_tc)
  		return 0;
  
-@@ -408,6 +486,833 @@ static int dpaa_setup_tc(struct net_device *net_dev, enum tc_setup_type type,
+@@ -408,6 +488,833 @@ out:
  	return 0;
  }
  
@@ -646,7 +648,7 @@ index 3edc8d142..7fe790657 100644
 +
 +	if (!priv->mac_dev)
 +		return -ENODEV;
-+	fm = fman_bind(priv->mac_dev->fman_dev);
++	fm = priv->mac_dev->fman_dev ? dev_get_drvdata(priv->mac_dev->fman_dev) : NULL;
 +	if (!fm)
 +		return -ENODEV;
 +	port_id = fman_port_get_id(priv->mac_dev->port[0]);
@@ -759,7 +761,7 @@ index 3edc8d142..7fe790657 100644
 +
 +	if (!priv->mac_dev)
 +		return -ENODEV;
-+	fm = fman_bind(priv->mac_dev->fman_dev);
++	fm = priv->mac_dev->fman_dev ? dev_get_drvdata(priv->mac_dev->fman_dev) : NULL;
 +	if (!fm)
 +		return -ENODEV;
 +	port_id = fman_port_get_id(priv->mac_dev->port[0]);
@@ -1063,7 +1065,7 @@ index 3edc8d142..7fe790657 100644
  static struct mac_device *dpaa_mac_dev_get(struct platform_device *pdev)
  {
  	struct dpaa_eth_data *eth_data;
-@@ -613,28 +1518,67 @@ static void dpaa_bp_drain(struct dpaa_bp *bp)
+@@ -613,28 +1520,67 @@ static void dpaa_bp_drain(struct dpaa_bp *bp)
  
  static void dpaa_bp_free(struct dpaa_bp *dpaa_bp)
  {
@@ -1135,7 +1137,7 @@ index 3edc8d142..7fe790657 100644
  }
  
  /* Use multiple WQs for FQ assignment:
-@@ -694,7 +1638,7 @@ static inline void dpaa_assign_wq(struct dpaa_fq *fq, int idx)
+@@ -694,7 +1640,7 @@ static inline void dpaa_assign_wq(struct dpaa_fq *fq, int idx)
  	}
  }
  
@@ -1144,7 +1146,7 @@ index 3edc8d142..7fe790657 100644
  				     u32 start, u32 count,
  				     struct list_head *list,
  				     enum dpaa_fq_type fq_type)
-@@ -702,10 +1646,13 @@ static struct dpaa_fq *dpaa_fq_alloc(struct device *dev,
+@@ -702,10 +1648,13 @@ static struct dpaa_fq *dpaa_fq_alloc(struct device *dev,
  	struct dpaa_fq *dpaa_fq;
  	int i;
  
@@ -1160,7 +1162,7 @@ index 3edc8d142..7fe790657 100644
  
  	for (i = 0; i < count; i++) {
  		dpaa_fq[i].fq_type = fq_type;
-@@ -719,19 +1666,20 @@ static struct dpaa_fq *dpaa_fq_alloc(struct device *dev,
+@@ -719,19 +1668,20 @@ static struct dpaa_fq *dpaa_fq_alloc(struct device *dev,
  	return dpaa_fq;
  }
  
@@ -1184,7 +1186,7 @@ index 3edc8d142..7fe790657 100644
  	if (!dpaa_fq)
  		goto fq_alloc_failed;
  
-@@ -750,30 +1698,30 @@ static int dpaa_alloc_all_fqs(struct device *dev, struct list_head *list,
+@@ -750,30 +1700,30 @@ static int dpaa_alloc_all_fqs(struct device *dev, struct list_head *list,
  	     i < (fq_base + 2 * DPAA_ETH_PCD_RXQ_NUM); i++)
  		qman_release_fqid(i);
  
@@ -1220,7 +1222,7 @@ index 3edc8d142..7fe790657 100644
  		goto fq_alloc_failed;
  
  	return 0;
-@@ -823,6 +1771,70 @@ static void dpaa_eth_add_channel(u16 channel, struct device *dev)
+@@ -823,6 +1773,70 @@ static void dpaa_eth_add_channel(u16 channel, struct device *dev)
  	}
  }
  
@@ -1291,7 +1293,7 @@ index 3edc8d142..7fe790657 100644
  /* Congestion group state change notification callback.
   * Stops the device's egress queues while they are congested and
   * wakes them upon exiting congested state.
-@@ -831,17 +1843,27 @@ static void dpaa_eth_add_channel(u16 channel, struct device *dev)
+@@ -831,17 +1845,27 @@ static void dpaa_eth_add_channel(u16 channel, struct device *dev)
  static void dpaa_eth_cgscn(struct qman_portal *qm, struct qman_cgr *cgr,
  			   int congested)
  {
@@ -1324,7 +1326,7 @@ index 3edc8d142..7fe790657 100644
  	}
  }
  
-@@ -851,14 +1873,20 @@ static int dpaa_eth_cgr_init(struct dpaa_priv *priv)
+@@ -851,14 +1875,20 @@ static int dpaa_eth_cgr_init(struct dpaa_priv *priv)
  	u32 cs_th;
  	int err;
  
@@ -1347,7 +1349,7 @@ index 3edc8d142..7fe790657 100644
  
  	/* Enable Congestion State Change Notifications and CS taildrop */
  	memset(&initcgr, 0, sizeof(initcgr));
-@@ -879,24 +1907,150 @@ static int dpaa_eth_cgr_init(struct dpaa_priv *priv)
+@@ -879,24 +1909,150 @@ static int dpaa_eth_cgr_init(struct dpaa_priv *priv)
  	initcgr.we_mask |= cpu_to_be16(QM_CGR_WE_CSTD_EN);
  	initcgr.cgr.cstd_en = QM_CGR_EN;
  
@@ -1370,11 +1372,11 @@ index 3edc8d142..7fe790657 100644
 -			 priv->cgr_data.cgr.chan);
 +			 priv->cgr_data.ctx->cgr.cgrid, priv->mac_dev->addr,
 +			 priv->cgr_data.ctx->cgr.chan);
-+
-+out_error:
-+	return err;
-+}
-+
+ 
+ out_error:
+ 	return err;
+ }
+ 
 +/* F-316: compute shared frame-mode offload TX CGR threshold for speed/MTU. */
 +static u32 dpaa_offload_cgr_frames(const struct dpaa_priv *priv, int speed,
 +				   unsigned int mtu)
@@ -1460,11 +1462,11 @@ index 3edc8d142..7fe790657 100644
 +		 priv->offload_cgr->cgr.cgrid,
 +		 (unsigned long long)qm_cgr_cs_thres_get64(&initcgr.cgr.cs_thres),
 +		 cs_th, priv->net_dev->mtu);
- 
- out_error:
- 	return err;
- }
- 
++
++out_error:
++	return err;
++}
++
 +static void dpaa_offload_cgr_update(struct dpaa_priv *priv, int speed,
 +				    unsigned int mtu)
 +{
@@ -1503,7 +1505,7 @@ index 3edc8d142..7fe790657 100644
  static void dpaa_eth_cgr_set_speed(struct mac_device *mac_dev, int speed)
  {
  	struct net_device *net_dev = to_net_dev(mac_dev->phylink_config.dev);
-@@ -917,9 +2071,10 @@ static void dpaa_eth_cgr_set_speed(struct mac_device *mac_dev, int speed)
+@@ -917,9 +2073,10 @@ static void dpaa_eth_cgr_set_speed(struct mac_device *mac_dev, int speed)
  	}
  	qm_cgr_cs_thres_set64(&opts.cgr.cs_thres, cs_th, 1);
  
@@ -1515,7 +1517,7 @@ index 3edc8d142..7fe790657 100644
  }
  
  static inline void dpaa_setup_ingress(const struct dpaa_priv *priv,
-@@ -978,12 +2133,66 @@ static int dpaa_fq_setup(struct dpaa_priv *priv,
+@@ -978,12 +2135,66 @@ static int dpaa_fq_setup(struct dpaa_priv *priv,
  		case FQ_TYPE_RX_ERROR:
  			dpaa_setup_ingress(priv, fq, &fq_cbs->rx_errq);
  			break;
@@ -1584,7 +1586,7 @@ index 3edc8d142..7fe790657 100644
  		case FQ_TYPE_TX:
  			dpaa_setup_egress(priv, fq, tx_port,
  					  &fq_cbs->egress_ern);
-@@ -1022,7 +2231,8 @@ static inline int dpaa_tx_fq_to_id(const struct dpaa_priv *priv,
+@@ -1022,7 +2233,8 @@ static inline int dpaa_tx_fq_to_id(const struct dpaa_priv *priv,
  	return -EINVAL;
  }
  
@@ -1594,7 +1596,7 @@ index 3edc8d142..7fe790657 100644
  {
  	const struct dpaa_priv	*priv;
  	struct qman_fq *confq = NULL;
-@@ -1076,7 +2286,7 @@ static int dpaa_fq_init(struct dpaa_fq *dpaa_fq, bool td_enable)
+@@ -1076,7 +2288,7 @@ static int dpaa_fq_init(struct dpaa_fq *dpaa_fq, bool td_enable)
  		    dpaa_fq->fq_type == FQ_TYPE_TX_CONF_MQ) {
  			initfq.we_mask |= cpu_to_be16(QM_INITFQ_WE_CGID);
  			initfq.fqd.fq_ctrl |= cpu_to_be16(QM_FQCTRL_CGE);
@@ -1603,7 +1605,7 @@ index 3edc8d142..7fe790657 100644
  			/* Set a fixed overhead accounting, in an attempt to
  			 * reduce the impact of fixed-size skb shells and the
  			 * driver's needed headroom on system memory. This is
-@@ -1094,10 +2304,10 @@ static int dpaa_fq_init(struct dpaa_fq *dpaa_fq, bool td_enable)
+@@ -1094,10 +2306,10 @@ static int dpaa_fq_init(struct dpaa_fq *dpaa_fq, bool td_enable)
  				       (size_t)FSL_QMAN_MAX_OAL));
  		}
  
@@ -1616,7 +1618,7 @@ index 3edc8d142..7fe790657 100644
  		}
  
  		if (dpaa_fq->fq_type == FQ_TYPE_TX) {
-@@ -1115,10 +2325,58 @@ static int dpaa_fq_init(struct dpaa_fq *dpaa_fq, bool td_enable)
+@@ -1115,10 +2327,58 @@ static int dpaa_fq_init(struct dpaa_fq *dpaa_fq, bool td_enable)
  			 * ContextB B0(ASPID): 0 (absolute Virtual Storage ID)
  			 */
  				qm_fqd_context_a_set64(&initfq.fqd,
@@ -1676,7 +1678,7 @@ index 3edc8d142..7fe790657 100644
  		/* Put all the ingress queues in our "ingress CGR". */
  		if (priv->use_ingress_cgr &&
  		    (dpaa_fq->fq_type == FQ_TYPE_RX_DEFAULT ||
-@@ -1126,7 +2384,7 @@ static int dpaa_fq_init(struct dpaa_fq *dpaa_fq, bool td_enable)
+@@ -1126,7 +2386,7 @@ static int dpaa_fq_init(struct dpaa_fq *dpaa_fq, bool td_enable)
  		     dpaa_fq->fq_type == FQ_TYPE_RX_PCD)) {
  			initfq.we_mask |= cpu_to_be16(QM_INITFQ_WE_CGID);
  			initfq.fqd.fq_ctrl |= cpu_to_be16(QM_FQCTRL_CGE);
@@ -1685,7 +1687,7 @@ index 3edc8d142..7fe790657 100644
  			/* Set a fixed overhead accounting, just like for the
  			 * egress CGR.
  			 */
-@@ -1155,7 +2413,10 @@ static int dpaa_fq_init(struct dpaa_fq *dpaa_fq, bool td_enable)
+@@ -1155,7 +2415,10 @@ static int dpaa_fq_init(struct dpaa_fq *dpaa_fq, bool td_enable)
  		if (err < 0) {
  			dev_err(dev, "qman_init_fq(%u) = %d\n",
  				qman_fq_fqid(fq), err);
@@ -1697,7 +1699,7 @@ index 3edc8d142..7fe790657 100644
  			return err;
  		}
  	}
-@@ -1186,27 +2447,38 @@ static int dpaa_fq_init(struct dpaa_fq *dpaa_fq, bool td_enable)
+@@ -1186,27 +2449,38 @@ static int dpaa_fq_init(struct dpaa_fq *dpaa_fq, bool td_enable)
  
  static int dpaa_fq_free_entry(struct device *dev, struct qman_fq *fq)
  {
@@ -1749,7 +1751,7 @@ index 3edc8d142..7fe790657 100644
  		}
  	}
  
-@@ -1218,7 +2490,7 @@ static int dpaa_fq_free_entry(struct device *dev, struct qman_fq *fq)
+@@ -1218,7 +2492,7 @@ static int dpaa_fq_free_entry(struct device *dev, struct qman_fq *fq)
  	qman_destroy_fq(fq);
  	list_del(&dpaa_fq->list);
  
@@ -1758,7 +1760,7 @@ index 3edc8d142..7fe790657 100644
  }
  
  static int dpaa_fq_free(struct device *dev, struct list_head *list)
-@@ -1349,10 +2621,58 @@ static int dpaa_eth_init_ports(struct mac_device *mac_dev,
+@@ -1349,10 +2623,58 @@ static int dpaa_eth_init_ports(struct mac_device *mac_dev,
  	return err;
  }
  
@@ -1818,7 +1820,7 @@ index 3edc8d142..7fe790657 100644
  
  	err = bman_release(dpaa_bp->pool, bmb, cnt);
  	/* Should never occur, address anyway to avoid leaking the buffers */
-@@ -1391,8 +2711,9 @@ static void dpaa_release_sgt_members(struct qm_sg_entry *sgt)
+@@ -1391,8 +2713,9 @@ static void dpaa_release_sgt_members(struct qm_sg_entry *sgt)
  	} while (!qm_sg_entry_is_final(&sgt[i - 1]));
  }
  
@@ -1830,7 +1832,7 @@ index 3edc8d142..7fe790657 100644
  {
  	struct qm_sg_entry *sgt;
  	struct dpaa_bp *dpaa_bp;
-@@ -1429,7 +2750,61 @@ static void dpaa_fd_release(const struct net_device *net_dev,
+@@ -1429,7 +2752,61 @@ static void dpaa_fd_release(const struct net_device *net_dev,
  	dpaa_bman_release(dpaa_bp, &bmb, 1);
  }
  
@@ -1893,7 +1895,7 @@ index 3edc8d142..7fe790657 100644
  		      const union qm_mr_entry *msg)
  {
  	switch (msg->ern.rc & QM_MR_RC_MASK) {
-@@ -1567,7 +2942,7 @@ static int dpaa_bp_add_8_bufs(const struct dpaa_bp *dpaa_bp)
+@@ -1567,7 +2944,7 @@ static int dpaa_bp_add_8_bufs(const struct dpaa_bp *dpaa_bp)
  	u8 i;
  
  	for (i = 0; i < 8; i++) {
@@ -1902,7 +1904,7 @@ index 3edc8d142..7fe790657 100644
  		if (unlikely(!p)) {
  			netdev_err(net_dev, "dev_alloc_pages() failed\n");
  			goto release_previous_buffs;
-@@ -1676,7 +3051,7 @@ static int dpaa_eth_refill_bpools(struct dpaa_priv *priv)
+@@ -1676,7 +3053,7 @@ static int dpaa_eth_refill_bpools(struct dpaa_priv *priv)
   * No skb backpointer is set when transmitting XDP frames. Cleanup the buffer
   * and return NULL in this case.
   */
@@ -1911,7 +1913,7 @@ index 3edc8d142..7fe790657 100644
  					  const struct qm_fd *fd, bool ts)
  {
  	const enum dma_data_direction dma_dir = DMA_TO_DEVICE;
-@@ -1684,12 +3059,24 @@ static struct sk_buff *dpaa_cleanup_tx_fd(const struct dpaa_priv *priv,
+@@ -1684,12 +3061,24 @@ static struct sk_buff *dpaa_cleanup_tx_fd(const struct dpaa_priv *priv,
  	struct skb_shared_hwtstamps shhwtstamps;
  	dma_addr_t addr = qm_fd_addr(fd);
  	void *vaddr = phys_to_virt(addr);
@@ -1936,7 +1938,7 @@ index 3edc8d142..7fe790657 100644
  	if (unlikely(qm_fd_get_format(fd) == qm_fd_sg)) {
  		dma_unmap_page(priv->tx_dma_dev, addr,
  			       qm_fd_get_offset(fd) + DPAA_SGT_SIZE,
-@@ -1801,7 +3188,7 @@ static struct sk_buff *contig_fd_to_skb(const struct dpaa_priv *priv,
+@@ -1801,7 +3190,7 @@ static struct sk_buff *contig_fd_to_skb(const struct dpaa_priv *priv,
  	return skb;
  
  free_buffer:
@@ -1945,7 +1947,7 @@ index 3edc8d142..7fe790657 100644
  	return NULL;
  }
  
-@@ -1908,7 +3295,7 @@ static struct sk_buff *sg_fd_to_skb(const struct dpaa_priv *priv,
+@@ -1908,7 +3297,7 @@ static struct sk_buff *sg_fd_to_skb(const struct dpaa_priv *priv,
  	WARN_ONCE(i == DPAA_SGT_MAX_ENTRIES, "No final bit on SGT\n");
  
  	/* free the SG table buffer */
@@ -1954,7 +1956,7 @@ index 3edc8d142..7fe790657 100644
  
  	return skb;
  
-@@ -1921,7 +3308,7 @@ static struct sk_buff *sg_fd_to_skb(const struct dpaa_priv *priv,
+@@ -1921,7 +3310,7 @@ free_buffers:
  		if (j > i)
  			dma_unmap_page(priv->rx_dma_dev, qm_sg_addr(&sgt[j]),
  				       DPAA_BP_RAW_SIZE, DMA_FROM_DEVICE);
@@ -1963,7 +1965,7 @@ index 3edc8d142..7fe790657 100644
  		/* counters 0..i-1 were decremented */
  		if (j >= i) {
  			dpaa_bp = dpaa_bpid2pool(sgt[j].bpid);
-@@ -1935,7 +3322,7 @@ static struct sk_buff *sg_fd_to_skb(const struct dpaa_priv *priv,
+@@ -1935,7 +3324,7 @@ free_buffers:
  			break;
  	}
  	/* free the SGT fragment */
@@ -1972,7 +1974,7 @@ index 3edc8d142..7fe790657 100644
  
  	return NULL;
  }
-@@ -2109,9 +3496,35 @@ static inline int dpaa_xmit(struct dpaa_priv *priv,
+@@ -2109,9 +3498,35 @@ static inline int dpaa_xmit(struct dpaa_priv *priv,
  	struct qman_fq *egress_fq;
  	int err, i;
  
@@ -2010,10 +2012,14 @@ index 3edc8d142..7fe790657 100644
  
  	/* Trace this Tx fd */
  	trace_dpaa_tx_fd(priv->net_dev, egress_fq, fd);
-@@ -2407,6 +3820,23 @@ static void dpaa_rx_error(struct net_device *net_dev,
- 	dpaa_fd_release(net_dev, fd);
- }
+@@ -2404,7 +3819,24 @@ static void dpaa_rx_error(struct net_device *net_dev,
+ 	if (be32_to_cpu(fd->status) & FM_FD_ERR_PRS_HDR_ERR)
+ 		percpu_priv->rx_errors.phe++;
  
+-	dpaa_fd_release(net_dev, fd);
++	dpaa_fd_release(net_dev, fd);
++}
++
 +/* A zero-copy XSK Tx frame on an error path is not an skb: the flavor module
 + * completes its chunk to the XSK ring instead.
 + */
@@ -2029,12 +2035,10 @@ index 3edc8d142..7fe790657 100644
 +		claimed = ops->tx_err_zc((struct dpaa_priv *)priv, fd);
 +	rcu_read_unlock();
 +	return claimed;
-+}
-+
+ }
+ 
  static void dpaa_tx_error(struct net_device *net_dev,
- 			  const struct dpaa_priv *priv,
- 			  struct dpaa_percpu_priv *percpu_priv,
-@@ -2421,6 +3851,13 @@ static void dpaa_tx_error(struct net_device *net_dev,
+@@ -2421,6 +3853,13 @@ static void dpaa_tx_error(struct net_device *net_dev,
  
  	percpu_priv->stats.tx_errors++;
  
@@ -2048,7 +2052,7 @@ index 3edc8d142..7fe790657 100644
  	skb = dpaa_cleanup_tx_fd(priv, fd, false);
  	dev_kfree_skb(skb);
  }
-@@ -2429,22 +3866,86 @@ static int dpaa_eth_poll(struct napi_struct *napi, int budget)
+@@ -2429,22 +3868,86 @@ static int dpaa_eth_poll(struct napi_struct *napi, int budget)
  {
  	struct dpaa_napi_portal *np =
  			container_of(napi, struct dpaa_napi_portal, napi);
@@ -2144,7 +2148,7 @@ index 3edc8d142..7fe790657 100644
  	return cleaned;
  }
  
-@@ -2467,6 +3968,12 @@ static void dpaa_tx_conf(struct net_device *net_dev,
+@@ -2467,6 +3970,12 @@ static void dpaa_tx_conf(struct net_device *net_dev,
  
  	percpu_priv->tx_confirm++;
  
@@ -2157,7 +2161,7 @@ index 3edc8d142..7fe790657 100644
  	skb = dpaa_cleanup_tx_fd(priv, fd, true);
  
  	consume_skb(skb);
-@@ -2500,6 +4007,30 @@ static enum qman_cb_dqrr_result rx_error_dqrr(struct qman_portal *portal,
+@@ -2500,6 +4009,30 @@ static enum qman_cb_dqrr_result rx_error_dqrr(struct qman_portal *portal,
  
  	net_dev = dpaa_fq->net_dev;
  	priv = netdev_priv(net_dev);
@@ -2188,7 +2192,7 @@ index 3edc8d142..7fe790657 100644
  	dpaa_bp = dpaa_bpid2pool(dq->fd.bpid);
  	if (!dpaa_bp)
  		return qman_cb_dqrr_consume;
-@@ -2643,7 +4174,7 @@ static u32 dpaa_run_xdp(struct dpaa_priv *priv, struct qm_fd *fd, void *vaddr,
+@@ -2643,7 +4176,7 @@ static u32 dpaa_run_xdp(struct dpaa_priv *priv, struct qm_fd *fd, void *vaddr,
  		xdp.frame_sz = DPAA_BP_RAW_SIZE;
  		xdpf = xdp_convert_buff_to_frame(&xdp);
  		if (unlikely(!xdpf)) {
@@ -2197,7 +2201,7 @@ index 3edc8d142..7fe790657 100644
  			break;
  		}
  
-@@ -2659,7 +4190,7 @@ static u32 dpaa_run_xdp(struct dpaa_priv *priv, struct qm_fd *fd, void *vaddr,
+@@ -2659,7 +4192,7 @@ static u32 dpaa_run_xdp(struct dpaa_priv *priv, struct qm_fd *fd, void *vaddr,
  		err = xdp_do_redirect(priv->net_dev, &xdp, xdp_prog);
  		if (err) {
  			trace_xdp_exception(priv->net_dev, xdp_prog, xdp_act);
@@ -2206,7 +2210,7 @@ index 3edc8d142..7fe790657 100644
  		}
  		break;
  	default:
-@@ -2670,10 +4201,16 @@ static u32 dpaa_run_xdp(struct dpaa_priv *priv, struct qm_fd *fd, void *vaddr,
+@@ -2670,10 +4203,16 @@ static u32 dpaa_run_xdp(struct dpaa_priv *priv, struct qm_fd *fd, void *vaddr,
  		fallthrough;
  	case XDP_DROP:
  		/* Free the buffer */
@@ -2224,7 +2228,7 @@ index 3edc8d142..7fe790657 100644
  	return xdp_act;
  }
  
-@@ -2689,7 +4226,6 @@ static enum qman_cb_dqrr_result rx_default_dqrr(struct qman_portal *portal,
+@@ -2689,7 +4228,6 @@ static enum qman_cb_dqrr_result rx_default_dqrr(struct qman_portal *portal,
  	struct dpaa_percpu_priv *percpu_priv;
  	const struct qm_fd *fd = &dq->fd;
  	dma_addr_t addr = qm_fd_addr(fd);
@@ -2232,7 +2236,7 @@ index 3edc8d142..7fe790657 100644
  	enum qm_fd_format fd_format;
  	struct net_device *net_dev;
  	u32 fd_status, hash_offset;
-@@ -2709,20 +4245,129 @@ static enum qman_cb_dqrr_result rx_default_dqrr(struct qman_portal *portal,
+@@ -2709,20 +4247,95 @@ static enum qman_cb_dqrr_result rx_default_dqrr(struct qman_portal *portal,
  	fd_format = qm_fd_get_format(fd);
  	net_dev = dpaa_fq->net_dev;
  	priv = netdev_priv(net_dev);
@@ -2297,49 +2301,15 @@ index 3edc8d142..7fe790657 100644
 +	 * the rcu_dereference returns NULL on every FD and this branch is
 +	 * effectively dead code, preserving byte-identical mainline behaviour.
 +	 */
-+	{
++	if (unlikely(READ_ONCE(priv->xsk_port))) {
 +		u16 _band = dpaa_fq_to_qband(priv, fq->fqid);
 +		struct xsk_buff_pool *_xp;
 +
 +		rcu_read_lock();
 +		_xp = rcu_dereference(priv->xsk_pool[_band]);
-+		if (_xp) {
++		if (_xp)
 +			priv->xsk_rx_branch++;
-+			/* The 0093/0096 recognition + Recover oracles that lived here
-+ * were relocated by 0114 into af_xdp_pool_rx_hook(): the 0103f/0110
-+ * dispatch above consumes ZC frames before this probe runs, so the
-+ * increments were dead.  xsk_rx_branch (0083) remains as the
-+ * band-has-bound-pool diagnostic for frames the hook declined.
-+ */
-+		}
 +		rcu_read_unlock();
-+	}
-+
-+	/* M3-3 step 7 sub-increment 4b (patch 0103b): true-ZC RX consume.
-+	 * Give the flavor module first crack at the FD. If it returns true,
-+	 * the FD was DMA'd by FMan into a dedicated XSK BMan chunk
-+	 * (fd->bpid == priv->xsk_bpid[band]); the flavor has Recovered the
-+	 * xdp_buff from the 0103a reverse map and xdp_do_redirect()ed it
-+	 * into the XSKMAP (or dropped it per the XDP prog). We MUST NOT
-+	 * dma_unmap_page() / build_skb() it -- the chunk is XSK-pool-owned,
-+	 * not a kernel page-pool page. Consume the FD and return. Strictly
-+	 * NAPI-context (rx_default_dqrr runs under qman_p_poll_dqrr). With
-+	 * no flavor module loaded (default flavor) ops is NULL and the fast
-+	 * path falls through to the unchanged mainline skbuf path verbatim.
-+	 * Dormant until the attach-time reprogram-WRITE makes FMan DMA into
-+	 * XSK chunks. Spec sec 6.1.7 mechanism 2 (Recover) + sec 6.1.16.
-+	 */
-+	{
-+		const struct dpaa_qmgmt_ops *ops;
-+		bool zc_consumed = false;
-+
-+		rcu_read_lock();
-+		ops = rcu_dereference(priv->qmgmt_ops);
-+		if (ops && ops->rx_hook)
-+			zc_consumed = ops->rx_hook(priv, fq, dq);
-+		rcu_read_unlock();
-+		if (zc_consumed)
-+			return qman_cb_dqrr_consume;
 +	}
  
  	/* Trace the Rx fd */
@@ -2363,7 +2333,7 @@ index 3edc8d142..7fe790657 100644
  	/* Make sure we didn't run out of buffers */
  	if (unlikely(dpaa_eth_refill_bpools(priv))) {
  		/* Unable to refill the buffer pool due to insufficient
-@@ -2743,6 +4388,21 @@ static enum qman_cb_dqrr_result rx_default_dqrr(struct qman_portal *portal,
+@@ -2743,6 +4356,21 @@ static enum qman_cb_dqrr_result rx_default_dqrr(struct qman_portal *portal,
  		return qman_cb_dqrr_consume;
  	}
  
@@ -2385,7 +2355,7 @@ index 3edc8d142..7fe790657 100644
  	dma_unmap_page(dpaa_bp->priv->rx_dma_dev, addr, DPAA_BP_RAW_SIZE,
  		       DMA_FROM_DEVICE);
  
-@@ -2767,18 +4427,45 @@ static enum qman_cb_dqrr_result rx_default_dqrr(struct qman_portal *portal,
+@@ -2767,18 +4395,46 @@ static enum qman_cb_dqrr_result rx_default_dqrr(struct qman_portal *portal,
  			WARN_ONCE(1, "fman_port_get_tstamp failed!\n");
  	}
  
@@ -2413,7 +2383,8 @@ index 3edc8d142..7fe790657 100644
 +		 * provenance). */
 +		/* F-258: also any port's contiguous PPPoE session frame
 +		 * (T-M6-SP4 hard-parser probe). */
-+		if (vaddr && hash_offset >= 0x28 &&
++		if (unlikely(READ_ONCE(dpaa_pcd_probe2_en)) &&
++		    vaddr && hash_offset >= 0x28 &&
 +		    (!strcmp(net_dev->name, "eth1") ||
 +		     (fd_format == qm_fd_contig &&
 +		      qm_fd_get_length(fd) >= ETH_HLEN &&
@@ -2433,7 +2404,7 @@ index 3edc8d142..7fe790657 100644
  		if (xdp_act != XDP_PASS) {
  			percpu_stats->rx_packets++;
  			percpu_stats->rx_bytes += qm_fd_get_length(fd);
-@@ -2793,7 +4480,7 @@ static enum qman_cb_dqrr_result rx_default_dqrr(struct qman_portal *portal,
+@@ -2793,7 +4449,7 @@ static enum qman_cb_dqrr_result rx_default_dqrr(struct qman_portal *portal,
  			WARN_ONCE(1, "S/G frames not supported under XDP\n");
  			sgt = vaddr + qm_fd_get_offset(fd);
  			dpaa_release_sgt_members(sgt);
@@ -2442,7 +2413,7 @@ index 3edc8d142..7fe790657 100644
  			return qman_cb_dqrr_consume;
  		}
  		skb = sg_fd_to_skb(priv, fd);
-@@ -2825,14 +4512,15 @@ static enum qman_cb_dqrr_result rx_default_dqrr(struct qman_portal *portal,
+@@ -2825,14 +4481,15 @@ static enum qman_cb_dqrr_result rx_default_dqrr(struct qman_portal *portal,
  
  	skb_len = skb->len;
  
@@ -2463,7 +2434,7 @@ index 3edc8d142..7fe790657 100644
  	return qman_cb_dqrr_consume;
  }
  
-@@ -2901,6 +4589,13 @@ static void egress_ern(struct qman_portal *portal,
+@@ -2901,6 +4558,13 @@ static void egress_ern(struct qman_portal *portal,
  	percpu_priv->stats.tx_fifo_errors++;
  	count_ern(percpu_priv, msg);
  
@@ -2477,7 +2448,7 @@ index 3edc8d142..7fe790657 100644
  	skb = dpaa_cleanup_tx_fd(priv, fd, false);
  	dev_kfree_skb_any(skb);
  }
-@@ -2913,30 +4608,22 @@ static const struct dpaa_fq_cbs dpaa_fq_cbs = {
+@@ -2913,30 +4577,22 @@ static const struct dpaa_fq_cbs dpaa_fq_cbs = {
  	.egress_ern = { .cb = { .ern = egress_ern } }
  };
  
@@ -2521,7 +2492,7 @@ index 3edc8d142..7fe790657 100644
  }
  
  static int dpaa_open(struct net_device *net_dev)
-@@ -2947,13 +4634,37 @@ static int dpaa_open(struct net_device *net_dev)
+@@ -2947,13 +4603,37 @@ static int dpaa_open(struct net_device *net_dev)
  
  	priv = netdev_priv(net_dev);
  	mac_dev = priv->mac_dev;
@@ -2560,7 +2531,7 @@ index 3edc8d142..7fe790657 100644
  	for (i = 0; i < ARRAY_SIZE(mac_dev->port); i++) {
  		err = fman_port_enable(mac_dev->port[i]);
  		if (err)
-@@ -2977,21 +4688,6 @@ static int dpaa_open(struct net_device *net_dev)
+@@ -2977,21 +4657,6 @@ mac_start_failed:
  	phylink_disconnect_phy(mac_dev->phylink);
  
  phy_init_failed:
@@ -2582,7 +2553,7 @@ index 3edc8d142..7fe790657 100644
  	return err;
  }
  
-@@ -3016,10 +4712,26 @@ static int dpaa_change_mtu(struct net_device *net_dev, int new_mtu)
+@@ -3016,10 +4681,26 @@ static int dpaa_change_mtu(struct net_device *net_dev, int new_mtu)
  {
  	struct dpaa_priv *priv = netdev_priv(net_dev);
  
@@ -2609,7 +2580,7 @@ index 3edc8d142..7fe790657 100644
  	return 0;
  }
  
-@@ -3027,8 +4739,6 @@ static int dpaa_setup_xdp(struct net_device *net_dev, struct netdev_bpf *bpf)
+@@ -3027,8 +4708,6 @@ static int dpaa_setup_xdp(struct net_device *net_dev, struct netdev_bpf *bpf)
  {
  	struct dpaa_priv *priv = netdev_priv(net_dev);
  	struct bpf_prog *old_prog;
@@ -2618,7 +2589,7 @@ index 3edc8d142..7fe790657 100644
  
  	/* S/G fragments are not supported in XDP-mode */
  	if (bpf->prog && !xdp_validate_mtu(priv, net_dev->mtu)) {
-@@ -3036,31 +4746,86 @@ static int dpaa_setup_xdp(struct net_device *net_dev, struct netdev_bpf *bpf)
+@@ -3036,31 +4715,86 @@ static int dpaa_setup_xdp(struct net_device *net_dev, struct netdev_bpf *bpf)
  		return -EINVAL;
  	}
  
@@ -2718,7 +2689,7 @@ index 3edc8d142..7fe790657 100644
  	default:
  		return -EINVAL;
  	}
-@@ -3143,10 +4908,111 @@ static int dpaa_ioctl(struct net_device *net_dev, struct ifreq *rq, int cmd)
+@@ -3143,10 +4877,111 @@ static int dpaa_ioctl(struct net_device *net_dev, struct ifreq *rq, int cmd)
  	return phylink_mii_ioctl(priv->mac_dev->phylink, rq, cmd);
  }
  
@@ -2795,7 +2766,7 @@ index 3edc8d142..7fe790657 100644
 +if (!priv->mac_dev)
 +return -ENODEV;
 +
-+fm = fman_bind(priv->mac_dev->fman_dev);
++fm = priv->mac_dev->fman_dev ? dev_get_drvdata(priv->mac_dev->fman_dev) : NULL;
 +if (!fm)
 +return -ENODEV;
 +port_id = (u8)fman_port_get_qman_channel_id(priv->mac_dev->port[RX]);
@@ -2831,7 +2802,7 @@ index 3edc8d142..7fe790657 100644
  	.ndo_tx_timeout = dpaa_tx_timeout,
  	.ndo_get_stats64 = dpaa_get_stats64,
  	.ndo_set_mac_address = dpaa_set_mac_address,
-@@ -3157,10 +5023,19 @@ static const struct net_device_ops dpaa_ops = {
+@@ -3157,10 +4992,19 @@ static const struct net_device_ops dpaa_ops = {
  	.ndo_change_mtu = dpaa_change_mtu,
  	.ndo_bpf = dpaa_xdp,
  	.ndo_xdp_xmit = dpaa_xdp_xmit,
@@ -2851,7 +2822,7 @@ index 3edc8d142..7fe790657 100644
  static int dpaa_napi_add(struct net_device *net_dev)
  {
  	struct dpaa_priv *priv = netdev_priv(net_dev);
-@@ -3171,6 +5046,7 @@ static int dpaa_napi_add(struct net_device *net_dev)
+@@ -3171,6 +5015,7 @@ static int dpaa_napi_add(struct net_device *net_dev)
  		percpu_priv = per_cpu_ptr(priv->percpu_priv, cpu);
  
  		netif_napi_add(net_dev, &percpu_priv->np.napi, dpaa_eth_poll);
@@ -2859,7 +2830,7 @@ index 3edc8d142..7fe790657 100644
  	}
  
  	return 0;
-@@ -3185,6 +5061,7 @@ static void dpaa_napi_del(struct net_device *net_dev)
+@@ -3185,6 +5030,7 @@ static void dpaa_napi_del(struct net_device *net_dev)
  	for_each_possible_cpu(cpu) {
  		percpu_priv = per_cpu_ptr(priv->percpu_priv, cpu);
  
@@ -2867,7 +2838,7 @@ index 3edc8d142..7fe790657 100644
  		__netif_napi_del(&percpu_priv->np.napi);
  	}
  	synchronize_net();
-@@ -3206,14 +5083,16 @@ static struct dpaa_bp *dpaa_bp_alloc(struct device *dev)
+@@ -3206,14 +5052,16 @@ static struct dpaa_bp *dpaa_bp_alloc(struct device *dev)
  {
  	struct dpaa_bp *dpaa_bp;
  
@@ -2887,7 +2858,7 @@ index 3edc8d142..7fe790657 100644
  
  	dpaa_bp->config_count = FSL_DPAA_ETH_MAX_BUF_COUNT;
  
-@@ -3227,6 +5106,13 @@ static struct dpaa_bp *dpaa_bp_alloc(struct device *dev)
+@@ -3227,6 +5075,13 @@ static struct dpaa_bp *dpaa_bp_alloc(struct device *dev)
   * We won't be sending congestion notifications to FMan; for now, we just use
   * this CGR to generate enqueue rejections to FMan in order to drop the frames
   * before they reach our ingress queues and eat up memory.
@@ -2901,7 +2872,7 @@ index 3edc8d142..7fe790657 100644
   */
  static int dpaa_ingress_cgr_init(struct dpaa_priv *priv)
  {
-@@ -3234,8 +5120,14 @@ static int dpaa_ingress_cgr_init(struct dpaa_priv *priv)
+@@ -3234,8 +5089,14 @@ static int dpaa_ingress_cgr_init(struct dpaa_priv *priv)
  	u32 cs_th;
  	int err;
  
@@ -2917,7 +2888,7 @@ index 3edc8d142..7fe790657 100644
  		if (netif_msg_drv(priv))
  			pr_err("Error %d allocating CGR ID\n", err);
  		goto out_error;
-@@ -3243,9 +5135,12 @@ static int dpaa_ingress_cgr_init(struct dpaa_priv *priv)
+@@ -3243,9 +5104,12 @@ static int dpaa_ingress_cgr_init(struct dpaa_priv *priv)
  
  	/* Enable CS TD, but disable Congestion State Change Notifications. */
  	memset(&initcgr, 0, sizeof(initcgr));
@@ -2933,7 +2904,7 @@ index 3edc8d142..7fe790657 100644
  	qm_cgr_cs_thres_set64(&initcgr.cgr.cs_thres, cs_th, 1);
  
  	initcgr.we_mask |= cpu_to_be16(QM_CGR_WE_CSTD_EN);
-@@ -3254,18 +5149,19 @@ static int dpaa_ingress_cgr_init(struct dpaa_priv *priv)
+@@ -3254,18 +5118,19 @@ static int dpaa_ingress_cgr_init(struct dpaa_priv *priv)
  	/* This CGR will be associated with the SWP affined to the current CPU.
  	 * However, we'll place all our ingress FQs in it.
  	 */
@@ -2957,7 +2928,7 @@ index 3edc8d142..7fe790657 100644
  
  	priv->use_ingress_cgr = true;
  
-@@ -3310,7 +5206,9 @@ static int dpaa_eth_probe(struct platform_device *pdev)
+@@ -3310,7 +5175,9 @@ static int dpaa_eth_probe(struct platform_device *pdev)
  	struct dpaa_priv *priv = NULL;
  	struct fm_port_fqs port_fqs;
  	struct mac_device *mac_dev;
@@ -2968,7 +2939,7 @@ index 3edc8d142..7fe790657 100644
  	struct device *dev;
  
  	dev = &pdev->dev;
-@@ -3349,7 +5247,8 @@ static int dpaa_eth_probe(struct platform_device *pdev)
+@@ -3349,7 +5216,8 @@ static int dpaa_eth_probe(struct platform_device *pdev)
  	/* Allocate this early, so we can store relevant information in
  	 * the private area
  	 */
@@ -2978,7 +2949,7 @@ index 3edc8d142..7fe790657 100644
  	if (!net_dev) {
  		dev_err(dev, "alloc_etherdev_mq() failed\n");
  		return -ENOMEM;
-@@ -3357,6 +5256,8 @@ static int dpaa_eth_probe(struct platform_device *pdev)
+@@ -3357,6 +5225,8 @@ static int dpaa_eth_probe(struct platform_device *pdev)
  
  	/* Do this here, so we can be verbose early */
  	SET_NETDEV_DEV(net_dev, dev->parent);
@@ -2987,7 +2958,7 @@ index 3edc8d142..7fe790657 100644
  	dev_set_drvdata(dev, net_dev);
  
  	priv = netdev_priv(net_dev);
-@@ -3364,17 +5265,33 @@ static int dpaa_eth_probe(struct platform_device *pdev)
+@@ -3364,17 +5234,33 @@ static int dpaa_eth_probe(struct platform_device *pdev)
  
  	priv->msg_enable = netif_msg_init(debug, DPAA_MSG_DEFAULT);
  
@@ -3027,7 +2998,7 @@ index 3edc8d142..7fe790657 100644
  	if (!priv->conf_fqs) {
  		err = -ENOMEM;
  		goto free_netdev;
-@@ -3426,16 +5343,17 @@ static int dpaa_eth_probe(struct platform_device *pdev)
+@@ -3426,16 +5312,17 @@ static int dpaa_eth_probe(struct platform_device *pdev)
  	dpaa_bp->size = dpaa_bp_size(dpaa_bp->raw_size);
  	dpaa_bp->priv = priv;
  
@@ -3047,7 +3018,7 @@ index 3edc8d142..7fe790657 100644
  	if (err < 0) {
  		dev_err(dev, "dpaa_alloc_all_fqs() failed\n");
  		goto free_dpaa_bps;
-@@ -3480,7 +5398,7 @@ static int dpaa_eth_probe(struct platform_device *pdev)
+@@ -3480,7 +5367,7 @@ static int dpaa_eth_probe(struct platform_device *pdev)
  
  	/* Add the FQs to the interface, and make them active */
  	list_for_each_entry_safe(dpaa_fq, tmp, &priv->dpaa_fq_list, list) {
@@ -3056,7 +3027,7 @@ index 3edc8d142..7fe790657 100644
  		if (err < 0)
  			goto free_dpaa_fqs;
  	}
-@@ -3488,6 +5406,13 @@ static int dpaa_eth_probe(struct platform_device *pdev)
+@@ -3488,6 +5375,13 @@ static int dpaa_eth_probe(struct platform_device *pdev)
  	priv->tx_headroom = dpaa_get_headroom(priv->buf_layout, TX);
  	priv->rx_headroom = dpaa_get_headroom(priv->buf_layout, RX);
  
@@ -3070,7 +3041,7 @@ index 3edc8d142..7fe790657 100644
  	/* All real interfaces need their ports initialized */
  	err = dpaa_eth_init_ports(mac_dev, dpaa_bp, &port_fqs,
  				  &priv->buf_layout[0], dev);
-@@ -3497,9 +5422,9 @@ static int dpaa_eth_probe(struct platform_device *pdev)
+@@ -3497,9 +5391,9 @@ static int dpaa_eth_probe(struct platform_device *pdev)
  	/* Rx traffic distribution based on keygen hashing defaults to on */
  	priv->keygen_in_use = true;
  
@@ -3082,7 +3053,7 @@ index 3edc8d142..7fe790657 100644
  		err = -ENOMEM;
  		goto free_dpaa_fqs;
  	}
-@@ -3508,10 +5433,31 @@ static int dpaa_eth_probe(struct platform_device *pdev)
+@@ -3508,10 +5402,31 @@ static int dpaa_eth_probe(struct platform_device *pdev)
  	netif_set_real_num_tx_queues(net_dev,
  				     priv->num_tc * dpaa_num_txqs_per_tc());
  
@@ -3114,7 +3085,7 @@ index 3edc8d142..7fe790657 100644
  
  	err = dpaa_netdev_init(net_dev, &dpaa_ops, tx_timeout);
  	if (err < 0)
-@@ -3525,17 +5471,39 @@ static int dpaa_eth_probe(struct platform_device *pdev)
+@@ -3525,17 +5440,39 @@ static int dpaa_eth_probe(struct platform_device *pdev)
  	return 0;
  
  delete_dpaa_napi:
@@ -3160,7 +3131,7 @@ index 3edc8d142..7fe790657 100644
  	dev_set_drvdata(dev, NULL);
  	free_netdev(net_dev);
  
-@@ -3556,23 +5524,48 @@ static void dpaa_remove(struct platform_device *pdev)
+@@ -3556,23 +5493,48 @@ static void dpaa_remove(struct platform_device *pdev)
  
  	dpaa_eth_sysfs_remove(dev);
  
@@ -3215,7 +3186,7 @@ index 3edc8d142..7fe790657 100644
  
  	free_netdev(net_dev);
  }
-@@ -3589,12 +5582,226 @@ MODULE_DEVICE_TABLE(platform, dpaa_devtype);
+@@ -3589,12 +5551,226 @@ MODULE_DEVICE_TABLE(platform, dpaa_devtype);
  static struct platform_driver dpaa_driver = {
  	.driver = {
  		.name = KBUILD_MODNAME,
@@ -3443,7 +3414,7 @@ index 3edc8d142..7fe790657 100644
  {
  	int err;
 diff --git a/drivers/net/ethernet/freescale/dpaa/dpaa_eth.h b/drivers/net/ethernet/freescale/dpaa/dpaa_eth.h
-index 7ed659eb0..70eeb5e0c 100644
+index 7ed659e..70eeb5e 100644
 --- a/drivers/net/ethernet/freescale/dpaa/dpaa_eth.h
 +++ b/drivers/net/ethernet/freescale/dpaa/dpaa_eth.h
 @@ -8,6 +8,7 @@
@@ -3950,7 +3921,7 @@ index 7ed659eb0..70eeb5e0c 100644
  static inline size_t dpaa_max_num_txqs(void)
  {
 diff --git a/drivers/net/ethernet/freescale/dpaa/dpaa_eth_sysfs.c b/drivers/net/ethernet/freescale/dpaa/dpaa_eth_sysfs.c
-index aad470e9c..6c5b24758 100644
+index aad470e..6c5b247 100644
 --- a/drivers/net/ethernet/freescale/dpaa/dpaa_eth_sysfs.c
 +++ b/drivers/net/ethernet/freescale/dpaa/dpaa_eth_sysfs.c
 @@ -8,6 +8,7 @@
@@ -4074,7 +4045,7 @@ index aad470e9c..6c5b24758 100644
  
  void dpaa_eth_sysfs_init(struct device *dev)
 diff --git a/drivers/net/ethernet/freescale/dpaa/dpaa_ethtool.c b/drivers/net/ethernet/freescale/dpaa/dpaa_ethtool.c
-index d09e456f1..3f25041d3 100644
+index d09e456..3f25041 100644
 --- a/drivers/net/ethernet/freescale/dpaa/dpaa_ethtool.c
 +++ b/drivers/net/ethernet/freescale/dpaa/dpaa_ethtool.c
 @@ -11,8 +11,11 @@
@@ -4260,7 +4231,7 @@ index d09e456f1..3f25041d3 100644
  }
  
  static int dpaa_get_rxfh_fields(struct net_device *dev,
-@@ -467,6 +591,439 @@ static int dpaa_set_coalesce(struct net_device *dev,
+@@ -467,6 +591,439 @@ revert_values:
  	return res;
  }
  

@@ -521,13 +521,19 @@ MODULE_PARM_DESC(ipsec_steer_errors, "Frames from the SEC that were not sent");
 static void fdo_steer_release_fd(const struct qm_fd *fd)
 {
 	struct bm_buffer buf = {};
+	unsigned int tries;
 
 	if (qm_fd_addr(fd) && fd->bpid == bman_get_bpid(steer.pool) &&
 	    qm_fd_get_format(fd) == qm_fd_contig) {
 		bm_buffer_set64(&buf, qm_fd_addr(fd));
 		bm_buffer_set_bpid(&buf, fd->bpid);
-		while (bman_release(steer.pool, &buf, 1))
+		for (tries = 0; tries < 1000; tries++) {
+			if (!bman_release(steer.pool, &buf, 1))
+				return;
 			cpu_relax();
+		}
+		pr_warn_ratelimited("fdo: IPsec: bman_release timed out for bpid %u\n",
+				    fd->bpid);
 	}
 }
 
@@ -780,10 +786,17 @@ static int fdo_steer_start(void)
 			return -ENOMEM;
 		}
 		for (i = 0; i < PAGE_SIZE / STEER_BUF_SIZE; i++) {
+			unsigned int tries;
+
 			bm_buffer_set64(&buf, dma + i * STEER_BUF_SIZE);
 			bm_buffer_set_bpid(&buf, bman_get_bpid(steer.pool));
-			while (bman_release(steer.pool, &buf, 1))
+			for (tries = 0; tries < 1000; tries++) {
+				if (!bman_release(steer.pool, &buf, 1))
+					break;
 				cpu_relax();
+			}
+			if (tries == 1000)
+				return -ETIMEDOUT;
 			steer.bufs++;
 		}
 	}

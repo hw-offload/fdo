@@ -72,10 +72,10 @@ index aa779ca..e411154 100644
  }
 diff --git a/drivers/crypto/caam/esp_sa.c b/drivers/crypto/caam/esp_sa.c
 new file mode 100644
-index 0000000..74a0e6c
+index 0000000..7f3622d
 --- /dev/null
 +++ b/drivers/crypto/caam/esp_sa.c
-@@ -0,0 +1,1104 @@
+@@ -0,0 +1,1106 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * ESP tunnel and transport SAs run by the SEC's IPsec protocol engines, see
@@ -217,6 +217,8 @@ index 0000000..74a0e6c
 +	int i;
 +
 +	memset(s, 0, sizeof(*s));
++	if (!p || !p->cipher || !p->key)
++		return -EINVAL;
 +	for (i = 0; i < ARRAY_SIZE(esp_ciphers); i++)
 +		if (!strcmp(p->cipher, esp_ciphers[i].name))
 +			c = &esp_ciphers[i];
@@ -237,7 +239,7 @@ index 0000000..74a0e6c
 +		if (!strcmp(p->auth, esp_auths[i].name) && p->icv_len == esp_auths[i].icv_len)
 +			s->auth = &esp_auths[i];
 +	/* HMAC hashes a longer key first. No key manager sends one. */
-+	if (!s->auth || !p->auth_key_len || p->auth_key_len > s->auth->block_len)
++	if (!s->auth || !p->auth_key || !p->auth_key_len || p->auth_key_len > s->auth->block_len)
 +		return -EOPNOTSUPP;
 +	return 0;
 +}

@@ -1,5 +1,5 @@
 diff --git a/include/linux/netdevice.h b/include/linux/netdevice.h
-index 6c0c38d88..f4d28406a 100644
+index 6c0c38d..f4d2840 100644
 --- a/include/linux/netdevice.h
 +++ b/include/linux/netdevice.h
 @@ -898,6 +898,7 @@ enum net_device_path_type {
@@ -62,7 +62,7 @@ index 6c0c38d88..f4d28406a 100644
  #endif
  
 diff --git a/include/net/ip_tunnels.h b/include/net/ip_tunnels.h
-index 5cccf4c0e..9abc8e96d 100644
+index 5cccf4c..9abc8e9 100644
 --- a/include/net/ip_tunnels.h
 +++ b/include/net/ip_tunnels.h
 @@ -358,6 +358,32 @@ static inline __be32 tunnel_id_to_key32(__be64 tun_id)
@@ -99,7 +99,7 @@ index 5cccf4c0e..9abc8e96d 100644
  				       int proto,
  				       __be32 daddr, __be32 saddr,
 diff --git a/include/net/netfilter/nf_flow_table.h b/include/net/netfilter/nf_flow_table.h
-index 5b22d31cb..61436c885 100644
+index 5b22d31..61436c8 100644
 --- a/include/net/netfilter/nf_flow_table.h
 +++ b/include/net/netfilter/nf_flow_table.h
 @@ -4,12 +4,14 @@
@@ -230,7 +230,7 @@ index 5b22d31cb..61436c885 100644
  
  int nf_flow_table_offload_setup(struct nf_flowtable *flowtable,
 diff --git a/include/net/xfrm.h b/include/net/xfrm.h
-index 47aae21ea..019352917 100644
+index 47aae21..0193529 100644
 --- a/include/net/xfrm.h
 +++ b/include/net/xfrm.h
 @@ -151,6 +151,13 @@ enum {
@@ -310,7 +310,7 @@ index 47aae21ea..019352917 100644
  {
  }
 diff --git a/net/core/dev.c b/net/core/dev.c
-index fc8b79d60..7a499667c 100644
+index fc8b79d..7a49966 100644
 --- a/net/core/dev.c
 +++ b/net/core/dev.c
 @@ -90,6 +90,9 @@
@@ -335,7 +335,7 @@ index fc8b79d60..7a499667c 100644
  }
  EXPORT_SYMBOL(dev_get_stats);
 diff --git a/net/ipv6/ip6_tunnel.c b/net/ipv6/ip6_tunnel.c
-index 64a184bca..f997a177e 100644
+index 64a184b..f997a17 100644
 --- a/net/ipv6/ip6_tunnel.c
 +++ b/net/ipv6/ip6_tunnel.c
 @@ -1836,6 +1836,74 @@ int ip6_tnl_encap_setup(struct ip6_tnl *t,
@@ -435,7 +435,7 @@ index 64a184bca..f997a177e 100644
  		return -EOPNOTSUPP;
  
 diff --git a/net/ipv6/sit.c b/net/ipv6/sit.c
-index a7ec80021..3181d8ecc 100644
+index a7ec800..3181d8e 100644
 --- a/net/ipv6/sit.c
 +++ b/net/ipv6/sit.c
 @@ -26,6 +26,7 @@
@@ -528,7 +528,7 @@ index a7ec80021..3181d8ecc 100644
  
  static void ipip6_dev_free(struct net_device *dev)
 diff --git a/net/netfilter/nf_flow_table_core.c b/net/netfilter/nf_flow_table_core.c
-index 2aa2647ed..8146a4d71 100644
+index 2aa2647..8146a4d 100644
 --- a/net/netfilter/nf_flow_table_core.c
 +++ b/net/netfilter/nf_flow_table_core.c
 @@ -7,6 +7,10 @@
@@ -1273,7 +1273,7 @@ index 2aa2647ed..8146a4d71 100644
  }
  EXPORT_SYMBOL_GPL(nf_flow_table_free);
 diff --git a/net/netfilter/nf_flow_table_ip.c b/net/netfilter/nf_flow_table_ip.c
-index 19cafae74..e64867d78 100644
+index 19cafae..e64867d 100644
 --- a/net/netfilter/nf_flow_table_ip.c
 +++ b/net/netfilter/nf_flow_table_ip.c
 @@ -18,11 +18,28 @@
@@ -1548,7 +1548,7 @@ index 19cafae74..e64867d78 100644
  	if (ret < 0)
  		return NF_DROP;
 diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
-index 436585922..5acee54d1 100644
+index 4365859..5acee54 100644
 --- a/net/netfilter/nf_flow_table_offload.c
 +++ b/net/netfilter/nf_flow_table_offload.c
 @@ -5,6 +5,8 @@
@@ -1878,7 +1878,7 @@ index 436585922..5acee54d1 100644
  
  	err = flow_offload_rule_add(offload, flow_rule);
  	if (err < 0)
-@@ -989,13 +1181,51 @@ static void flow_offload_work_add(struct flow_offload_work *offload)
+@@ -989,13 +1181,51 @@ out:
  	nf_flow_offload_destroy(flow_rule);
  }
  
@@ -1998,7 +1998,7 @@ index 436585922..5acee54d1 100644
  {
  	if (nf_flowtable_hw_offload(flowtable)) {
 diff --git a/net/netfilter/nf_flow_table_path.c b/net/netfilter/nf_flow_table_path.c
-index 841f09943..7ea5520d8 100644
+index 841f099..7ea5520 100644
 --- a/net/netfilter/nf_flow_table_path.c
 +++ b/net/netfilter/nf_flow_table_path.c
 @@ -3,12 +3,14 @@
@@ -2172,7 +2172,7 @@ index 841f09943..7ea5520d8 100644
  	nft_default_forward_path(route, other_dst, !dir);
  
 diff --git a/net/netfilter/nft_flow_offload.c b/net/netfilter/nft_flow_offload.c
-index d3c5651dd..1b4473b44 100644
+index d3c5651..1b4473b 100644
 --- a/net/netfilter/nft_flow_offload.c
 +++ b/net/netfilter/nft_flow_offload.c
 @@ -61,6 +61,9 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
@@ -2196,7 +2196,7 @@ index d3c5651dd..1b4473b44 100644
  	if (tcph)
  		flow_offload_ct_tcp(ct);
 diff --git a/net/xfrm/xfrm_device.c b/net/xfrm/xfrm_device.c
-index 3bbb970cd..6bd3aa372 100644
+index 3bbb970..081579f 100644
 --- a/net/xfrm/xfrm_device.c
 +++ b/net/xfrm/xfrm_device.c
 @@ -260,11 +260,6 @@ int xfrm_dev_state_add(struct net *net, struct xfrm_state *x,
@@ -2237,7 +2237,7 @@ index 3bbb970cd..6bd3aa372 100644
 +
 +	rcu_read_lock();
 +	dev = READ_ONCE(x->xso.dev);
-+	if (dev)
++	if (dev && dev->xfrmdev_ops && dev->xfrmdev_ops->xdo_dev_packet_output)
 +		err = dev->xfrmdev_ops->xdo_dev_packet_output(x, skb);
 +	rcu_read_unlock();
 +	return err;
@@ -2250,7 +2250,7 @@ index 3bbb970cd..6bd3aa372 100644
 +
 +	rcu_read_lock();
 +	dev = READ_ONCE(x->xso.dev);
-+	if (dev)
++	if (dev && dev->xfrmdev_ops && dev->xfrmdev_ops->xdo_dev_packet_input)
 +		err = dev->xfrmdev_ops->xdo_dev_packet_input(x, skb);
 +	rcu_read_unlock();
 +	return err;
@@ -2260,10 +2260,10 @@ index 3bbb970cd..6bd3aa372 100644
  {
  	int mtu;
 diff --git a/net/xfrm/xfrm_input.c b/net/xfrm/xfrm_input.c
-index 5ed87d513..0bfaed451 100644
+index 5ed87d5..0bfaed4 100644
 --- a/net/xfrm/xfrm_input.c
 +++ b/net/xfrm/xfrm_input.c
-@@ -663,7 +663,10 @@ int xfrm_input(struct sk_buff *skb, int nexthdr, __be32 spi, int encap_type)
+@@ -663,7 +663,10 @@ process:
  			spin_unlock(&x->lock);
  			dev_hold(dev);
  
@@ -2276,7 +2276,7 @@ index 5ed87d513..0bfaed451 100644
  				if (async)
  					dev_put(dev);
 diff --git a/net/xfrm/xfrm_output.c b/net/xfrm/xfrm_output.c
-index 60ffe9549..eb2049ae2 100644
+index 60ffe95..eb2049a 100644
 --- a/net/xfrm/xfrm_output.c
 +++ b/net/xfrm/xfrm_output.c
 @@ -505,7 +505,7 @@ static int xfrm_output_one(struct sk_buff *skb, int err)
@@ -2328,7 +2328,7 @@ index 60ffe9549..eb2049ae2 100644
  
  		sp = secpath_set(skb);
 diff --git a/net/xfrm/xfrm_policy.c b/net/xfrm/xfrm_policy.c
-index d2e938d4d..d6a555fde 100644
+index d2e938d..d6a555f 100644
 --- a/net/xfrm/xfrm_policy.c
 +++ b/net/xfrm/xfrm_policy.c
 @@ -2326,6 +2326,8 @@ static void __xfrm_policy_link(struct xfrm_policy *pol, int dir)
@@ -2376,7 +2376,7 @@ index d2e938d4d..d6a555fde 100644
  
  	/* Stage 4 - delete old state(s) */
  	if (nx_cur) {
-@@ -4780,3 +4786,127 @@ int xfrm_migrate(const struct xfrm_selector *sel, u8 dir, u8 type,
+@@ -4780,3 +4786,127 @@ restore_state:
  }
  EXPORT_SYMBOL(xfrm_migrate);
  #endif
@@ -2505,7 +2505,7 @@ index d2e938d4d..d6a555fde 100644
 +EXPORT_SYMBOL_GPL(xfrm_flowtable_fwd_check);
 +#endif
 diff --git a/net/xfrm/xfrm_state.c b/net/xfrm/xfrm_state.c
-index d7b00be32..0312d9cc0 100644
+index d7b00be..0312d9c 100644
 --- a/net/xfrm/xfrm_state.c
 +++ b/net/xfrm/xfrm_state.c
 @@ -95,23 +95,25 @@ static unsigned int xfrm_seq_hash(struct net *net, u32 seq)
@@ -2550,7 +2550,7 @@ index d7b00be32..0312d9cc0 100644
  
  static void xfrm_hash_transfer(struct hlist_head *list,
 diff --git a/net/xfrm/xfrm_user.c b/net/xfrm/xfrm_user.c
-index 94f73349d..32ea9a00c 100644
+index 94f7334..32ea9a0 100644
 --- a/net/xfrm/xfrm_user.c
 +++ b/net/xfrm/xfrm_user.c
 @@ -2607,11 +2607,15 @@ static int xfrm_set_default(struct sk_buff *skb, struct nlmsghdr *nlh,

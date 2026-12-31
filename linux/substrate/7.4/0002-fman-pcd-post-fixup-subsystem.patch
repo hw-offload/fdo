@@ -1,5 +1,5 @@
 diff --git a/drivers/net/ethernet/freescale/fman/Kconfig b/drivers/net/ethernet/freescale/fman/Kconfig
-index a55542c1a..a91e156b1 100644
+index a55542c..a91e156 100644
 --- a/drivers/net/ethernet/freescale/fman/Kconfig
 +++ b/drivers/net/ethernet/freescale/fman/Kconfig
 @@ -38,3 +38,48 @@ config DPAA_ERRATUM_A050385
@@ -52,7 +52,7 @@ index a55542c1a..a91e156b1 100644
 +
 +	  If unsure, say N.
 diff --git a/drivers/net/ethernet/freescale/fman/Makefile b/drivers/net/ethernet/freescale/fman/Makefile
-index b618091db..753b4634e 100644
+index b618091..753b463 100644
 --- a/drivers/net/ethernet/freescale/fman/Makefile
 +++ b/drivers/net/ethernet/freescale/fman/Makefile
 @@ -6,5 +6,6 @@ obj-$(CONFIG_FSL_FMAN) += fsl_dpaa_fman_port.o
@@ -64,7 +64,7 @@ index b618091db..753b4634e 100644
  fsl_dpaa_mac-objs:= mac.o fman_dtsec.o fman_memac.o fman_tgec.o
 diff --git a/drivers/net/ethernet/freescale/fman/fman-pcd-fe-static-asserts.h b/drivers/net/ethernet/freescale/fman/fman-pcd-fe-static-asserts.h
 new file mode 100644
-index 000000000..19bfc4a7f
+index 0000000..19bfc4a
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/fman/fman-pcd-fe-static-asserts.h
 @@ -0,0 +1,114 @@
@@ -184,10 +184,10 @@ index 000000000..19bfc4a7f
 +#endif /* _FMAN_PCD_FE_STATIC_ASSERTS_H */
 diff --git a/drivers/net/ethernet/freescale/fman/fman_pcd.c b/drivers/net/ethernet/freescale/fman/fman_pcd.c
 new file mode 100644
-index 000000000..b9861a5fc
+index 0000000..fbf5a67
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/fman/fman_pcd.c
-@@ -0,0 +1,10890 @@
+@@ -0,0 +1,10896 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * FMan Parse / Classify / Distribute (PCD) subsystem - orchestration layer.
@@ -8740,6 +8740,8 @@ index 000000000..b9861a5fc
 +	b = *cursor & 0xffff;
 +
 +	spin_lock(&pcd->fe_stats_lock);	/* F-312: what get_stats_checked() holds */
++	/* Order DMA counter loads once per batch instead of stalling per record. */
++	dma_rmb();
 +	t = fman_pcd_ehash_table_by_index(pcd, tbl);
 +	while (t && seen < budget && visited < FMAN_PCD_FE_SCAN_MAX_BUCKETS) {
 +		/* also a cursor left by a larger table that has since gone */
@@ -8751,10 +8753,14 @@ index 000000000..b9861a5fc
 +		hlist_for_each_entry(f, &t->bidx[b], bnode) {
 +			const u8 *r = f->record;
 +
++			if (f->bnode.next) {
++				struct fman_pcd_ehash_flow *nf =
++					hlist_entry(f->bnode.next,
++						    struct fman_pcd_ehash_flow, bnode);
++				prefetch((const u8 *)nf->record + 256);
++			}
 +			if (f->owner != owner || !f->owner_token)
 +				continue;
-+			/* Order the counter loads after the DMA writer's stores. */
-+			dma_rmb();
 +			fn(arg, f->owner_token,
 +			   be64_to_cpu(*(const __be64 *)(r + 256)),
 +			   be64_to_cpu(*(const __be64 *)(r + 264)));
@@ -11080,7 +11086,7 @@ index 000000000..b9861a5fc
 +#endif /* CONFIG_FSL_FMAN_PCD_KUNIT_TEST */
 diff --git a/drivers/net/ethernet/freescale/fman/fman_pcd_cc.c b/drivers/net/ethernet/freescale/fman/fman_pcd_cc.c
 new file mode 100644
-index 000000000..8de2a8159
+index 0000000..8de2a81
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/fman/fman_pcd_cc.c
 @@ -0,0 +1,1193 @@
@@ -12279,7 +12285,7 @@ index 000000000..8de2a8159
 +#endif /* CONFIG_FSL_FMAN_PCD_KUNIT_TEST */
 diff --git a/drivers/net/ethernet/freescale/fman/fman_pcd_cc_test.c b/drivers/net/ethernet/freescale/fman/fman_pcd_cc_test.c
 new file mode 100644
-index 000000000..610a9d71c
+index 0000000..610a9d7
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/fman/fman_pcd_cc_test.c
 @@ -0,0 +1,1523 @@
@@ -13808,7 +13814,7 @@ index 000000000..610a9d71c
 +}
 diff --git a/drivers/net/ethernet/freescale/fman/fman_pcd_dcsr.c b/drivers/net/ethernet/freescale/fman/fman_pcd_dcsr.c
 new file mode 100644
-index 000000000..5ad385412
+index 0000000..5ad3854
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/fman/fman_pcd_dcsr.c
 @@ -0,0 +1,306 @@
@@ -14120,7 +14126,7 @@ index 000000000..5ad385412
 +}
 diff --git a/drivers/net/ethernet/freescale/fman/fman_pcd_hc.c b/drivers/net/ethernet/freescale/fman/fman_pcd_hc.c
 new file mode 100644
-index 000000000..683c4c745
+index 0000000..683c4c7
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/fman/fman_pcd_hc.c
 @@ -0,0 +1,801 @@
@@ -14927,7 +14933,7 @@ index 000000000..683c4c745
 +}
 diff --git a/drivers/net/ethernet/freescale/fman/fman_pcd_internal.h b/drivers/net/ethernet/freescale/fman/fman_pcd_internal.h
 new file mode 100644
-index 000000000..39194f48b
+index 0000000..39194f4
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/fman/fman_pcd_internal.h
 @@ -0,0 +1,111 @@
@@ -15044,7 +15050,7 @@ index 000000000..39194f48b
 +#endif /* __FMAN_PCD_INTERNAL_H */
 diff --git a/drivers/net/ethernet/freescale/fman/fman_pcd_kg.c b/drivers/net/ethernet/freescale/fman/fman_pcd_kg.c
 new file mode 100644
-index 000000000..c46e2ca99
+index 0000000..c46e2ca
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/fman/fman_pcd_kg.c
 @@ -0,0 +1,2067 @@
@@ -17117,7 +17123,7 @@ index 000000000..c46e2ca99
 +/* F-339-KG-END */
 diff --git a/drivers/net/ethernet/freescale/fman/fman_pcd_manip.c b/drivers/net/ethernet/freescale/fman/fman_pcd_manip.c
 new file mode 100644
-index 000000000..a47b80c3c
+index 0000000..a47b80c
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/fman/fman_pcd_manip.c
 @@ -0,0 +1,872 @@
@@ -17995,7 +18001,7 @@ index 000000000..a47b80c3c
 +EXPORT_SYMBOL_GPL(fman_pcd_hm_destroy);
 diff --git a/drivers/net/ethernet/freescale/fman/fman_pcd_plcr.c b/drivers/net/ethernet/freescale/fman/fman_pcd_plcr.c
 new file mode 100644
-index 000000000..e7eb45899
+index 0000000..e7eb458
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/fman/fman_pcd_plcr.c
 @@ -0,0 +1,1074 @@
@@ -19075,7 +19081,7 @@ index 000000000..e7eb45899
 +EXPORT_SYMBOL_GPL(fman_pcd_plcr_read_counters);
 diff --git a/drivers/net/ethernet/freescale/fman/tests/fman_pcd_cc_3tuple_key_test.c b/drivers/net/ethernet/freescale/fman/tests/fman_pcd_cc_3tuple_key_test.c
 new file mode 100644
-index 000000000..c4a2b7aa1
+index 0000000..c4a2b7a
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/fman/tests/fman_pcd_cc_3tuple_key_test.c
 @@ -0,0 +1,125 @@
@@ -19206,7 +19212,7 @@ index 000000000..c4a2b7aa1
 +kunit_test_suite(fman_pcd_cc_3tuple_key_suite);
 diff --git a/drivers/net/ethernet/freescale/fman/tests/fman_pcd_cc_bridge_shadow_test.c b/drivers/net/ethernet/freescale/fman/tests/fman_pcd_cc_bridge_shadow_test.c
 new file mode 100644
-index 000000000..db3c0ed02
+index 0000000..db3c0ed
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/fman/tests/fman_pcd_cc_bridge_shadow_test.c
 @@ -0,0 +1,138 @@
@@ -19350,7 +19356,7 @@ index 000000000..db3c0ed02
 +kunit_test_suite(fman_pcd_cc_bridge_shadow_suite);
 diff --git a/drivers/net/ethernet/freescale/fman/tests/fman_pcd_cc_dual_key_test.c b/drivers/net/ethernet/freescale/fman/tests/fman_pcd_cc_dual_key_test.c
 new file mode 100644
-index 000000000..8bb1147c1
+index 0000000..8bb1147
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/fman/tests/fman_pcd_cc_dual_key_test.c
 @@ -0,0 +1,151 @@
@@ -19507,7 +19513,7 @@ index 000000000..8bb1147c1
 +kunit_test_suite(fman_pcd_cc_dual_key_suite);
 diff --git a/drivers/net/ethernet/freescale/fman/tests/fman_pcd_cc_l2_key_test.c b/drivers/net/ethernet/freescale/fman/tests/fman_pcd_cc_l2_key_test.c
 new file mode 100644
-index 000000000..b2dd56722
+index 0000000..b2dd567
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/fman/tests/fman_pcd_cc_l2_key_test.c
 @@ -0,0 +1,130 @@
@@ -19643,7 +19649,7 @@ index 000000000..b2dd56722
 +kunit_test_suite(fman_pcd_cc_l2_key_suite);
 diff --git a/drivers/net/ethernet/freescale/fman/tests/fman_pcd_fe_test.c b/drivers/net/ethernet/freescale/fman/tests/fman_pcd_fe_test.c
 new file mode 100644
-index 000000000..e3c3168af
+index 0000000..e3c3168
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/fman/tests/fman_pcd_fe_test.c
 @@ -0,0 +1,142 @@
@@ -19791,7 +19797,7 @@ index 000000000..e3c3168af
 +kunit_test_suite(fman_pcd_fe_test_suite);
 diff --git a/include/linux/fsl/fman_pcd.h b/include/linux/fsl/fman_pcd.h
 new file mode 100644
-index 000000000..7c0527d27
+index 0000000..7c0527d
 --- /dev/null
 +++ b/include/linux/fsl/fman_pcd.h
 @@ -0,0 +1,1299 @@
@@ -21096,7 +21102,7 @@ index 000000000..7c0527d27
 +#endif /* __LINUX_FSL_FMAN_PCD_H */
 diff --git a/include/linux/fsl/fman_pcd_mc.h b/include/linux/fsl/fman_pcd_mc.h
 new file mode 100644
-index 000000000..023d1b348
+index 0000000..023d1b3
 --- /dev/null
 +++ b/include/linux/fsl/fman_pcd_mc.h
 @@ -0,0 +1,243 @@

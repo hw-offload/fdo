@@ -2044,7 +2044,7 @@ index a787e2d..71148ab 100644
  	if (tcph)
  		flow_offload_ct_tcp(ct);
 diff --git a/net/xfrm/xfrm_device.c b/net/xfrm/xfrm_device.c
-index 65b2276..f83c78a 100644
+index 65b2276..9b69b36 100644
 --- a/net/xfrm/xfrm_device.c
 +++ b/net/xfrm/xfrm_device.c
 @@ -260,11 +260,6 @@ int xfrm_dev_state_add(struct net *net, struct xfrm_state *x,
@@ -2085,7 +2085,7 @@ index 65b2276..f83c78a 100644
 +
 +	rcu_read_lock();
 +	dev = READ_ONCE(x->xso.dev);
-+	if (dev)
++	if (dev && dev->xfrmdev_ops && dev->xfrmdev_ops->xdo_dev_packet_output)
 +		err = dev->xfrmdev_ops->xdo_dev_packet_output(x, skb);
 +	rcu_read_unlock();
 +	return err;
@@ -2098,7 +2098,7 @@ index 65b2276..f83c78a 100644
 +
 +	rcu_read_lock();
 +	dev = READ_ONCE(x->xso.dev);
-+	if (dev)
++	if (dev && dev->xfrmdev_ops && dev->xfrmdev_ops->xdo_dev_packet_input)
 +		err = dev->xfrmdev_ops->xdo_dev_packet_input(x, skb);
 +	rcu_read_unlock();
 +	return err;
