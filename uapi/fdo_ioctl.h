@@ -7,6 +7,7 @@
 #define FDO_UAPI_IOCTL_H
 
 #include <stdint.h>
+#include "fdo_core/fdo_telemetry.h"
 
 #ifdef __FreeBSD__
 #include <sys/ioccom.h>
@@ -53,5 +54,10 @@ struct fdo_ioctl_port_op {
 #define FDO_IOC_ENGAGE      _IOW(FDO_IOCTL_MAGIC, 3, struct fdo_ioctl_port_op)
 #define FDO_IOC_DISENGAGE   _IOW(FDO_IOCTL_MAGIC, 4, struct fdo_ioctl_port_op)
 #define FDO_IOC_FLUSH_FLOWS _IO(FDO_IOCTL_MAGIC,  5)
+#define FDO_IOC_GET_HEALTH  _IOR(FDO_IOCTL_MAGIC, 6, struct fdo_health_snapshot)
+#define FDO_IOC_GET_HW_PORT _IOWR(FDO_IOCTL_MAGIC, 7, struct fdo_hw_port_telemetry)
+#define FDO_IOC_GET_QOS     _IOWR(FDO_IOCTL_MAGIC, 8, struct fdo_qos_telemetry)
+#define FDO_IOC_GET_QBMAN   _IOWR(FDO_IOCTL_MAGIC, 9, struct fdo_qbman_telemetry)
+#define FDO_IOC_FLUSH_SAS   _IO(FDO_IOCTL_MAGIC, 10)
 
 #endif /* FDO_UAPI_IOCTL_H */

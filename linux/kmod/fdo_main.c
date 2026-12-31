@@ -112,6 +112,7 @@ goto err_flow;
 	fdo_align_start();
 	fdo_hw_set_ready(true);
 	fdo_xfrm_attach();	/* last: the module then stays loaded */
+	fdo_genl_notify_event(FDO_EVENT_READY, 0, 0, 0, "fdo ready");
 	fdo_pr_info("ready (genl family registered, flow_offload + hw + genl active)\n");
 	return 0;
 
@@ -148,6 +149,7 @@ err_wq:
 
 static void __exit fdo_exit(void)
 {
+	fdo_genl_notify_event(FDO_EVENT_GOING_DOWN, 0, 0, 0, "fdo unloading");
 	fdo_natpt_exit();
 	fdo_hw_set_ready(false);
 	fdo_mc_exit();

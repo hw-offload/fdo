@@ -1048,3 +1048,26 @@ err:
 	fdo_mc_exit();
 	return 0;
 }
+
+bool fdo_mc_is_enabled(void)
+{
+	return READ_ONCE(fdo_mc_tbl) != NULL;
+}
+
+void fdo_mc_get_telemetry(u32 *groups, u32 *hw_roots)
+{
+	u32 g = 0, r = 0;
+
+	if (READ_ONCE(fdo_mc_tbl)) {
+		spin_lock_bh(&fdo_mc_lock);
+		if (fdo_mc_tbl)
+			g = fdo_mc_tbl->n_groups;
+		if (fdo_mc_hw)
+			r = fdo_mc_hw->live;
+		spin_unlock_bh(&fdo_mc_lock);
+	}
+	if (groups)
+		*groups = g;
+	if (hw_roots)
+		*hw_roots = r;
+}

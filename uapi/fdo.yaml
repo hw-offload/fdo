@@ -49,6 +49,18 @@ attribute-sets:
       - name: port-stats
         type: nest
         nested-attributes: port-stats
+      - name: health
+        type: nest
+        nested-attributes: health
+      - name: hw-port
+        type: nest
+        nested-attributes: hw-port
+      - name: qos
+        type: nest
+        nested-attributes: qos
+      - name: qbman
+        type: nest
+        nested-attributes: qbman
   -
     name: info
     name-prefix: fdo-info-attr-
@@ -281,6 +293,216 @@ attribute-sets:
         type: u64
       - name: cpu-tx-bytes
         type: u64
+  -
+    name: health
+    name-prefix: fdo-health-attr-
+    attributes:
+      - name: verdict
+        type: u32
+      - name: reason-mask
+        type: u32
+      - name: ucode-tier
+        type: u8
+      - name: ucode-source
+        type: u8
+      - name: substrate-version
+        type: u32
+      - name: substrate-flags
+        type: u32
+      - name: fpm-port-status
+        type: u32
+      - name: fpm-task-status
+        type: u32
+      - name: cc-engaged-count
+        type: u32
+      - name: muram-total-bytes
+        type: u32
+      - name: muram-free-bytes
+        type: u32
+      - name: muram-largest-free-bytes
+        type: u32
+      - name: hc-inv0-faulted
+        type: u8
+      - name: hc-sent
+        type: u64
+      - name: hc-confirmed
+        type: u64
+      - name: hc-err-frames
+        type: u64
+      - name: hc-timeouts
+        type: u64
+      - name: hc-bad-seq
+        type: u64
+      - name: hc-ern
+        type: u64
+      - name: ehash-sync-timeouts
+        type: u32
+      - name: ehash-sync-recovered
+        type: u32
+      - name: ehash-sync-wedged
+        type: u32
+      - name: ehash-insert-sync-timeouts
+        type: u32
+      - name: ehash-poison-clears
+        type: u32
+      - name: fe-disengage-retained
+        type: u32
+      - name: quarantined-flows
+        type: u32
+      - name: quarantined-cu
+        type: u32
+      - name: quarantined-mc
+        type: u32
+      - name: bman-probed
+        type: u8
+      - name: bman-depleted-pools
+        type: u32
+      - name: bman-release-timeouts
+        type: u64
+      - name: bman-steer-bpid
+        type: u8
+      - name: bman-steer-seeded
+        type: u32
+      - name: bman-frag-bpid
+        type: u8
+      - name: qman-congested-cgrs
+        type: u32
+      - name: qman-ern-total
+        type: u64
+      - name: ipsec-sas-total
+        type: u32
+      - name: ipsec-sas-in
+        type: u32
+      - name: ipsec-sas-out
+        type: u32
+      - name: ipsec-steer-errors
+        type: u64
+      - name: ipsec-in-relabelled
+        type: u64
+      - name: ipsec-oh-discards
+        type: u32
+      - name: mc-groups
+        type: u32
+      - name: mc-hw-roots
+        type: u32
+      - name: tnl-ok
+        type: u64
+      - name: tnl-rejected
+        type: u64
+  -
+    name: hw-port
+    name-prefix: fdo-hw-port-attr-
+    attributes:
+      - name: port-id
+        type: u8
+      - name: ifindex
+        type: u32
+      - name: ifname
+        type: string
+      - name: engaged
+        type: u8
+      - name: family-mask
+        type: u8
+      - name: fe-retained
+        type: u8
+      - name: rx-enabled
+        type: u8
+      - name: is-oh-port
+        type: u8
+      - name: punt-mask
+        type: u32
+      - name: total-tnums
+        type: u32
+      - name: bmi-rx-frames
+        type: u32
+      - name: bmi-rx-bad
+        type: u32
+      - name: bmi-rx-large
+        type: u32
+      - name: bmi-rx-filtered
+        type: u32
+      - name: bmi-rx-discard
+        type: u32
+      - name: bmi-rx-dma-err
+        type: u32
+      - name: bmi-rx-oob
+        type: u32
+      - name: bmi-tx-frames
+        type: u32
+      - name: bmi-tx-discard
+        type: u32
+      - name: bmi-tx-len-err
+        type: u32
+      - name: bmi-tx-unsupp-fmt
+        type: u32
+      - name: bmi-rx-stats-en
+        type: u8
+      - name: bmi-tx-stats-en
+        type: u8
+      - name: oh-discards
+        type: u32
+      - name: lfq-hw-fqid
+        type: u32
+      - name: lfq-hw-frames
+        type: u32
+      - name: lfq-hw-bytes
+        type: u32
+  -
+    name: qos
+    name-prefix: fdo-qos-attr-
+    attributes:
+      - name: kind
+        type: u8
+      - name: port-id
+        type: u8
+      - name: ifindex
+        type: u32
+      - name: ifname
+        type: string
+      - name: profile-id
+        type: u32
+      - name: active
+        type: u8
+      - name: dscp-map-active
+        type: u8
+      - name: red-offloaded
+        type: u8
+      - name: green-packets
+        type: u64
+      - name: yellow-packets
+        type: u64
+      - name: red-packets
+        type: u64
+      - name: red-drops
+        type: u64
+      - name: ceetm-deq-frames
+        type: u64
+      - name: ceetm-deq-bytes
+        type: u64
+      - name: ceetm-rej-frames
+        type: u64
+      - name: ceetm-rej-bytes
+        type: u64
+  -
+    name: qbman
+    name-prefix: fdo-qbman-attr-
+    attributes:
+      - name: kind
+        type: u8
+      - name: id
+        type: u32
+      - name: congested
+        type: u8
+      - name: state
+        type: u8
+      - name: count
+        type: u32
+      - name: bytes
+        type: u32
+      - name: errors
+        type: u64
+      - name: label
+        type: string
 
 operations:
   list:
@@ -448,6 +670,86 @@ operations:
             - cpu-rx-bytes
             - cpu-tx-packets
             - cpu-tx-bytes
+    -
+      name: get-health
+      attribute-set: top
+      flags: [ admin-perm ]
+      do:
+        reply:
+          attributes:
+            - health
+    -
+      name: get-hw-ports
+      attribute-set: hw-port
+      flags: [ admin-perm ]
+      dump:
+        reply:
+          attributes:
+            - port-id
+            - ifindex
+            - ifname
+            - engaged
+            - family-mask
+            - fe-retained
+            - rx-enabled
+            - is-oh-port
+            - punt-mask
+            - total-tnums
+            - bmi-rx-frames
+            - bmi-rx-bad
+            - bmi-rx-large
+            - bmi-rx-filtered
+            - bmi-rx-discard
+            - bmi-rx-dma-err
+            - bmi-rx-oob
+            - bmi-tx-frames
+            - bmi-tx-discard
+            - bmi-tx-len-err
+            - bmi-tx-unsupp-fmt
+            - bmi-rx-stats-en
+            - bmi-tx-stats-en
+            - oh-discards
+            - lfq-hw-fqid
+            - lfq-hw-frames
+            - lfq-hw-bytes
+    -
+      name: get-qos-stats
+      attribute-set: qos
+      flags: [ admin-perm ]
+      dump:
+        reply:
+          attributes:
+            - kind
+            - port-id
+            - ifindex
+            - ifname
+            - profile-id
+            - active
+            - dscp-map-active
+            - red-offloaded
+            - green-packets
+            - yellow-packets
+            - red-packets
+            - red-drops
+            - ceetm-deq-frames
+            - ceetm-deq-bytes
+            - ceetm-rej-frames
+            - ceetm-rej-bytes
+    -
+      name: get-qbman-stats
+      attribute-set: qbman
+      flags: [ admin-perm ]
+      dump:
+        reply:
+          attributes:
+            - kind
+            - id
+            - congested
+            - state
+            - count
+            - bytes
+            - errors
+            - label
 
 mcast-groups:
   list:

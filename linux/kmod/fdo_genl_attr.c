@@ -23,6 +23,10 @@ const struct nla_policy fdo_top_policy[FDO_ATTR_MAX + 1] = {
 [FDO_ATTR_PORT_ID]     = { .type = NLA_U8 },
 [FDO_ATTR_FAMILY_MASK] = { .type = NLA_U8 },
 [FDO_ATTR_PORT_STATS]  = { .type = NLA_NESTED },
+[FDO_ATTR_HEALTH]      = { .type = NLA_NESTED },
+[FDO_ATTR_HW_PORT]     = { .type = NLA_NESTED },
+[FDO_ATTR_QOS]         = { .type = NLA_NESTED },
+[FDO_ATTR_QBMAN]       = { .type = NLA_NESTED },
 };
 
 const struct nla_policy fdo_fallback_policy[FDO_FALLBACK_ATTR_MAX + 1] = {

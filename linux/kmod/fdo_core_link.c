@@ -13,6 +13,7 @@
 #include "../../core/src/common/fdo_cc_tree.c"
 #include "../../core/src/common/fdo_soft_parser.c"
 #include "../../core/src/common/fdo_core_init.c"
+#include "../../core/src/common/fdo_telemetry.c"
 #include "../../core/src/ucode_210/fdo_210_fe_emit.c"
 #include "../../core/src/ucode_210/fdo_210_ehash_tbl.c"
 #include "../../core/src/ucode_210/fdo_210_ipsec_oh.c"

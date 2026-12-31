@@ -62,6 +62,17 @@ static int fdo_genl_set_policer_doit(struct sk_buff *skb, struct genl_info *info
 static int fdo_genl_get_port_stats_doit(struct sk_buff *skb, struct genl_info *info);
 static int fdo_genl_get_port_stats_dumpit(struct sk_buff *skb,
 					  struct netlink_callback *cb);
+static int fdo_genl_get_health_doit(struct sk_buff *skb, struct genl_info *info);
+static int fdo_genl_get_hw_ports_dumpit(struct sk_buff *skb,
+					struct netlink_callback *cb);
+static int fdo_genl_get_qos_dumpit(struct sk_buff *skb,
+				   struct netlink_callback *cb);
+static int fdo_genl_get_qbman_dumpit(struct sk_buff *skb,
+				     struct netlink_callback *cb);
+static int fdo_genl_dump_sas_dumpit(struct sk_buff *skb,
+				    struct netlink_callback *cb);
+static int fdo_genl_flush_sas_doit(struct sk_buff *skb, struct genl_info *info);
+static bool fdo_genl_is_registered;
 /*
  * The eopnotsupp stubs and the per-flow fill / dump-walker helpers below
  * are non-static so the kunit suite (PR9 / M1.5) can call them directly
@@ -136,7 +147,7 @@ static const struct genl_ops fdo_genl_ops[] = {
 		.flags   = GENL_ADMIN_PERM,
 		.policy  = fdo_no_attr_policy,
 		.maxattr = 1,
-		.dumpit  = fdo_genl_eopnotsupp_dumpit,
+		.dumpit  = fdo_genl_dump_sas_dumpit,
 	},
 	{
 		.cmd     = FDO_CMD_FLUSH_FLOWS,
@@ -150,7 +161,7 @@ static const struct genl_ops fdo_genl_ops[] = {
 		.flags   = GENL_ADMIN_PERM,
 		.policy  = fdo_no_attr_policy,
 		.maxattr = 1,
-		.doit    = fdo_genl_eopnotsupp_doit,
+		.doit    = fdo_genl_flush_sas_doit,
 	},
 	{
 		.cmd     = FDO_CMD_SET_POLICER,
@@ -180,6 +191,34 @@ static const struct genl_ops fdo_genl_ops[] = {
 		.maxattr = FDO_PORT_STATS_ATTR_IFINDEX,
 		.doit    = fdo_genl_get_port_stats_doit,
 		.dumpit  = fdo_genl_get_port_stats_dumpit,
+	},
+	{
+		.cmd     = FDO_CMD_GET_HEALTH,
+		.flags   = GENL_ADMIN_PERM,
+		.policy  = fdo_no_attr_policy,
+		.maxattr = 1,
+		.doit    = fdo_genl_get_health_doit,
+	},
+	{
+		.cmd     = FDO_CMD_GET_HW_PORTS,
+		.flags   = GENL_ADMIN_PERM,
+		.policy  = fdo_no_attr_policy,
+		.maxattr = 1,
+		.dumpit  = fdo_genl_get_hw_ports_dumpit,
+	},
+	{
+		.cmd     = FDO_CMD_GET_QOS_STATS,
+		.flags   = GENL_ADMIN_PERM,
+		.policy  = fdo_no_attr_policy,
+		.maxattr = 1,
+		.dumpit  = fdo_genl_get_qos_dumpit,
+	},
+	{
+		.cmd     = FDO_CMD_GET_QBMAN_STATS,
+		.flags   = GENL_ADMIN_PERM,
+		.policy  = fdo_no_attr_policy,
+		.maxattr = 1,
+		.dumpit  = fdo_genl_get_qbman_dumpit,
 	},
 };
 
@@ -269,14 +308,28 @@ goto nla_put_failure;
  * honestly tracks what a flow would actually get offloaded.
  */
 {
-	u64 caps = FDO_CAP_IPV4 | FDO_CAP_IPV6 | FDO_CAP_NAT | FDO_CAP_PAT;
+	u64 caps = FDO_CAP_IPV4 | FDO_CAP_IPV6 | FDO_CAP_NAT | FDO_CAP_PAT |
+		   FDO_CAP_POLICER | FDO_CAP_CEETM;
+	struct fdo_hw_ucode_version uv = {0};
 
 	if (fdo_hw_vlan_offload_armed())
 		caps |= FDO_CAP_VLAN;
-	/* T-M6-2: bridge FDB offload, same model as VLAN: advertised while its
-	 * kill switch (fdo.bridge_offload, default on) is on. */
 	if (fdo_hw_bridge_offload_armed())
 		caps |= FDO_CAP_BRIDGE;
+	if (fdo_hw_pppoe_offload_armed())
+		caps |= FDO_CAP_PPPOE;
+	if (fdo_xfrm_is_enabled())
+		caps |= FDO_CAP_ESP_OFFLOAD;
+	if (fdo_mc_is_enabled())
+		caps |= FDO_CAP_MULTICAST;
+	if (fdo_tnl_enabled())
+		caps |= FDO_CAP_TUNNEL;
+	if (fdo_hw_ucode_get_version(&uv) == 0) {
+		if (uv.family == 210)
+			caps |= FDO_CAP_UCODE_210;
+		else if (uv.family == 106 || uv.family == 108)
+			caps |= FDO_CAP_UCODE_106_ASSIST;
+	}
 	if (nla_put_u64_64bit(skb, FDO_INFO_ATTR_CAPABILITIES, caps,
 			      FDO_INFO_ATTR_UNSPEC))
 		goto nla_put_failure;
@@ -496,6 +549,7 @@ if (rc) {
 fdo_pr_err("genl family registration failed: %d\n", rc);
 return rc;
 }
+WRITE_ONCE(fdo_genl_is_registered, true);
 fdo_pr_info("genl family '%s' registered, version %u, family id %d\n",
     fdo_genl_family.name, fdo_genl_family.version,
     fdo_genl_family.id);
@@ -504,6 +558,7 @@ return 0;
 
 void fdo_genl_unregister(void)
 {
+WRITE_ONCE(fdo_genl_is_registered, false);
 genl_unregister_family(&fdo_genl_family);
 fdo_pr_info("genl family unregistered\n");
 }
@@ -928,6 +983,8 @@ static int fdo_genl_engage_doit(struct sk_buff *skb, struct genl_info *info)
 
 	fdo_pr_info("genl: engaged port 0x%02x family_mask=0x%x\n",
 		    port_id, fam_mask);
+	fdo_genl_notify_event(FDO_EVENT_PORT_ENGAGED, 0, 0,
+			      ((u32)port_id << 8) | fam_mask, "port engaged");
 	return 0;
 }
 
@@ -950,6 +1007,8 @@ if (rc)
 return rc;
 
 fdo_pr_info("genl: disengaged port 0x%02x\n", port_id);
+fdo_genl_notify_event(FDO_EVENT_PORT_DISENGAGED, 0, 0, port_id,
+		      "port disengaged");
 return 0;
 }
 
@@ -1113,4 +1172,85 @@ static int fdo_genl_get_port_stats_dumpit(struct sk_buff *skb,
 
 	cb->args[0] = idx;
 	return skb->len;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Unified telemetry, SA dump/flush & multicast event notifications          */
+/* ------------------------------------------------------------------------- */
+static int fdo_genl_get_health_doit(struct sk_buff *skb, struct genl_info *info)
+{
+	return fdo_telemetry_get_health_doit(skb, info, &fdo_genl_family);
+}
+
+static int fdo_genl_get_hw_ports_dumpit(struct sk_buff *skb,
+					struct netlink_callback *cb)
+{
+	return fdo_telemetry_get_hw_ports_dumpit(skb, cb, &fdo_genl_family);
+}
+
+static int fdo_genl_get_qos_dumpit(struct sk_buff *skb,
+				   struct netlink_callback *cb)
+{
+	return fdo_telemetry_get_qos_dumpit(skb, cb, &fdo_genl_family);
+}
+
+static int fdo_genl_get_qbman_dumpit(struct sk_buff *skb,
+				     struct netlink_callback *cb)
+{
+	return fdo_telemetry_get_qbman_dumpit(skb, cb, &fdo_genl_family);
+}
+
+static int fdo_genl_dump_sas_dumpit(struct sk_buff *skb,
+				    struct netlink_callback *cb)
+{
+	return fdo_telemetry_dump_sas_dumpit(skb, cb, &fdo_genl_family);
+}
+
+static int fdo_genl_flush_sas_doit(struct sk_buff *skb, struct genl_info *info)
+{
+	return fdo_telemetry_flush_sas_doit(skb, info);
+}
+
+void fdo_genl_notify_event(u32 event_type, u64 flow_id, u32 sa_id,
+			   u32 reason, const char *msg)
+{
+	struct sk_buff *skb;
+	struct nlattr *nest;
+	void *hdr;
+
+	if (!READ_ONCE(fdo_genl_is_registered))
+		return;
+
+	skb = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_ATOMIC);
+	if (!skb)
+		return;
+
+	hdr = genlmsg_put(skb, 0, 0, &fdo_genl_family, 0, FDO_CMD_GET_INFO);
+	if (!hdr) {
+		nlmsg_free(skb);
+		return;
+	}
+	nest = nla_nest_start(skb, FDO_ATTR_EVENT);
+	if (!nest) {
+		genlmsg_cancel(skb, hdr);
+		nlmsg_free(skb);
+		return;
+	}
+	if (nla_put_u32(skb, FDO_EVENT_ATTR_TYPE, event_type) ||
+	    nla_put_u64_64bit(skb, FDO_EVENT_ATTR_TIMESTAMP_NS,
+			      ktime_get_ns(), FDO_EVENT_ATTR_UNSPEC) ||
+	    (flow_id && nla_put_u64_64bit(skb, FDO_EVENT_ATTR_FLOW_ID,
+					  flow_id, FDO_EVENT_ATTR_UNSPEC)) ||
+	    (sa_id && nla_put_u32(skb, FDO_EVENT_ATTR_SA_ID, sa_id)) ||
+	    (reason && nla_put_u32(skb, FDO_EVENT_ATTR_REASON, reason)) ||
+	    (msg && nla_put_string(skb, FDO_EVENT_ATTR_MESSAGE, msg))) {
+		nla_nest_cancel(skb, nest);
+		genlmsg_cancel(skb, hdr);
+		nlmsg_free(skb);
+		return;
+	}
+	nla_nest_end(skb, nest);
+	genlmsg_end(skb, hdr);
+	genlmsg_multicast(&fdo_genl_family, skb, 0, FDO_MCGRP_EVENTS,
+			  GFP_ATOMIC);
 }

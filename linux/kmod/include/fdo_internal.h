@@ -1722,6 +1722,74 @@ bool fdo_tnl_mtu_ok(unsigned int ingress, unsigned int tunnel,
 		    unsigned int lower, unsigned int hdr_len);
 
 /* ------------------------------------------------------------------------- */
+/* fdo_telemetry_linux.c - Unified OS-neutral FMan/BMan/QMan/CEETM/SA API    */
+/* ------------------------------------------------------------------------- */
+#include "fdo_pcd_telemetry.h"
+
+struct fdo_xfrm_telemetry {
+	u32 sas_total;
+	u32 sas_in;
+	u32 sas_out;
+	u64 steer_errors;
+	u64 in_relabelled;
+	u64 bman_release_timeouts;
+	u8  steer_bpid;
+	u32 steer_seeded;
+};
+
+struct fdo_sa_snapshot {
+	u32    hw_sa_id;
+	__be32 spi;
+	u16    family;
+	u8     dst[16];
+	u8     dst_len;
+	u8     dir; /* 0=in, 1=out */
+	u32    reqid;
+	u64    packets;
+	u64    bytes;
+};
+
+struct fdo_hw_port_state {
+	bool engaged;
+	bool fe_retained;
+	u8   family_mask;
+	u32  punt_mask;
+	u64  punt_plcr_drops;
+};
+
+void fdo_xfrm_get_telemetry(struct fdo_xfrm_telemetry *out);
+size_t fdo_xfrm_dump_sas(struct fdo_sa_snapshot *out, size_t max_entries);
+bool fdo_xfrm_is_enabled(void);
+void fdo_mc_get_telemetry(u32 *groups, u32 *hw_roots);
+bool fdo_mc_is_enabled(void);
+void fdo_tnl_get_telemetry(u64 *ok, u64 *rejected);
+bool fdo_hw_get_port_state(u8 port_id, struct fdo_hw_port_state *out);
+u32  fdo_hw_get_noconf_fqid(int ifindex);
+u32  fdo_hw_get_ceetm_fqid(int ifindex);
+
+void fdo_genl_notify_event(u32 event_type, u64 flow_id, u32 sa_id,
+			   u32 reason, const char *msg);
+struct sk_buff;
+struct genl_info;
+struct netlink_callback;
+struct genl_family;
+int fdo_telemetry_get_health_doit(struct sk_buff *skb, struct genl_info *info,
+				  struct genl_family *fam);
+int fdo_telemetry_get_hw_ports_dumpit(struct sk_buff *skb,
+				      struct netlink_callback *cb,
+				      struct genl_family *fam);
+int fdo_telemetry_get_qos_dumpit(struct sk_buff *skb,
+				 struct netlink_callback *cb,
+				 struct genl_family *fam);
+int fdo_telemetry_get_qbman_dumpit(struct sk_buff *skb,
+				   struct netlink_callback *cb,
+				   struct genl_family *fam);
+int fdo_telemetry_dump_sas_dumpit(struct sk_buff *skb,
+				  struct netlink_callback *cb,
+				  struct genl_family *fam);
+int fdo_telemetry_flush_sas_doit(struct sk_buff *skb, struct genl_info *info);
+
+/* ------------------------------------------------------------------------- */
 /* fdo_debugfs.c - /sys/kernel/debug/ask (gated on CONFIG_DEBUG_FS)           */
 /* ------------------------------------------------------------------------- */
 int  fdo_debugfs_init(void);

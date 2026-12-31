@@ -502,6 +502,7 @@ module_param_named(ipsec_in_relabelled, fdo_ipsec_in_relabelled, ulong, 0444);
 MODULE_PARM_DESC(ipsec_in_relabelled, "Decrypted packets whose EtherType a CPU corrected");
 
 static unsigned long fdo_steer_errors;		/* frames from the SEC that reached a CPU */
+static atomic64_t fdo_bman_release_timeouts;
 
 static DEFINE_MUTEX(steer_lock);
 static struct {
@@ -548,6 +549,7 @@ static void fdo_steer_release_fd(const struct qm_fd *fd)
 				return;
 			cpu_relax();
 		}
+		atomic64_inc(&fdo_bman_release_timeouts);
 		pr_warn_ratelimited("fdo: IPsec: bman_release timed out for bpid %u\n",
 				    fd->bpid);
 	}
@@ -828,8 +830,10 @@ static int fdo_steer_start(void)
 					break;
 				cpu_relax();
 			}
-			if (tries == 1000)
+			if (tries == 1000) {
+				atomic64_inc(&fdo_bman_release_timeouts);
 				return -ETIMEDOUT;
+			}
 			steer.bufs++;
 		}
 	}
@@ -2963,4 +2967,77 @@ void fdo_xfrm_attach(void)
 	/* XFRM calls the ops without a module reference: never unload again. */
 	__module_get(THIS_MODULE);
 	fdo_pr_info("IPsec packet offload is offered\n");
+}
+
+bool fdo_xfrm_is_enabled(void)
+{
+	return READ_ONCE(fdo_ipsec);
+}
+
+void fdo_xfrm_get_telemetry(struct fdo_xfrm_telemetry *out)
+{
+	struct fdo_xfrm_sa *sa;
+
+	if (!out)
+		return;
+	memset(out, 0, sizeof(*out));
+
+	spin_lock_bh(&fdo_xfrm_lock);
+	list_for_each_entry(sa, &fdo_xfrm_sas, list) {
+		out->sas_total++;
+		if (sa->encap)
+			out->sas_out++;
+		else
+			out->sas_in++;
+	}
+	spin_unlock_bh(&fdo_xfrm_lock);
+
+	out->steer_errors          = READ_ONCE(fdo_steer_errors);
+	out->in_relabelled         = READ_ONCE(fdo_ipsec_in_relabelled);
+	out->bman_release_timeouts = (u64)atomic64_read(&fdo_bman_release_timeouts);
+	if (READ_ONCE(steer.pool)) {
+		out->steer_bpid   = bman_get_bpid(steer.pool);
+		out->steer_seeded = READ_ONCE(steer.bufs);
+	}
+}
+
+size_t fdo_xfrm_dump_sas(struct fdo_sa_snapshot *out, size_t max_entries)
+{
+	struct fdo_xfrm_sa *sa;
+	size_t n = 0;
+
+	if (!out || max_entries == 0)
+		return 0;
+
+	spin_lock_bh(&fdo_xfrm_lock);
+	list_for_each_entry(sa, &fdo_xfrm_sas, list) {
+		struct fdo_sa_snapshot *s;
+		struct xfrm_state *x;
+
+		if (n >= max_entries)
+			break;
+		s = &out[n];
+		memset(s, 0, sizeof(*s));
+		s->hw_sa_id = (u32)sa->id;
+		s->spi      = sa->spi;
+		s->family   = sa->outer_v6 ? AF_INET6 : AF_INET;
+		if (sa->outer_v6) {
+			memcpy(s->dst, sa->daddr6, 16);
+			s->dst_len = 16;
+		} else {
+			memcpy(s->dst, &sa->daddr, 4);
+			s->dst_len = 4;
+		}
+		s->dir = sa->encap ? 1 : 0;
+		x = rcu_dereference_protected(sa->x,
+					      lockdep_is_held(&fdo_xfrm_lock));
+		if (x) {
+			s->reqid   = x->props.reqid;
+			s->packets = x->curlft.packets;
+			s->bytes   = x->curlft.bytes;
+		}
+		n++;
+	}
+	spin_unlock_bh(&fdo_xfrm_lock);
+	return n;
 }

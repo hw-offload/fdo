@@ -49,6 +49,7 @@
 
 #include "fdo_fman_compat.h"
 #include "fman_pcd_internal.h"
+#include "../include/fdo_pcd_telemetry.h"
 
 #define HC_BMI_BASE		0x00080000u
 #define HC_PORT_STRIDE		0x1000u
@@ -798,4 +799,30 @@ void fman_pcd_hc_debugfs_init(struct dentry *parent, struct fman_pcd *pcd)
 	smp_store_release(&hc_state, hc);
 
 	debugfs_create_file("hc", 0600, parent, hc, &hc_fops);
+}
+
+void fman_pcd_hc_get_counters(struct fdo_pcd_hc_counters *out)
+{
+	struct fman_pcd_hc *hc = smp_load_acquire(&hc_state);
+	unsigned long flags;
+
+	if (!out)
+		return;
+	memset(out, 0, sizeof(*out));
+	if (!hc)
+		return;
+
+	spin_lock_irqsave(&hc->cb_lock, flags);
+	out->active     = hc->enabled;
+	out->failed     = READ_ONCE(hc->failed);
+	out->tx_fqid    = hc->enabled ? qman_fq_fqid(&hc->tx.fq) : 0;
+	out->conf_fqid  = hc->enabled ? qman_fq_fqid(&hc->conf.fq) : 0;
+	out->err_fqid   = hc->enabled ? qman_fq_fqid(&hc->err.fq) : 0;
+	out->sent       = hc->sent;
+	out->confirmed  = hc->confirmed;
+	out->err_frames = hc->err_frames;
+	out->timeouts   = hc->timeouts;
+	out->bad_seq    = hc->bad_seq;
+	out->ern        = hc->ern;
+	spin_unlock_irqrestore(&hc->cb_lock, flags);
 }

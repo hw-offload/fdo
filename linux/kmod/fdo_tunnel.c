@@ -439,3 +439,22 @@ bool fdo_tnl_mtu_ok(unsigned int ingress, unsigned int tunnel,
 #ifdef FDO_KUNIT_EXPORTS
 EXPORT_SYMBOL_GPL(fdo_tnl_mtu_ok);
 #endif
+
+void fdo_tnl_get_telemetry(u64 *ok, u64 *rejected)
+{
+	u64 ok_v = 0, rej_v = 0;
+	int i;
+
+	for (i = 0; i < FDO_TNL_VERDICT_NR; i++) {
+		u64 c = (u64)atomic64_read(&fdo_tnl_cnt[i]);
+
+		if (i == FDO_TNL_OK)
+			ok_v += c;
+		else
+			rej_v += c;
+	}
+	if (ok)
+		*ok = ok_v;
+	if (rejected)
+		*rejected = rej_v;
+}

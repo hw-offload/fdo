@@ -54,6 +54,10 @@ enum fdo_genl_cmd {
     FDO_CMD_ENGAGE,         /* engage offload on a port */
     FDO_CMD_DISENGAGE,      /* disengage offload on a port */
     FDO_CMD_GET_PORT_STATS, /* per-interface HW vs CPU traffic split */
+    FDO_CMD_GET_HEALTH,     /* unified FMan/MURAM/HC/BMan/QMan/IPsec health */
+    FDO_CMD_GET_HW_PORTS,   /* dump per-port FMan BMI, tnums, LFQ_HW, O/H */
+    FDO_CMD_GET_QOS_STATS,  /* dump FMPL policer & QMan CEETM telemetry */
+    FDO_CMD_GET_QBMAN_STATS,/* dump BMan pools, congested CGRs & FDO FQs */
 
     __FDO_CMD_MAX,
 };
@@ -72,6 +76,10 @@ enum fdo_genl_attr {
     FDO_ATTR_PORT_ID,       /* u8, hardware port ID for engage/disengage */
     FDO_ATTR_FAMILY_MASK,   /* u8, FDO_FAM_* bitmask on engage; absent => both */
     FDO_ATTR_PORT_STATS,    /* nested fdo_port_stats_attr */
+    FDO_ATTR_HEALTH,        /* nested fdo_health_attr */
+    FDO_ATTR_HW_PORT,       /* nested fdo_hw_port_attr */
+    FDO_ATTR_QOS,           /* nested fdo_qos_attr */
+    FDO_ATTR_QBMAN,         /* nested fdo_qbman_attr */
 
     __FDO_ATTR_MAX,
 };
@@ -256,7 +264,144 @@ enum fdo_event_type {
     FDO_EVENT_SA_ADDED,
     FDO_EVENT_SA_REMOVED,
     FDO_EVENT_SA_EXPIRED,
+    FDO_EVENT_PORT_ENGAGED,
+    FDO_EVENT_PORT_DISENGAGED,
+    FDO_EVENT_HEALTH_DEGRADED,
+    FDO_EVENT_HEALTH_FAULTED,
 };
+
+/* FDO_ATTR_HEALTH nested attributes (FDO_CMD_GET_HEALTH) */
+enum fdo_health_attr {
+    FDO_HEALTH_ATTR_UNSPEC,
+
+    FDO_HEALTH_ATTR_VERDICT,                    /* u32: 0=ok, 1=degraded, 2=faulted */
+    FDO_HEALTH_ATTR_REASON_MASK,                /* u32: FDO_HLTH_F_* */
+    FDO_HEALTH_ATTR_UCODE_TIER,                 /* u8: 0=unknown, 1=106, 2=210 */
+    FDO_HEALTH_ATTR_UCODE_SOURCE,               /* u8: 0=dt, 1=override */
+    FDO_HEALTH_ATTR_SUBSTRATE_VERSION,          /* u32 */
+    FDO_HEALTH_ATTR_SUBSTRATE_FLAGS,            /* u32 */
+    FDO_HEALTH_ATTR_FPM_PORT_STATUS,            /* u32 */
+    FDO_HEALTH_ATTR_FPM_TASK_STATUS,            /* u32 */
+    FDO_HEALTH_ATTR_CC_ENGAGED_COUNT,           /* u32 */
+    FDO_HEALTH_ATTR_MURAM_TOTAL_BYTES,          /* u32 */
+    FDO_HEALTH_ATTR_MURAM_FREE_BYTES,           /* u32 */
+    FDO_HEALTH_ATTR_MURAM_LARGEST_FREE_BYTES,   /* u32 */
+    FDO_HEALTH_ATTR_HC_INV0_FAULTED,            /* u8 */
+    FDO_HEALTH_ATTR_HC_SENT,                    /* u64 */
+    FDO_HEALTH_ATTR_HC_CONFIRMED,               /* u64 */
+    FDO_HEALTH_ATTR_HC_ERR_FRAMES,              /* u64 */
+    FDO_HEALTH_ATTR_HC_TIMEOUTS,                /* u64 */
+    FDO_HEALTH_ATTR_HC_BAD_SEQ,                 /* u64 */
+    FDO_HEALTH_ATTR_HC_ERN,                     /* u64 */
+    FDO_HEALTH_ATTR_EHASH_SYNC_TIMEOUTS,        /* u32 */
+    FDO_HEALTH_ATTR_EHASH_SYNC_RECOVERED,       /* u32 */
+    FDO_HEALTH_ATTR_EHASH_SYNC_WEDGED,          /* u32 */
+    FDO_HEALTH_ATTR_EHASH_INSERT_SYNC_TIMEOUTS, /* u32 */
+    FDO_HEALTH_ATTR_EHASH_POISON_CLEARS,        /* u32 */
+    FDO_HEALTH_ATTR_FE_DISENGAGE_RETAINED,      /* u32 */
+    FDO_HEALTH_ATTR_QUARANTINED_FLOWS,          /* u32 */
+    FDO_HEALTH_ATTR_QUARANTINED_CU,             /* u32 */
+    FDO_HEALTH_ATTR_QUARANTINED_MC,             /* u32 */
+    FDO_HEALTH_ATTR_BMAN_PROBED,                /* u8 */
+    FDO_HEALTH_ATTR_BMAN_DEPLETED_POOLS,        /* u32 */
+    FDO_HEALTH_ATTR_BMAN_RELEASE_TIMEOUTS,      /* u64 */
+    FDO_HEALTH_ATTR_BMAN_STEER_BPID,            /* u8 */
+    FDO_HEALTH_ATTR_BMAN_STEER_SEEDED,          /* u32 */
+    FDO_HEALTH_ATTR_BMAN_FRAG_BPID,             /* u8 */
+    FDO_HEALTH_ATTR_QMAN_CONGESTED_CGRS,        /* u32 */
+    FDO_HEALTH_ATTR_QMAN_ERN_TOTAL,             /* u64 */
+    FDO_HEALTH_ATTR_IPSEC_SAS_TOTAL,            /* u32 */
+    FDO_HEALTH_ATTR_IPSEC_SAS_IN,               /* u32 */
+    FDO_HEALTH_ATTR_IPSEC_SAS_OUT,              /* u32 */
+    FDO_HEALTH_ATTR_IPSEC_STEER_ERRORS,         /* u64 */
+    FDO_HEALTH_ATTR_IPSEC_IN_RELABELLED,        /* u64 */
+    FDO_HEALTH_ATTR_IPSEC_OH_DISCARDS,          /* u32 */
+    FDO_HEALTH_ATTR_MC_GROUPS,                  /* u32 */
+    FDO_HEALTH_ATTR_MC_HW_ROOTS,                /* u32 */
+    FDO_HEALTH_ATTR_TNL_OK,                     /* u64 */
+    FDO_HEALTH_ATTR_TNL_REJECTED,               /* u64 */
+
+    __FDO_HEALTH_ATTR_MAX,
+};
+#define FDO_HEALTH_ATTR_MAX (__FDO_HEALTH_ATTR_MAX - 1)
+
+/* FDO_CMD_GET_HW_PORTS flat attributes (per FMan RX/O/H port) */
+enum fdo_hw_port_attr {
+    FDO_HW_PORT_ATTR_UNSPEC,
+
+    FDO_HW_PORT_ATTR_PORT_ID,           /* u8 */
+    FDO_HW_PORT_ATTR_IFINDEX,           /* u32 */
+    FDO_HW_PORT_ATTR_IFNAME,            /* string */
+    FDO_HW_PORT_ATTR_ENGAGED,           /* u8 */
+    FDO_HW_PORT_ATTR_FAMILY_MASK,       /* u8 */
+    FDO_HW_PORT_ATTR_FE_RETAINED,       /* u8 */
+    FDO_HW_PORT_ATTR_RX_ENABLED,        /* u8 */
+    FDO_HW_PORT_ATTR_IS_OH_PORT,        /* u8 */
+    FDO_HW_PORT_ATTR_PUNT_MASK,         /* u32 */
+    FDO_HW_PORT_ATTR_TOTAL_TNUMS,       /* u32 */
+    FDO_HW_PORT_ATTR_BMI_RX_FRAMES,     /* u32 */
+    FDO_HW_PORT_ATTR_BMI_RX_BAD,        /* u32 */
+    FDO_HW_PORT_ATTR_BMI_RX_LARGE,      /* u32 */
+    FDO_HW_PORT_ATTR_BMI_RX_FILTERED,   /* u32 */
+    FDO_HW_PORT_ATTR_BMI_RX_DISCARD,    /* u32 */
+    FDO_HW_PORT_ATTR_BMI_RX_DMA_ERR,    /* u32 */
+    FDO_HW_PORT_ATTR_BMI_RX_OOB,        /* u32: out-of-buffers (BMan) */
+    FDO_HW_PORT_ATTR_BMI_TX_FRAMES,     /* u32 */
+    FDO_HW_PORT_ATTR_BMI_TX_DISCARD,    /* u32 */
+    FDO_HW_PORT_ATTR_BMI_TX_LEN_ERR,    /* u32 */
+    FDO_HW_PORT_ATTR_BMI_TX_UNSUPP_FMT, /* u32 */
+    FDO_HW_PORT_ATTR_BMI_RX_STATS_EN,   /* u8 */
+    FDO_HW_PORT_ATTR_BMI_TX_STATS_EN,   /* u8 */
+    FDO_HW_PORT_ATTR_OH_DISCARDS,       /* u32 */
+    FDO_HW_PORT_ATTR_LFQ_HW_FQID,       /* u32 */
+    FDO_HW_PORT_ATTR_LFQ_HW_FRAMES,     /* u32 */
+    FDO_HW_PORT_ATTR_LFQ_HW_BYTES,      /* u32 */
+
+    __FDO_HW_PORT_ATTR_MAX,
+};
+#define FDO_HW_PORT_ATTR_MAX (__FDO_HW_PORT_ATTR_MAX - 1)
+
+/* FDO_CMD_GET_QOS_STATS flat attributes (FMPL policer & QMan CEETM) */
+enum fdo_qos_attr {
+    FDO_QOS_ATTR_UNSPEC,
+
+    FDO_QOS_ATTR_KIND,              /* u8: 1=policer, 2=ceetm */
+    FDO_QOS_ATTR_PORT_ID,           /* u8 */
+    FDO_QOS_ATTR_IFINDEX,           /* u32 */
+    FDO_QOS_ATTR_IFNAME,            /* string */
+    FDO_QOS_ATTR_PROFILE_ID,        /* u32 */
+    FDO_QOS_ATTR_ACTIVE,            /* u8 */
+    FDO_QOS_ATTR_DSCP_MAP_ACTIVE,   /* u8 */
+    FDO_QOS_ATTR_RED_OFFLOADED,     /* u8 */
+    FDO_QOS_ATTR_GREEN_PACKETS,     /* u64 */
+    FDO_QOS_ATTR_YELLOW_PACKETS,    /* u64 */
+    FDO_QOS_ATTR_RED_PACKETS,       /* u64 */
+    FDO_QOS_ATTR_RED_DROPS,         /* u64 */
+    FDO_QOS_ATTR_CEETM_DEQ_FRAMES,  /* u64 */
+    FDO_QOS_ATTR_CEETM_DEQ_BYTES,   /* u64 */
+    FDO_QOS_ATTR_CEETM_REJ_FRAMES,  /* u64 */
+    FDO_QOS_ATTR_CEETM_REJ_BYTES,   /* u64 */
+
+    __FDO_QOS_ATTR_MAX,
+};
+#define FDO_QOS_ATTR_MAX (__FDO_QOS_ATTR_MAX - 1)
+
+/* FDO_CMD_GET_QBMAN_STATS flat attributes (BMan pools, QMan CGRs & FQs) */
+enum fdo_qbman_attr {
+    FDO_QBMAN_ATTR_UNSPEC,
+
+    FDO_QBMAN_ATTR_KIND,            /* u8: 1=bman_pool, 2=qman_cgr, 3=qman_fq */
+    FDO_QBMAN_ATTR_ID,              /* u32: BPID, CGRID, or FQID */
+    FDO_QBMAN_ATTR_CONGESTED,       /* u8 */
+    FDO_QBMAN_ATTR_STATE,           /* u8 */
+    FDO_QBMAN_ATTR_COUNT,           /* u32: buffers or frames */
+    FDO_QBMAN_ATTR_BYTES,           /* u32: queued bytes */
+    FDO_QBMAN_ATTR_ERRORS,          /* u64: timeouts or ERNs */
+    FDO_QBMAN_ATTR_LABEL,           /* string */
+
+    __FDO_QBMAN_ATTR_MAX,
+};
+#define FDO_QBMAN_ATTR_MAX (__FDO_QBMAN_ATTR_MAX - 1)
 
 /* FDO_ATTR_POLICER nested attributes */
 enum fdo_policer_attr {
@@ -280,5 +425,10 @@ enum fdo_policer_attr {
 #define FDO_CAP_VLAN            (1ULL << 6)
 #define FDO_CAP_ESP_OFFLOAD     (1ULL << 7)
 #define FDO_CAP_POLICER         (1ULL << 8)
+#define FDO_CAP_PPPOE           (1ULL << 9)
+#define FDO_CAP_TUNNEL          (1ULL << 10)
+#define FDO_CAP_CEETM           (1ULL << 11)
+#define FDO_CAP_UCODE_210       (1ULL << 12)
+#define FDO_CAP_UCODE_106_ASSIST (1ULL << 13)
 
 #endif /* _UAPI_LINUX_FDO_H */

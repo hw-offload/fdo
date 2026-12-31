@@ -410,6 +410,459 @@ static int parse_port_stats_msg(const struct nlmsghdr *nlh)
 	return MNL_CB_OK;
 }
 
+static int parse_health_nest(const struct nlattr *nest)
+{
+	struct nlattr *attr;
+	uint32_t verdict = 0, reason = 0, sub_ver = 0, sub_flags = 0;
+	uint32_t fpm_ps = 0, fpm_ts = 0, cc_eng = 0;
+	uint32_t m_tot = 0, m_free = 0, m_lfree = 0;
+	uint32_t sync_to = 0, sync_rec = 0, sync_wd = 0, ins_to = 0, p_clr = 0, ret = 0;
+	uint32_t q_fl = 0, q_cu = 0, q_mc = 0;
+	uint32_t bm_dep = 0, bm_seed = 0, qm_cgr = 0;
+	uint32_t sa_tot = 0, sa_in = 0, sa_out = 0, oh_disc = 0;
+	uint32_t mc_grp = 0, mc_hw = 0;
+	uint8_t tier = 0, src = 0, hc_flt = 0, bm_prb = 0, bm_sb = 0, bm_fb = 0;
+	uint64_t hc_s = 0, hc_c = 0, hc_e = 0, hc_t = 0, hc_b = 0, hc_ern = 0;
+	uint64_t bm_to = 0, qm_ern = 0, sa_err = 0, sa_rel = 0, tnl_ok = 0, tnl_rej = 0;
+	const char *vstr = "unknown";
+
+	mnl_attr_for_each_nested(attr, nest) {
+		switch (mnl_attr_get_type(attr)) {
+		case FDO_HEALTH_ATTR_VERDICT:
+			if (attr_ok(attr, MNL_TYPE_U32)) verdict = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_REASON_MASK:
+			if (attr_ok(attr, MNL_TYPE_U32)) reason = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_UCODE_TIER:
+			if (attr_ok(attr, MNL_TYPE_U8)) tier = mnl_attr_get_u8(attr);
+			break;
+		case FDO_HEALTH_ATTR_UCODE_SOURCE:
+			if (attr_ok(attr, MNL_TYPE_U8)) src = mnl_attr_get_u8(attr);
+			break;
+		case FDO_HEALTH_ATTR_SUBSTRATE_VERSION:
+			if (attr_ok(attr, MNL_TYPE_U32)) sub_ver = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_SUBSTRATE_FLAGS:
+			if (attr_ok(attr, MNL_TYPE_U32)) sub_flags = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_FPM_PORT_STATUS:
+			if (attr_ok(attr, MNL_TYPE_U32)) fpm_ps = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_FPM_TASK_STATUS:
+			if (attr_ok(attr, MNL_TYPE_U32)) fpm_ts = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_CC_ENGAGED_COUNT:
+			if (attr_ok(attr, MNL_TYPE_U32)) cc_eng = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_MURAM_TOTAL_BYTES:
+			if (attr_ok(attr, MNL_TYPE_U32)) m_tot = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_MURAM_FREE_BYTES:
+			if (attr_ok(attr, MNL_TYPE_U32)) m_free = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_MURAM_LARGEST_FREE_BYTES:
+			if (attr_ok(attr, MNL_TYPE_U32)) m_lfree = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_HC_INV0_FAULTED:
+			if (attr_ok(attr, MNL_TYPE_U8)) hc_flt = mnl_attr_get_u8(attr);
+			break;
+		case FDO_HEALTH_ATTR_HC_SENT:
+			if (attr_ok(attr, MNL_TYPE_U64)) hc_s = mnl_attr_get_u64(attr);
+			break;
+		case FDO_HEALTH_ATTR_HC_CONFIRMED:
+			if (attr_ok(attr, MNL_TYPE_U64)) hc_c = mnl_attr_get_u64(attr);
+			break;
+		case FDO_HEALTH_ATTR_HC_ERR_FRAMES:
+			if (attr_ok(attr, MNL_TYPE_U64)) hc_e = mnl_attr_get_u64(attr);
+			break;
+		case FDO_HEALTH_ATTR_HC_TIMEOUTS:
+			if (attr_ok(attr, MNL_TYPE_U64)) hc_t = mnl_attr_get_u64(attr);
+			break;
+		case FDO_HEALTH_ATTR_HC_BAD_SEQ:
+			if (attr_ok(attr, MNL_TYPE_U64)) hc_b = mnl_attr_get_u64(attr);
+			break;
+		case FDO_HEALTH_ATTR_HC_ERN:
+			if (attr_ok(attr, MNL_TYPE_U64)) hc_ern = mnl_attr_get_u64(attr);
+			break;
+		case FDO_HEALTH_ATTR_EHASH_SYNC_TIMEOUTS:
+			if (attr_ok(attr, MNL_TYPE_U32)) sync_to = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_EHASH_SYNC_RECOVERED:
+			if (attr_ok(attr, MNL_TYPE_U32)) sync_rec = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_EHASH_SYNC_WEDGED:
+			if (attr_ok(attr, MNL_TYPE_U32)) sync_wd = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_EHASH_INSERT_SYNC_TIMEOUTS:
+			if (attr_ok(attr, MNL_TYPE_U32)) ins_to = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_EHASH_POISON_CLEARS:
+			if (attr_ok(attr, MNL_TYPE_U32)) p_clr = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_FE_DISENGAGE_RETAINED:
+			if (attr_ok(attr, MNL_TYPE_U32)) ret = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_QUARANTINED_FLOWS:
+			if (attr_ok(attr, MNL_TYPE_U32)) q_fl = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_QUARANTINED_CU:
+			if (attr_ok(attr, MNL_TYPE_U32)) q_cu = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_QUARANTINED_MC:
+			if (attr_ok(attr, MNL_TYPE_U32)) q_mc = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_BMAN_PROBED:
+			if (attr_ok(attr, MNL_TYPE_U8)) bm_prb = mnl_attr_get_u8(attr);
+			break;
+		case FDO_HEALTH_ATTR_BMAN_DEPLETED_POOLS:
+			if (attr_ok(attr, MNL_TYPE_U32)) bm_dep = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_BMAN_RELEASE_TIMEOUTS:
+			if (attr_ok(attr, MNL_TYPE_U64)) bm_to = mnl_attr_get_u64(attr);
+			break;
+		case FDO_HEALTH_ATTR_BMAN_STEER_BPID:
+			if (attr_ok(attr, MNL_TYPE_U8)) bm_sb = mnl_attr_get_u8(attr);
+			break;
+		case FDO_HEALTH_ATTR_BMAN_STEER_SEEDED:
+			if (attr_ok(attr, MNL_TYPE_U32)) bm_seed = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_BMAN_FRAG_BPID:
+			if (attr_ok(attr, MNL_TYPE_U8)) bm_fb = mnl_attr_get_u8(attr);
+			break;
+		case FDO_HEALTH_ATTR_QMAN_CONGESTED_CGRS:
+			if (attr_ok(attr, MNL_TYPE_U32)) qm_cgr = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_QMAN_ERN_TOTAL:
+			if (attr_ok(attr, MNL_TYPE_U64)) qm_ern = mnl_attr_get_u64(attr);
+			break;
+		case FDO_HEALTH_ATTR_IPSEC_SAS_TOTAL:
+			if (attr_ok(attr, MNL_TYPE_U32)) sa_tot = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_IPSEC_SAS_IN:
+			if (attr_ok(attr, MNL_TYPE_U32)) sa_in = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_IPSEC_SAS_OUT:
+			if (attr_ok(attr, MNL_TYPE_U32)) sa_out = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_IPSEC_STEER_ERRORS:
+			if (attr_ok(attr, MNL_TYPE_U64)) sa_err = mnl_attr_get_u64(attr);
+			break;
+		case FDO_HEALTH_ATTR_IPSEC_IN_RELABELLED:
+			if (attr_ok(attr, MNL_TYPE_U64)) sa_rel = mnl_attr_get_u64(attr);
+			break;
+		case FDO_HEALTH_ATTR_IPSEC_OH_DISCARDS:
+			if (attr_ok(attr, MNL_TYPE_U32)) oh_disc = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_MC_GROUPS:
+			if (attr_ok(attr, MNL_TYPE_U32)) mc_grp = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_MC_HW_ROOTS:
+			if (attr_ok(attr, MNL_TYPE_U32)) mc_hw = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HEALTH_ATTR_TNL_OK:
+			if (attr_ok(attr, MNL_TYPE_U64)) tnl_ok = mnl_attr_get_u64(attr);
+			break;
+		case FDO_HEALTH_ATTR_TNL_REJECTED:
+			if (attr_ok(attr, MNL_TYPE_U64)) tnl_rej = mnl_attr_get_u64(attr);
+			break;
+		default:
+			break;
+		}
+	}
+
+	if (verdict == 0) vstr = "OK";
+	else if (verdict == 1) vstr = "DEGRADED";
+	else if (verdict == 2) vstr = "FAULTED";
+
+	printf("verdict: %s (reason_mask=0x%08x)\n", vstr, reason);
+	printf("substrate: v%u flags=0x%x ucode_tier=%u ucode_src=%u\n",
+	       sub_ver, sub_flags, tier, src);
+	printf("fman: fpm_ps=0x%08x fpm_ts=0x%08x cc_engaged=%u\n",
+	       fpm_ps, fpm_ts, cc_eng);
+	printf("muram: free=%u / %u (largest_free=%u)\n", m_free, m_tot, m_lfree);
+	printf("hc_sync: faulted=%u sent=%" PRIu64 " conf=%" PRIu64
+	       " err=%" PRIu64 " to=%" PRIu64 " bad_seq=%" PRIu64 " ern=%" PRIu64 "\n",
+	       hc_flt, hc_s, hc_c, hc_e, hc_t, hc_b, hc_ern);
+	printf("ehash_sync: to=%u rec=%u wedged=%u ins_to=%u poison_clr=%u retained=%u "
+	       "quarantine=(flows=%u cu=%u mc=%u)\n",
+	       sync_to, sync_rec, sync_wd, ins_to, p_clr, ret, q_fl, q_cu, q_mc);
+	printf("bman: probed=%u depleted=%u rel_to=%" PRIu64
+	       " steer_bpid=%u(%u) frag_bpid=%u\n",
+	       bm_prb, bm_dep, bm_to, bm_sb, bm_seed, bm_fb);
+	printf("qman: congested_cgrs=%u ern_total=%" PRIu64 "\n", qm_cgr, qm_ern);
+	printf("ipsec: sas=%u (in=%u out=%u) steer_err=%" PRIu64
+	       " relabelled=%" PRIu64 " oh_discards=%u\n",
+	       sa_tot, sa_in, sa_out, sa_err, sa_rel, oh_disc);
+	printf("mc_tnl: mc_groups=%u mc_hw_roots=%u tnl_ok=%" PRIu64
+	       " tnl_rej=%" PRIu64 "\n",
+	       mc_grp, mc_hw, tnl_ok, tnl_rej);
+	return MNL_CB_OK;
+}
+
+static int parse_hw_port_msg(const struct nlmsghdr *nlh)
+{
+	struct nlattr *attr;
+	struct genlmsghdr *genl;
+	const char *ifname = "?";
+	uint8_t pid = 0, eng = 0, fam = 0, ret = 0, rx_en = 0, is_oh = 0;
+	uint32_t tnums = 0, rx_f = 0, rx_bad = 0, rx_disc = 0, rx_oob = 0;
+	uint32_t tx_f = 0, tx_disc = 0, oh_disc = 0, fqid = 0, fq_f = 0, fq_b = 0;
+
+	if (mnl_nlmsg_get_payload_len(nlh) < sizeof(*genl))
+		return MNL_CB_ERROR;
+	genl = mnl_nlmsg_get_payload(nlh);
+
+	mnl_attr_for_each(attr, nlh, sizeof(*genl)) {
+		switch (mnl_attr_get_type(attr)) {
+		case FDO_HW_PORT_ATTR_PORT_ID:
+			if (attr_ok(attr, MNL_TYPE_U8)) pid = mnl_attr_get_u8(attr);
+			break;
+		case FDO_HW_PORT_ATTR_IFNAME:
+			if (attr_ok(attr, MNL_TYPE_NUL_STRING)) ifname = mnl_attr_get_str(attr);
+			break;
+		case FDO_HW_PORT_ATTR_ENGAGED:
+			if (attr_ok(attr, MNL_TYPE_U8)) eng = mnl_attr_get_u8(attr);
+			break;
+		case FDO_HW_PORT_ATTR_FAMILY_MASK:
+			if (attr_ok(attr, MNL_TYPE_U8)) fam = mnl_attr_get_u8(attr);
+			break;
+		case FDO_HW_PORT_ATTR_FE_RETAINED:
+			if (attr_ok(attr, MNL_TYPE_U8)) ret = mnl_attr_get_u8(attr);
+			break;
+		case FDO_HW_PORT_ATTR_RX_ENABLED:
+			if (attr_ok(attr, MNL_TYPE_U8)) rx_en = mnl_attr_get_u8(attr);
+			break;
+		case FDO_HW_PORT_ATTR_IS_OH_PORT:
+			if (attr_ok(attr, MNL_TYPE_U8)) is_oh = mnl_attr_get_u8(attr);
+			break;
+		case FDO_HW_PORT_ATTR_TOTAL_TNUMS:
+			if (attr_ok(attr, MNL_TYPE_U32)) tnums = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HW_PORT_ATTR_BMI_RX_FRAMES:
+			if (attr_ok(attr, MNL_TYPE_U32)) rx_f = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HW_PORT_ATTR_BMI_RX_BAD:
+			if (attr_ok(attr, MNL_TYPE_U32)) rx_bad = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HW_PORT_ATTR_BMI_RX_DISCARD:
+			if (attr_ok(attr, MNL_TYPE_U32)) rx_disc = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HW_PORT_ATTR_BMI_RX_OOB:
+			if (attr_ok(attr, MNL_TYPE_U32)) rx_oob = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HW_PORT_ATTR_BMI_TX_FRAMES:
+			if (attr_ok(attr, MNL_TYPE_U32)) tx_f = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HW_PORT_ATTR_BMI_TX_DISCARD:
+			if (attr_ok(attr, MNL_TYPE_U32)) tx_disc = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HW_PORT_ATTR_OH_DISCARDS:
+			if (attr_ok(attr, MNL_TYPE_U32)) oh_disc = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HW_PORT_ATTR_LFQ_HW_FQID:
+			if (attr_ok(attr, MNL_TYPE_U32)) fqid = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HW_PORT_ATTR_LFQ_HW_FRAMES:
+			if (attr_ok(attr, MNL_TYPE_U32)) fq_f = mnl_attr_get_u32(attr);
+			break;
+		case FDO_HW_PORT_ATTR_LFQ_HW_BYTES:
+			if (attr_ok(attr, MNL_TYPE_U32)) fq_b = mnl_attr_get_u32(attr);
+			break;
+		default:
+			break;
+		}
+	}
+
+	if (is_oh) {
+		printf("%-8s port=0x%02x (O/H) oh_discards=%u\n",
+		       ifname, pid, oh_disc);
+	} else {
+		printf("%-8s port=0x%02x eng=%u fam=0x%x rx_en=%u ret=%u tnums=%u "
+		       "bmi_rx=%u(bad=%u disc=%u oob=%u) bmi_tx=%u(disc=%u) "
+		       "lfq_hw=0x%x(q=%u/%uB)\n",
+		       ifname, pid, eng, fam, rx_en, ret, tnums,
+		       rx_f, rx_bad, rx_disc, rx_oob, tx_f, tx_disc,
+		       fqid, fq_f, fq_b);
+	}
+	return MNL_CB_OK;
+}
+
+static int parse_qos_msg(const struct nlmsghdr *nlh)
+{
+	struct nlattr *attr;
+	struct genlmsghdr *genl;
+	const char *ifname = "?";
+	uint8_t kind = 0, pid = 0, act = 0, dscp = 0, red_off = 0;
+	uint32_t prof = 0;
+	uint64_t g = 0, y = 0, r = 0, rd = 0;
+
+	if (mnl_nlmsg_get_payload_len(nlh) < sizeof(*genl))
+		return MNL_CB_ERROR;
+	genl = mnl_nlmsg_get_payload(nlh);
+
+	mnl_attr_for_each(attr, nlh, sizeof(*genl)) {
+		switch (mnl_attr_get_type(attr)) {
+		case FDO_QOS_ATTR_KIND:
+			if (attr_ok(attr, MNL_TYPE_U8)) kind = mnl_attr_get_u8(attr);
+			break;
+		case FDO_QOS_ATTR_PORT_ID:
+			if (attr_ok(attr, MNL_TYPE_U8)) pid = mnl_attr_get_u8(attr);
+			break;
+		case FDO_QOS_ATTR_IFNAME:
+			if (attr_ok(attr, MNL_TYPE_NUL_STRING)) ifname = mnl_attr_get_str(attr);
+			break;
+		case FDO_QOS_ATTR_PROFILE_ID:
+			if (attr_ok(attr, MNL_TYPE_U32)) prof = mnl_attr_get_u32(attr);
+			break;
+		case FDO_QOS_ATTR_ACTIVE:
+			if (attr_ok(attr, MNL_TYPE_U8)) act = mnl_attr_get_u8(attr);
+			break;
+		case FDO_QOS_ATTR_DSCP_MAP_ACTIVE:
+			if (attr_ok(attr, MNL_TYPE_U8)) dscp = mnl_attr_get_u8(attr);
+			break;
+		case FDO_QOS_ATTR_RED_OFFLOADED:
+			if (attr_ok(attr, MNL_TYPE_U8)) red_off = mnl_attr_get_u8(attr);
+			break;
+		case FDO_QOS_ATTR_GREEN_PACKETS:
+			if (attr_ok(attr, MNL_TYPE_U64)) g = mnl_attr_get_u64(attr);
+			break;
+		case FDO_QOS_ATTR_YELLOW_PACKETS:
+			if (attr_ok(attr, MNL_TYPE_U64)) y = mnl_attr_get_u64(attr);
+			break;
+		case FDO_QOS_ATTR_RED_PACKETS:
+			if (attr_ok(attr, MNL_TYPE_U64)) r = mnl_attr_get_u64(attr);
+			break;
+		case FDO_QOS_ATTR_RED_DROPS:
+			if (attr_ok(attr, MNL_TYPE_U64)) rd = mnl_attr_get_u64(attr);
+			break;
+		default:
+			break;
+		}
+	}
+
+	if (kind == 1) {
+		printf("policer %-12s profile=%u active=%u green=%" PRIu64
+		       " yellow=%" PRIu64 " red=%" PRIu64 " drops=%" PRIu64 "\n",
+		       ifname, prof, act, g, y, r, rd);
+	} else {
+		printf("ceetm   %-12s port=0x%02x active=%u dscp_map=%u red_offload=%u\n",
+		       ifname, pid, act, dscp, red_off);
+	}
+	return MNL_CB_OK;
+}
+
+static int parse_qbman_msg(const struct nlmsghdr *nlh)
+{
+	struct nlattr *attr;
+	struct genlmsghdr *genl;
+	const char *label = "?";
+	uint8_t kind = 0, cong = 0, state = 0;
+	uint32_t id = 0, cnt = 0, bytes = 0;
+	uint64_t errs = 0;
+
+	if (mnl_nlmsg_get_payload_len(nlh) < sizeof(*genl))
+		return MNL_CB_ERROR;
+	genl = mnl_nlmsg_get_payload(nlh);
+
+	mnl_attr_for_each(attr, nlh, sizeof(*genl)) {
+		switch (mnl_attr_get_type(attr)) {
+		case FDO_QBMAN_ATTR_KIND:
+			if (attr_ok(attr, MNL_TYPE_U8)) kind = mnl_attr_get_u8(attr);
+			break;
+		case FDO_QBMAN_ATTR_ID:
+			if (attr_ok(attr, MNL_TYPE_U32)) id = mnl_attr_get_u32(attr);
+			break;
+		case FDO_QBMAN_ATTR_CONGESTED:
+			if (attr_ok(attr, MNL_TYPE_U8)) cong = mnl_attr_get_u8(attr);
+			break;
+		case FDO_QBMAN_ATTR_STATE:
+			if (attr_ok(attr, MNL_TYPE_U8)) state = mnl_attr_get_u8(attr);
+			break;
+		case FDO_QBMAN_ATTR_COUNT:
+			if (attr_ok(attr, MNL_TYPE_U32)) cnt = mnl_attr_get_u32(attr);
+			break;
+		case FDO_QBMAN_ATTR_BYTES:
+			if (attr_ok(attr, MNL_TYPE_U32)) bytes = mnl_attr_get_u32(attr);
+			break;
+		case FDO_QBMAN_ATTR_ERRORS:
+			if (attr_ok(attr, MNL_TYPE_U64)) errs = mnl_attr_get_u64(attr);
+			break;
+		case FDO_QBMAN_ATTR_LABEL:
+			if (attr_ok(attr, MNL_TYPE_NUL_STRING)) label = mnl_attr_get_str(attr);
+			break;
+		default:
+			break;
+		}
+	}
+
+	if (kind == 1)
+		printf("bman_pool %-18s bpid=%-3u seeded=%u rel_timeouts=%" PRIu64 "\n",
+		       label, id, cnt, errs);
+	else if (kind == 2)
+		printf("qman_cgr  %-18s cgrid=%-3u congested=%u\n", label, id, cong);
+	else
+		printf("qman_fq   %-18s fqid=0x%06x state=%u frames=%u bytes=%u ern=%" PRIu64 "\n",
+		       label, id, state, cnt, bytes, errs);
+	return MNL_CB_OK;
+}
+
+static int parse_sa_msg(const struct nlmsghdr *nlh)
+{
+	struct nlattr *attr;
+	struct genlmsghdr *genl;
+	uint32_t hw_id = 0, spi = 0, reqid = 0;
+	uint16_t fam = 0;
+	uint8_t dir = 0;
+	uint64_t pkts = 0, bytes = 0;
+	const void *dst_raw = NULL;
+	size_t dst_len = 0;
+	char dst_s[INET6_ADDRSTRLEN] = "-";
+
+	if (mnl_nlmsg_get_payload_len(nlh) < sizeof(*genl))
+		return MNL_CB_ERROR;
+	genl = mnl_nlmsg_get_payload(nlh);
+
+	mnl_attr_for_each(attr, nlh, sizeof(*genl)) {
+		switch (mnl_attr_get_type(attr)) {
+		case FDO_SA_ATTR_HW_SA_ID:
+			if (attr_ok(attr, MNL_TYPE_U32)) hw_id = mnl_attr_get_u32(attr);
+			break;
+		case FDO_SA_ATTR_SPI:
+			if (attr_ok(attr, MNL_TYPE_U32)) spi = ntohl(mnl_attr_get_u32(attr));
+			break;
+		case FDO_SA_ATTR_FAMILY:
+			if (attr_ok(attr, MNL_TYPE_U16)) fam = mnl_attr_get_u16(attr);
+			break;
+		case FDO_SA_ATTR_DST:
+			dst_raw = mnl_attr_get_payload(attr);
+			dst_len = mnl_attr_get_payload_len(attr);
+			break;
+		case FDO_SA_ATTR_REQID:
+			if (attr_ok(attr, MNL_TYPE_U32)) reqid = mnl_attr_get_u32(attr);
+			break;
+		case FDO_SA_ATTR_DIR:
+			if (attr_ok(attr, MNL_TYPE_U8)) dir = mnl_attr_get_u8(attr);
+			break;
+		case FDO_SA_ATTR_PACKETS:
+			if (attr_ok(attr, MNL_TYPE_U64)) pkts = mnl_attr_get_u64(attr);
+			break;
+		case FDO_SA_ATTR_BYTES:
+			if (attr_ok(attr, MNL_TYPE_U64)) bytes = mnl_attr_get_u64(attr);
+			break;
+		default:
+			break;
+		}
+	}
+
+	if (dst_raw)
+		fmt_ip(dst_raw, dst_len, fam == AF_INET6 ? ETH_P_IPV6 : ETH_P_IP,
+		       dst_s, sizeof(dst_s));
+	printf("sa_id=%u dir=%s spi=0x%08x dst=%s reqid=%u pkts=%" PRIu64 " bytes=%" PRIu64 "\n",
+	       hw_id, dir ? "out" : "in", spi, dst_s, reqid, pkts, bytes);
+	return MNL_CB_OK;
+}
+
 static int reply_cb(const struct nlmsghdr *nlh, void *data)
 {
 	struct nlattr *attr;
@@ -424,6 +877,14 @@ static int reply_cb(const struct nlmsghdr *nlh, void *data)
 		return parse_port_stats_msg(nlh);
 	if (genl->cmd == FDO_CMD_DUMP_FLOWS || genl->cmd == FDO_CMD_GET_FLOW)
 		return parse_flow_msg(nlh);
+	if (genl->cmd == FDO_CMD_GET_HW_PORTS)
+		return parse_hw_port_msg(nlh);
+	if (genl->cmd == FDO_CMD_GET_QOS_STATS)
+		return parse_qos_msg(nlh);
+	if (genl->cmd == FDO_CMD_GET_QBMAN_STATS)
+		return parse_qbman_msg(nlh);
+	if (genl->cmd == FDO_CMD_DUMP_SAS)
+		return parse_sa_msg(nlh);
 
 	mnl_attr_for_each(attr, nlh, sizeof(*genl)) {
 		switch (mnl_attr_get_type(attr)) {
@@ -435,6 +896,9 @@ static int reply_cb(const struct nlmsghdr *nlh, void *data)
 			break;
 		case FDO_ATTR_FLOW:
 			parse_flow_nest(attr);
+			break;
+		case FDO_ATTR_HEALTH:
+			parse_health_nest(attr);
 			break;
 		default:
 			break;
@@ -488,11 +952,17 @@ static void usage(const char *prog)
 		"Commands:\n"
 		"  info                          Query FDO driver, ucode, and flow summary\n"
 		"  muram                         Query MURAM arena accounting\n"
+		"  health                        Query unified FMan/HC/BMan/QMan/IPsec health\n"
+		"  hw-ports                      Dump per-port FMan BMI, tnums, LFQ_HW, O/H\n"
+		"  qos                           Dump FMPL policer and QMan CEETM telemetry\n"
+		"  qbman                         Dump BMan pools, congested CGRs, and FDO FQs\n"
 		"  flows                         Dump all hardware-offloaded flows\n"
+		"  sas                           Dump all hardware-offloaded IPsec SAs\n"
 		"  port-stats                    Dump per-interface HW vs CPU traffic split\n"
 		"  engage <port_id> [v4|v6|both] Engage FMan HW port (hex or decimal, 0..255)\n"
 		"  disengage <port_id>           Disengage FMan HW port back to S0\n"
-		"  flush-flows                   Flush all hardware-offloaded flows\n",
+		"  flush-flows                   Flush all hardware-offloaded flows\n"
+		"  flush-sas                     Flush all hardware-offloaded IPsec SAs\n",
 		prog);
 }
 
@@ -531,12 +1001,24 @@ int main(int argc, char **argv)
 		rc = send_cmd(nl, FDO_CMD_GET_INFO, NLM_F_ACK, false, 0, false, 0);
 	} else if (strcmp(argv[1], "muram") == 0) {
 		rc = send_cmd(nl, FDO_CMD_GET_MURAM, NLM_F_ACK, false, 0, false, 0);
+	} else if (strcmp(argv[1], "health") == 0) {
+		rc = send_cmd(nl, FDO_CMD_GET_HEALTH, NLM_F_ACK, false, 0, false, 0);
+	} else if (strcmp(argv[1], "hw-ports") == 0) {
+		rc = send_cmd(nl, FDO_CMD_GET_HW_PORTS, NLM_F_DUMP, false, 0, false, 0);
+	} else if (strcmp(argv[1], "qos") == 0) {
+		rc = send_cmd(nl, FDO_CMD_GET_QOS_STATS, NLM_F_DUMP, false, 0, false, 0);
+	} else if (strcmp(argv[1], "qbman") == 0) {
+		rc = send_cmd(nl, FDO_CMD_GET_QBMAN_STATS, NLM_F_DUMP, false, 0, false, 0);
 	} else if (strcmp(argv[1], "flows") == 0 || strcmp(argv[1], "dump-flows") == 0) {
 		rc = send_cmd(nl, FDO_CMD_DUMP_FLOWS, NLM_F_DUMP, false, 0, false, 0);
+	} else if (strcmp(argv[1], "sas") == 0 || strcmp(argv[1], "dump-sas") == 0) {
+		rc = send_cmd(nl, FDO_CMD_DUMP_SAS, NLM_F_DUMP, false, 0, false, 0);
 	} else if (strcmp(argv[1], "port-stats") == 0) {
 		rc = send_cmd(nl, FDO_CMD_GET_PORT_STATS, NLM_F_DUMP, false, 0, false, 0);
 	} else if (strcmp(argv[1], "flush-flows") == 0) {
 		rc = send_cmd(nl, FDO_CMD_FLUSH_FLOWS, NLM_F_ACK, false, 0, false, 0);
+	} else if (strcmp(argv[1], "flush-sas") == 0) {
+		rc = send_cmd(nl, FDO_CMD_FLUSH_SAS, NLM_F_ACK, false, 0, false, 0);
 	} else if (strcmp(argv[1], "engage") == 0 && argc >= 3) {
 		uint8_t fam = FDO_FAM_V4 | FDO_FAM_V6;
 		if (!parse_port_id_u8(argv[2], &pid)) {

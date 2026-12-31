@@ -13,6 +13,7 @@ CORE_SRCS := \
 	core/src/common/fdo_cc_tree.c \
 	core/src/common/fdo_soft_parser.c \
 	core/src/common/fdo_core_init.c \
+	core/src/common/fdo_telemetry.c \
 	core/src/ucode_210/fdo_210_fe_emit.c \
 	core/src/ucode_210/fdo_210_ehash_tbl.c \
 	core/src/ucode_210/fdo_210_ipsec_oh.c \
@@ -32,7 +33,8 @@ UNIT_TESTS := \
 	test_keygen_hw \
 	test_ehash_lifecycle \
 	test_ehash_stress \
-	test_ipsec_mc_hc
+	test_ipsec_mc_hc \
+	test_telemetry
 
 .PHONY: all check check-freestanding test-unit test-asan test-coverage test-emulator cocci-check libfdo_core fdo-ctl kmod clean
 

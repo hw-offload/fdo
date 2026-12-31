@@ -5095,3 +5095,69 @@ void fdo_hw_exit(void)
 	fdo_hw_pcd_teardown();
 	WRITE_ONCE(fdo_hw_cached_valid, false);
 }
+
+bool fdo_hw_get_port_state(u8 port_id, struct fdo_hw_port_state *out)
+{
+	struct fdo_hw_pcd *h = fdo_hw_pcd_get();
+	unsigned int i;
+	bool found = false;
+
+	if (!out)
+		return false;
+	memset(out, 0, sizeof(*out));
+	if (!h)
+		return false;
+
+	mutex_lock(&h->lock);
+	for (i = 0; i < FDO_HW_MAX_PORTS; i++) {
+		const struct fdo_hw_port *p = &h->port[i];
+
+		if (!p->in_use || p->port_id != port_id)
+			continue;
+		out->engaged         = p->offload_engaged;
+		out->fe_retained     = p->fe_retained;
+		out->punt_mask       = p->punt_mask;
+		out->punt_plcr_drops = p->punt_plcr_drops;
+		found = true;
+		break;
+	}
+	mutex_unlock(&h->lock);
+	out->family_mask = fdo_hw_port_family_mask(port_id);
+	return found;
+}
+
+u32 fdo_hw_get_noconf_fqid(int ifindex)
+{
+	struct fdo_hw_pcd *h = fdo_hw_pcd_get();
+	u32 fqid = 0;
+	unsigned int slot;
+
+	if (!h || ifindex <= 0)
+		return 0;
+	slot = (unsigned int)ifindex % FDO_HW_NOCONF_SLOTS;
+	mutex_lock(&h->lock);
+	if (h->noconf_tx[slot].ifindex == (u32)ifindex) {
+		if (h->noconf_tx[slot].fqid)
+			fqid = h->noconf_tx[slot].fqid;
+		else if (smp_load_acquire(&h->noconf_tx[slot].nflow) > 0)
+			fqid = h->noconf_tx[slot].flow_fqid[0];
+	}
+	mutex_unlock(&h->lock);
+	return fqid;
+}
+
+u32 fdo_hw_get_ceetm_fqid(int ifindex)
+{
+	struct fdo_hw_pcd *h = fdo_hw_pcd_get();
+	u32 fqid = 0;
+	unsigned int slot;
+
+	if (!h || ifindex <= 0)
+		return 0;
+	slot = (unsigned int)ifindex % FDO_HW_NOCONF_SLOTS;
+	mutex_lock(&h->lock);
+	if (h->noconf_tx[slot].ifindex == (u32)ifindex)
+		fqid = h->noconf_tx[slot].ceetm_fqid;
+	mutex_unlock(&h->lock);
+	return fqid;
+}

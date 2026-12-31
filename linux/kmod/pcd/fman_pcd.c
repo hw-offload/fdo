@@ -53,6 +53,7 @@
 #include <linux/fsl/fman_pcd_mc.h>	/* F-355 */
 #include <soc/fsl/bman.h>	/* F-262: fragmentation buffer pool */
 #include "fman_pcd_internal.h"
+#include "../include/fdo_pcd_telemetry.h"
 
 #include "fdo_fman_compat.h"
 /* via fdo_fman_compat.h */
@@ -2941,6 +2942,8 @@ static int fman_pcd_ehash_del_key(struct fman_pcd_ehash_table *t,
 #define FMAN_FRAG_BUF_SIZE	2048
 #define FMAN_FRAG_BUF_COUNT	2048
 
+static u8 fman_frag_pool_bpid_val;
+
 static int fman_pcd_frag_pool_bpid(struct fman_pcd *pcd)
 {
 	static DEFINE_MUTEX(frag_lock);
@@ -3002,6 +3005,7 @@ static int fman_pcd_frag_pool_bpid(struct fman_pcd *pcd)
 out:
 	if (!err)
 		err = bman_get_bpid(frag_pool);
+		WRITE_ONCE(fman_frag_pool_bpid_val, (u8)err);
 	mutex_unlock(&frag_lock);
 	return err;
 }
@@ -10789,6 +10793,40 @@ struct list_head *fman_pcd_get_plcr_list(struct fman_pcd *pcd)
 struct list_head *fman_pcd_get_replic_list(struct fman_pcd *pcd)
 {
 	return pcd ? &pcd->replic_groups : NULL;
+}
+
+void fman_pcd_get_health_counters(struct fman_pcd *pcd,
+				  struct fdo_pcd_health_counters *out)
+{
+	struct fman_pcd_ehash_table *t;
+	struct list_head *pos;
+
+	if (!out)
+		return;
+	memset(out, 0, sizeof(*out));
+	fman_pcd_hc_get_counters(&out->hc);
+
+	out->ehash_sync_timeouts        = READ_ONCE(ehash_sync_timeouts);
+	out->ehash_sync_recovered       = READ_ONCE(ehash_sync_recovered);
+	out->ehash_sync_wedged          = READ_ONCE(ehash_sync_wedged);
+	out->ehash_insert_sync_timeouts = READ_ONCE(ehash_insert_sync_timeouts);
+	out->ehash_poison_clears        = READ_ONCE(ehash_poison_clears);
+	out->fe_disengage_retained      = READ_ONCE(fe_disengage_retained);
+	out->frag_pool_bpid             = READ_ONCE(fman_frag_pool_bpid_val);
+
+	if (!pcd)
+		return;
+
+	mutex_lock(&pcd->fe_lock);
+	list_for_each_entry(t, &pcd->fe_ehash_tables, node) {
+		list_for_each(pos, &t->quarantined_flows)
+			out->quarantined_flows++;
+		list_for_each(pos, &t->quarantined_cu)
+			out->quarantined_cu++;
+		list_for_each(pos, &t->quarantined_mc)
+			out->quarantined_mc++;
+	}
+	mutex_unlock(&pcd->fe_lock);
 }
 
 
