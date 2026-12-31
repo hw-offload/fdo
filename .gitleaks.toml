@@ -1,0 +1,25 @@
+title = "hw-offload/fdo gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "minisign-secret-key"
+description = "Minisign encrypted secret key material"
+regex = '''untrusted comment:\s*minisign encrypted secret key'''
+tags = ["key", "minisign"]
+
+[[rules]]
+id = "hubitat-maker-token"
+description = "Hubitat Maker API access token"
+regex = '''(?i)HUBITAT_TOKEN\s*[:=]\s*['"]?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}['"]?'''
+tags = ["key", "hubitat"]
+
+[allowlist]
+description = "Allow test fixtures, upstream kernel patches, and scanner rule files"
+paths = [
+  '''^linux/substrate/''',
+  '''^freebsd/substrate/''',
+  '''^tests/''',
+  '''^\.semgrep/''',
+]

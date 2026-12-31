@@ -70,10 +70,13 @@ self_test_rule fdo-iomem-no-raw-memops.cocci \
     'void f(struct x *c, void *s) { memcpy(c->muram_base, s, 16); }'
 self_test_rule fdo-lock-balance.cocci \
     'int f(void *l) { unsigned long fl; spin_lock_irqsave(l, fl); return -1; }'
+self_test_rule fdo-le-mmio.cocci \
+    'int f(void *p) { return ioread32(p); }'
 
 # Live repository scans.
 run_rule_target fdo-dma32.cocci "$REPO_ROOT/linux/kmod"
 run_rule_target fdo-iomem-no-raw-memops.cocci "$REPO_ROOT/linux/kmod"
+run_rule_target fdo-le-mmio.cocci "$REPO_ROOT/linux/kmod"
 run_rule_target fdo-lock-balance.cocci "$REPO_ROOT/core/src"
 run_rule_target fdo-lock-balance.cocci "$REPO_ROOT/linux/kmod"
 

@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-2.0-only
+version = 1
+
+exclude_patterns = [
+  "docs/**",
+  "linux/substrate/**",
+  "freebsd/substrate/**",
+  "build/**",
+]
+
+test_patterns = [
+  "tests/**",
+  "linux/kmod/tests/**",
+]
+
+[[analyzers]]
+name = "cxx"
+enabled = true
+
+[[analyzers]]
+name = "shell"
+enabled = true
+
+[[analyzers]]
+name = "python"
+enabled = true
+
+  [analyzers.meta]
+  runtime_version = "3.x.x"
+  max_line_length = 120

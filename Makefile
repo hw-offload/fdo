@@ -1,5 +1,6 @@
 CC ?= cc
 CFLAGS_HOST ?= -std=c99 -O2 -Wall -Wextra -Werror
+CFLAGS_ASAN ?= -std=c99 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer
 CORE_INC := -Icore/include
 CORE_SRCS := \
 	core/src/common/fdo_crc64.c \
@@ -21,7 +22,17 @@ CORE_SRCS := \
 	core/src/ucode_106/fdo_106_hm_cache.c \
 	core/src/ucode_106/fdo_106_backend.c
 
-.PHONY: all check check-freestanding test-unit test-emulator cocci-check libfdo_core fdo-ctl kmod clean
+UNIT_TESTS := \
+	test_keygen_crc64 \
+	test_fe_opcodes \
+	test_qef_crc32 \
+	test_dual_ucode \
+	test_plcr_hw \
+	test_keygen_hw \
+	test_ehash_lifecycle \
+	test_ehash_stress
+
+.PHONY: all check check-freestanding test-unit test-asan test-emulator cocci-check libfdo_core fdo-ctl kmod clean
 
 all: check
 
@@ -38,20 +49,17 @@ libfdo_core: build/libfdo_core.so
 
 test-unit:
 	@mkdir -p tests/bin
-	$(CC) $(CFLAGS_HOST) $(CORE_INC) tests/test_keygen_crc64.c $(CORE_SRCS) -o tests/bin/test_keygen_crc64
-	$(CC) $(CFLAGS_HOST) $(CORE_INC) tests/test_fe_opcodes.c $(CORE_SRCS) -o tests/bin/test_fe_opcodes
-	$(CC) $(CFLAGS_HOST) $(CORE_INC) tests/test_qef_crc32.c $(CORE_SRCS) -o tests/bin/test_qef_crc32
-	$(CC) $(CFLAGS_HOST) $(CORE_INC) tests/test_dual_ucode.c $(CORE_SRCS) -o tests/bin/test_dual_ucode
-	$(CC) $(CFLAGS_HOST) $(CORE_INC) tests/test_plcr_hw.c $(CORE_SRCS) -o tests/bin/test_plcr_hw
-	$(CC) $(CFLAGS_HOST) $(CORE_INC) tests/test_keygen_hw.c $(CORE_SRCS) -o tests/bin/test_keygen_hw
-	$(CC) $(CFLAGS_HOST) $(CORE_INC) tests/test_ehash_lifecycle.c $(CORE_SRCS) -o tests/bin/test_ehash_lifecycle
-	./tests/bin/test_keygen_crc64
-	./tests/bin/test_fe_opcodes
-	./tests/bin/test_qef_crc32
-	./tests/bin/test_dual_ucode
-	./tests/bin/test_plcr_hw
-	./tests/bin/test_keygen_hw
-	./tests/bin/test_ehash_lifecycle
+	@set -e; for t in $(UNIT_TESTS); do \
+		$(CC) $(CFLAGS_HOST) $(CORE_INC) tests/$$t.c $(CORE_SRCS) -o tests/bin/$$t; \
+		./tests/bin/$$t; \
+	done
+
+test-asan:
+	@mkdir -p tests/bin/asan
+	@set -e; for t in $(UNIT_TESTS); do \
+		$(CC) $(CFLAGS_ASAN) $(CORE_INC) tests/$$t.c $(CORE_SRCS) -o tests/bin/asan/$$t; \
+		./tests/bin/asan/$$t; \
+	done
 
 test-emulator: build/libfdo_core.so
 	python3 tests/emulator/test_dual_ucode_emulator.py

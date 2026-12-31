@@ -1,0 +1,143 @@
+name: Security and Static Analysis
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sast-and-secrets:
+    name: Gitleaks, Workflow Audit & Semgrep
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Gitleaks secret scan
+        run: |
+          mkdir -p build/scan
+          gitleaks_ver="8.24.2"
+          gitleaks_sha256="fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e"
+          tmp_gl="$(mktemp -d)"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${gitleaks_ver}/gitleaks_${gitleaks_ver}_linux_x64.tar.gz" \
+            -o "${tmp_gl}/gitleaks.tar.gz"
+          echo "${gitleaks_sha256}  ${tmp_gl}/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "${tmp_gl}/gitleaks.tar.gz" -C /usr/local/bin gitleaks
+          rm -rf "${tmp_gl}"
+          gitleaks detect --no-git --redact --config .gitleaks.toml \
+            --report-format sarif --report-path build/scan/gitleaks.sarif
+
+      - name: Upload Gitleaks SARIF
+        if: always() && hashFiles('build/scan/gitleaks.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: build/scan/gitleaks.sarif
+          category: gitleaks
+
+      - name: actionlint (GitHub Actions lint)
+        uses: raven-actions/actionlint@v2
+
+      - name: zizmor (GitHub Actions security audit)
+        uses: zizmorcore/zizmor-action@v0.9.2
+        with:
+          inputs: .github/workflows
+
+      - name: Semgrep CE (LS1046A silicon rules + C + Actions)
+        run: |
+          mkdir -p build/scan
+          python3 -m pip install --quiet semgrep
+          semgrep scan \
+            --config .semgrep/ls1046a.yaml \
+            --config p/c \
+            --config p/github-actions \
+            --exclude linux/substrate \
+            --exclude freebsd/substrate \
+            --sarif --output build/scan/semgrep.sarif \
+            --error
+
+      - name: Upload Semgrep SARIF
+        if: always() && hashFiles('build/scan/semgrep.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: build/scan/semgrep.sarif
+          category: semgrep
+
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [c-cpp, actions]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install C build dependencies
+        if: matrix.language == 'c-cpp'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libmnl-dev
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+
+      - name: Build C99 core, unit tests, and fdo-ctl for CodeQL
+        if: matrix.language == 'c-cpp'
+        run: make check
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:${{ matrix.language }}"
+
+  sonarcloud:
+    name: SonarQube Cloud (CFamily + SARIF)
+    if: github.ref == 'refs/heads/main' && vars.SONAR_PROJECT_KEY != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install build & compile_commands dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libmnl-dev bear
+
+      - name: Generate compile_commands.json via bear
+        run: bear -- make check
+
+      - name: SonarQube Cloud Scan
+        uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          SONAR_HOST_URL: https://sonarqube.us
+        with:
+          args: >
+            -Dsonar.organization=${{ vars.SONAR_ORGANIZATION || 'vyview' }}
+            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
+            -Dsonar.cfamily.compile-commands=compile_commands.json

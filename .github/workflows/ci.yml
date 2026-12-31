@@ -16,18 +16,21 @@ jobs:
       - name: Install host build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libmnl-dev python3 dpkg-dev coccinelle
+          sudo apt-get install -y build-essential pkg-config libmnl-dev python3 dpkg-dev coccinelle shellcheck
       - name: Run freestanding C99 gate, golden unit tests, and fdo-ctl build
         run: make check
+      - name: Run ASan + UBSan host test suite (including randomized ehash stress)
+        run: make test-asan
       - name: Run read-only Coccinelle silicon invariant checks
         run: COCCI_REQUIRED=1 make cocci-check
       - name: Run dual-microcode emulator FFI bridge (CI-safe mode)
         run: make test-emulator
-      - name: Verify shell syntax of scripts and tools
+      - name: Verify shell syntax and ShellCheck on scripts and tools
         run: |
           bash -n tools/fdo-check/fdo-check
           bash -n scripts/verify-substrate.sh
           bash -n scripts/cocci/run-cocci.sh
+          shellcheck -S warning scripts/verify-substrate.sh scripts/cocci/run-cocci.sh tests/test_freestanding_compile.sh
           python3 -m py_compile scripts/resolve-kernel.py
       - name: Verify Debian fdo-tools packaging
         run: |

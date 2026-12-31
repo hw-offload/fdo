@@ -1,0 +1,94 @@
+rules:
+  - id: fdo-merge-conflict-marker
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      Unresolved 3-way merge conflict marker left in source tree.
+    pattern-regex: '(?m)^(<{7}\s|>{7}\s)'
+
+  - id: fdo-private-key-material
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      Private key material must never be committed to hw-offload/fdo.
+    paths:
+      exclude:
+        - "*test*"
+        - "*.semgrep*"
+    pattern-regex: '(-----BEGIN (RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|untrusted comment: minisign encrypted secret key)'
+
+  - id: fdo-fman-little-endian-mmio
+    languages: [c]
+    severity: ERROR
+    message: >-
+      FMan CCSR registers and MURAM descriptors on LS1046A are big-endian; use
+      ioread32be()/iowrite32be() instead of little-endian MMIO accessors.
+    paths:
+      include:
+        - "*fman*"
+        - "linux/kmod/*"
+        - "core/*"
+    pattern-either:
+      - pattern: readl($ADDR)
+      - pattern: writel($VAL, $ADDR)
+      - pattern: readl_relaxed($ADDR)
+      - pattern: writel_relaxed($VAL, $ADDR)
+      - pattern: ioread32($ADDR)
+      - pattern: iowrite32($VAL, $ADDR)
+      - pattern: ioread16($ADDR)
+      - pattern: iowrite16($VAL, $ADDR)
+
+  - id: fdo-fman-raw-extc-inv0-bypass
+    languages: [c]
+    severity: WARNING
+    message: >-
+      Direct write to fmfp_extc bypasses fman_fpm_extc_sync() global INV0
+      serialization (F-293) and risks poisoning FMan on sync timeout.
+    paths:
+      include:
+        - "*fman_pcd*"
+        - "linux/kmod/*"
+      exclude:
+        - "*fman.c"
+    pattern: iowrite32be($VAL, &$REGS->fmfp_extc)
+
+  - id: fdo-kernel-sleep-in-rcu-read-lock
+    languages: [c]
+    severity: ERROR
+    message: >-
+      Sleeping call or GFP_KERNEL allocation inside rcu_read_lock() critical
+      section causes scheduling-while-atomic / PROVE_RCU splats.
+    paths:
+      include:
+        - "linux/kmod/*"
+    patterns:
+      - pattern-either:
+          - pattern: |
+              rcu_read_lock();
+              ...
+              mutex_lock(...);
+              ...
+              rcu_read_unlock();
+          - pattern: |
+              rcu_read_lock();
+              ...
+              msleep(...);
+              ...
+              rcu_read_unlock();
+          - pattern: |
+              rcu_read_lock();
+              ...
+              kzalloc($SZ, GFP_KERNEL);
+              ...
+              rcu_read_unlock();
+
+  - id: fdo-qman-unswapped-frm-cnt
+    languages: [c]
+    severity: ERROR
+    message: >-
+      qman_query_fq_np() copies raw big-endian QMan MCR words; use
+      be32_to_cpu(np.frm_cnt) & qm_mcr_frm_cnt_mask instead of qm_mcr_np_get().
+    paths:
+      include:
+        - "linux/kmod/*"
+    pattern: qm_mcr_np_get($NP, frm_cnt)
