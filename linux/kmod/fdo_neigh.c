@@ -51,6 +51,7 @@
  */
 struct fdo_neigh_event {
 	struct list_head   node;
+	struct hlist_node  hnode;
 	struct net_device *dev;
 	u8                 dst_ip[16];
 	u8                 l3_proto;	/* FDO_FLOW_L3_IPV4 / _IPV6 */
@@ -86,6 +87,7 @@ struct fdo_neigh_event {
  * /24 of directly-attached peers is 254) while costing ~40 B/entry.
  */
 #define FDO_NEIGH_EV_MAX 1024
+#define FDO_NEIGH_EV_BITS 8
 #define FDO_NEIGH_CACHE_BITS 9
 #define FDO_NEIGH_CACHE_MAX 2048
 
@@ -99,6 +101,7 @@ struct fdo_neigh_cache_entry {
 };
 
 static LIST_HEAD(fdo_neigh_ev_list);
+static DECLARE_HASHTABLE(fdo_neigh_ev_ht, FDO_NEIGH_EV_BITS);
 static DEFINE_SPINLOCK(fdo_neigh_ev_lock);
 static unsigned int fdo_neigh_ev_count;
 static atomic_t fdo_neigh_ev_coalesced = ATOMIC_INIT(0);
@@ -113,6 +116,14 @@ static DECLARE_HASHTABLE(fdo_neigh_cache_ht, FDO_NEIGH_CACHE_BITS);
 static LIST_HEAD(fdo_neigh_cache_lru);
 static unsigned int fdo_neigh_cache_count;
 static u64 fdo_neigh_cache_gen;
+
+static u32 fdo_neigh_ev_bucket(const struct net_device *dev, u8 l3_proto,
+			       const u8 *dst_ip)
+{
+	u32 h = jhash(dst_ip, 16, ((u32)dev->ifindex << 8) ^ l3_proto);
+
+	return h & (HASH_SIZE(fdo_neigh_ev_ht) - 1);
+}
 
 static u32 fdo_neigh_cache_bucket(int ifindex, u8 l3_proto, const u8 *dst_ip)
 {
@@ -304,6 +315,7 @@ static void fdo_neigh_work_fn(struct work_struct *w)
 					      struct fdo_neigh_event, node);
 		if (ev) {
 			list_del(&ev->node);
+			hlist_del(&ev->hnode);
 			fdo_neigh_ev_count--;
 		}
 		spin_unlock_bh(&fdo_neigh_ev_lock);
@@ -353,8 +365,9 @@ static bool fdo_neigh_ev_coalesce(const struct net_device *dev, u8 l3_proto,
 				  const u8 *mac, u64 cur_gen)
 {
 	struct fdo_neigh_event *ev = NULL;
+	u32 bkt = fdo_neigh_ev_bucket(dev, l3_proto, dst_ip);
 
-	list_for_each_entry(ev, &fdo_neigh_ev_list, node) {
+	hlist_for_each_entry(ev, &fdo_neigh_ev_ht[bkt], hnode) {
 		if (ev->dev != dev || ev->l3_proto != l3_proto ||
 		    memcmp(ev->dst_ip, dst_ip, key_len))
 			continue;
@@ -480,6 +493,9 @@ static int fdo_neigh_netevent(struct notifier_block *nb,
 		return NOTIFY_DONE;
 	}
 	list_add_tail(&ev->node, &fdo_neigh_ev_list);
+	hlist_add_head(&ev->hnode,
+		       &fdo_neigh_ev_ht[fdo_neigh_ev_bucket(dev, l3_proto,
+							    ev->dst_ip)]);
 	fdo_neigh_ev_count++;
 	spin_unlock_bh(&fdo_neigh_ev_lock);
 
@@ -511,6 +527,7 @@ int fdo_neigh_init(void)
 	int rc;
 
 	INIT_WORK(&fdo_neigh_work, fdo_neigh_work_fn);
+	hash_init(fdo_neigh_ev_ht);
 	hash_init(fdo_neigh_cache_ht);
 
 	rc = register_netdevice_notifier(&fdo_neigh_netdev_nb);
@@ -551,6 +568,7 @@ void fdo_neigh_exit(void)
 	spin_lock_bh(&fdo_neigh_ev_lock);
 	list_for_each_entry_safe(ev, tmp, &fdo_neigh_ev_list, node) {
 		list_del(&ev->node);
+		hlist_del(&ev->hnode);
 		dev_put(ev->dev);
 		kfree(ev);
 	}

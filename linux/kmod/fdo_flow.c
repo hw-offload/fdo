@@ -92,6 +92,48 @@ static const struct rhashtable_params fdo_flow_rht_params = {
 static struct fdo_flow_table fdo_flow_global;
 static bool fdo_flow_global_initialised;
 
+static DEFINE_MUTEX(fdo_flow_cache_lock);
+static struct kmem_cache *fdo_flow_cache;
+static unsigned int fdo_flow_cache_refs;
+
+static int fdo_flow_cache_get(void)
+{
+	int rc = 0;
+
+	mutex_lock(&fdo_flow_cache_lock);
+	if (!fdo_flow_cache_refs) {
+		fdo_flow_cache = kmem_cache_create("fdo_flow",
+						   sizeof(struct fdo_flow), 0,
+						   SLAB_HWCACHE_ALIGN, NULL);
+		if (!fdo_flow_cache)
+			rc = -ENOMEM;
+	}
+	if (!rc)
+		fdo_flow_cache_refs++;
+	mutex_unlock(&fdo_flow_cache_lock);
+	return rc;
+}
+
+static void fdo_flow_cache_put(void)
+{
+	mutex_lock(&fdo_flow_cache_lock);
+	if (fdo_flow_cache_refs && --fdo_flow_cache_refs == 0) {
+		kmem_cache_destroy(fdo_flow_cache);
+		fdo_flow_cache = NULL;
+	}
+	mutex_unlock(&fdo_flow_cache_lock);
+}
+
+static inline struct fdo_flow *fdo_flow_alloc_entry(void)
+{
+	return kmem_cache_zalloc(fdo_flow_cache, GFP_KERNEL);
+}
+
+static inline void fdo_flow_free_entry(struct fdo_flow *f)
+{
+	kmem_cache_free(fdo_flow_cache, f);
+}
+
 struct fdo_flow_table *fdo_flow_default_table(void)
 {
 return fdo_flow_global_initialised ? &fdo_flow_global : NULL;
@@ -109,6 +151,10 @@ int rc;
 if (!t)
 return -EINVAL;
 
+rc = fdo_flow_cache_get();
+if (rc)
+return rc;
+
 memset(t, 0, sizeof(*t));
 atomic_set(&t->fake_hw_id_seq, 0);
 atomic_set(&t->num_flows, 0);
@@ -123,6 +169,7 @@ fdo_pr_err("flow: rhashtable_init('%s') failed: %d\n",
    t->tag, rc);
 xa_destroy(&t->gen_by_cookie);
 xa_destroy(&t->by_token);
+fdo_flow_cache_put();
 return rc;
 }
 
@@ -291,7 +338,7 @@ static void fdo_flow_free_rcu(struct rcu_head *head)
 {
 struct fdo_flow *f = container_of(head, struct fdo_flow, rcu);
 
-kfree(f);
+fdo_flow_free_entry(f);
 }
 
 static void fdo_v6frag_put(u16 slot);
@@ -345,6 +392,7 @@ xa_destroy(&t->gen_by_cookie);
 /* F-315: the stats scan is stopped (fdo_flow_offload_exit) and every flow
  * freed by now; the index holds no references of its own. */
 xa_destroy(&t->by_token);
+fdo_flow_cache_put();
 fdo_pr_dbg("flow: table '%s' destroyed (%d entries freed)\n",
    t->tag ? t->tag : "?",
    atomic_read(&t->num_flows));
@@ -500,20 +548,21 @@ if (dup)
 return -EEXIST;
 }
 
-f = kzalloc(sizeof(*f), GFP_KERNEL);
+f = fdo_flow_alloc_entry();
 if (!f)
 return -ENOMEM;
 
 if (out_fe_token) {
 fe_token = fman_pcd_fe_alloc_token();
 if (!fe_token) {
-kfree(f);
+fdo_flow_free_entry(f);
 return -EOVERFLOW;
 }
 }
 f->cookie       = cookie;
 f->fe_token     = fe_token;
 f->key          = *key;
+f->has_bond_peers = key->n_bond_peers != 0;
 f->oif          = oif;
 f->action_flags = action_flags;
 f->dir          = (u8)dir;
@@ -644,14 +693,14 @@ pr_info_ratelimited("fdo: flow: hw_insert=%d (SW-fallback) cookie=0x%llx oif=%u 
 		 */
 		pr_info_ratelimited("fdo: flow: hw_insert=-EAGAIN (neigh unresolved) cookie=0x%llx oif=%u nh=%pM em=%pM — caller defers via PR14y pending queue\n",
 				    cookie, oif, key->next_hop_mac, key->egress_mac);
-		kfree(f);
+		fdo_flow_free_entry(f);
 		return -EAGAIN;
 	} else {
 		if (rc == -ENOSPC)
 			fdo_fallback_inc(FDO_FALLBACK_HW_ERROR);
 		fdo_pr_warn("flow: hw_insert(cookie=0x%llx) hard fail %d\n",
 			    cookie, rc);
-		kfree(f);
+		fdo_flow_free_entry(f);
 		return rc;
 	}
 f->hw_flow_id = hw_id;
@@ -683,7 +732,7 @@ fdo_pr_warn("flow: stale-publish HW rollback (cookie=0x%llx gen=%llu) rc=%d\n",
     cookie, generation, rm_rc);
 }
 fdo_v6frag_put(v6frag);
-kfree(f);
+fdo_flow_free_entry(f);
 pr_info_ratelimited("fdo: flow: REPLACE cookie=0x%llx gen=%llu superseded before publish — not offloaded\n",
     cookie, generation);
 return -ESTALE;
@@ -713,7 +762,7 @@ fdo_pr_warn("flow: hw_remove rollback (cookie=0x%llx hw_id=0x%08x) failed %d\n",
     cookie, hw_id, rm_rc);
 }
 fdo_v6frag_put(v6frag);
-kfree(f);
+fdo_flow_free_entry(f);
 if (rc == -EEXIST)
 return -EEXIST;
 fdo_pr_warn("flow: insert(cookie=0x%llx) rht err %d\n",

@@ -877,6 +877,8 @@ static void fdo_flow_revoke_neigh_sw(int ifindex, u8 l3_proto,
 				     unsigned int n_old_macs,
 				     bool old_mac_overflow);
 
+static void fdo_flow_stamp_owner_from_xa(struct fdo_flow_table *t, u64 cookie);
+
 static int fdo_neigh_republish_fenced(struct fdo_flow_table *t, u64 cookie,
 				      const struct fdo_flow_key *key, u32 oif,
 				      u32 action_flags, enum fdo_hw_dir dir,
@@ -1617,6 +1619,8 @@ static int fdo_neigh_republish(struct fdo_flow_table *t, u64 cookie,
 					  false);
 }
 
+static void fdo_flow_stamp_owner_from_xa(struct fdo_flow_table *t, u64 cookie);
+
 static int fdo_neigh_republish_fenced(struct fdo_flow_table *t, u64 cookie,
 				      const struct fdo_flow_key *key, u32 oif,
 				      u32 action_flags, enum fdo_hw_dir dir,
@@ -1641,6 +1645,7 @@ static int fdo_neigh_republish_fenced(struct fdo_flow_table *t, u64 cookie,
 					      &hw_id, &fe_token);
 	if (rc)
 		return rc;
+	fdo_flow_stamp_owner_from_xa(t, cookie);
 
 	rcu_read_lock();
 	cur = fdo_flow_lookup(t, cookie);
@@ -2159,6 +2164,28 @@ struct fdo_flow_block_priv {
 #define FDO_FLOW_OWNER_ORPHAN	0
 static DEFINE_XARRAY(fdo_flow_owner_block);
 static atomic64_t fdo_flow_block_next_id = ATOMIC64_INIT(0);
+
+static void fdo_flow_stamp_owner(struct fdo_flow_table *t, u64 cookie,
+				 u64 owner_id)
+{
+	struct fdo_flow *fl;
+
+	if (!t)
+		return;
+	rcu_read_lock();
+	fl = fdo_flow_lookup(t, cookie);
+	if (fl)
+		WRITE_ONCE(fl->owner_block_id, owner_id);
+	rcu_read_unlock();
+}
+
+static void fdo_flow_stamp_owner_from_xa(struct fdo_flow_table *t, u64 cookie)
+{
+	void *entry = xa_load(&fdo_flow_owner_block, (unsigned long)cookie);
+
+	if (xa_is_value(entry))
+		fdo_flow_stamp_owner(t, cookie, xa_to_value(entry));
+}
 
 static LIST_HEAD(fdo_flow_block_priv_list);
 static DEFINE_SPINLOCK(fdo_flow_block_priv_lock);
@@ -7943,6 +7970,8 @@ static int fdo_flow_offload_replace(struct net_device *ingress_dev,
 						      oif, action_flags, __dir,
 						      generation, &hw_id,
 						      &fe_token);
+		if (!rc)
+			fdo_flow_stamp_owner_from_xa(t, (u64)f->cookie);
 	}
 	if (rc == -EEXIST)
 		return 0;
@@ -8223,12 +8252,12 @@ static bool fdo_stats_scan_stopped;
 
 /* Runs under fe_stats_lock and the caller's rcu_read_lock(): no sleeping,
  * no FMan PCD calls. Multi-port bond ingress flows share fe_token across
- * sibling port tables and bypass this single-slot cache. */
+ * sibling port tables and bypass this single-slot cache. Touches CL0 only. */
 static void fdo_stats_scan_record(void *arg, u64 fe_token, u64 packets, u64 bytes)
 {
 	struct fdo_flow *f = fdo_flow_by_token(arg, fe_token);
 
-	if (f && !f->key.n_bond_peers) {
+	if (f && !f->has_bond_peers) {
 		WRITE_ONCE(f->hw_scan_packets, packets);
 		WRITE_ONCE(f->hw_scan_bytes, bytes);
 		smp_store_release(&f->hw_scan_jiffies, jiffies | 1);
@@ -8240,7 +8269,7 @@ static bool fdo_stats_scan_fresh(struct fdo_flow *f, u64 *packets, u64 *bytes)
 {
 	unsigned long at;
 
-	if (f->key.n_bond_peers)
+	if (f->has_bond_peers)
 		return false;
 	at = smp_load_acquire(&f->hw_scan_jiffies);
 	if (!at || !time_before(jiffies, at + FDO_STATS_SCAN_FRESH))
@@ -8305,25 +8334,117 @@ static void fdo_stats_scan_fn(struct work_struct *w)
 		queue_delayed_work(fdo_ctrl_wq, &fdo_stats_scan_work, next);
 }
 
-/*
- * T-M8-3: refresh a HW-backed flow's cached counters from the silicon FE
- * ehash record so offloaded flows (whose frames bypass the kernel) report
- * real packet/byte totals to nft and to `dump-flows`.
- *
- * Lifetime/locking: the fman_pcd stats getter takes pcd->fe_stats_lock (a
- * spinlock since F-312, not fe_lock); it is still called outside RCU because
- * the record walk is the getter's business, not ours. We (1) snapshot the flow's
- * key/port/hw_backed under RCU, (2) drop RCU and read the silicon counters,
- * (3) re-look-up the cookie under RCU and store the result only if the SAME
- * live flow is still present — a concurrent DESTROY that freed the original
- * (call_rcu) simply means we skip the store. Process context (nft STATS
- * callback) only; the RCU-held genl dump path reads the last cached snapshot.
- */
-static bool fdo_fe_flow_refresh_hw_stats(struct fdo_flow_table *t, u64 cookie,
-					 u64 *d_packets, u64 *d_bytes,
-					 bool *is_hw_backed)
+struct fdo_flow_stats_credit {
+	u32 rx_ifindex;
+	u32 tx_ifindex;
+	u32 phys_iif;
+	u32 phys_oif;
+	u32 logical_iif;
+	u32 br_iif;
+	u32 br_oif;
+	int nh_ifindex;
+	int ppp_sess_ifindex;
+	u16 pppoe_vid;
+	u8  port_id;
+	u8  vlan_edit_flags;
+	bool in_xfrm;
+};
+
+static void fdo_flow_snapshot_credit(const struct fdo_flow *fl,
+				     struct fdo_flow_stats_credit *cr)
 {
-	struct fdo_flow_key key;
+	cr->rx_ifindex = fl->key.iif;
+	cr->tx_ifindex = fl->oif;
+	cr->phys_iif = fl->key.phys_iif ? fl->key.phys_iif : cr->rx_ifindex;
+	cr->phys_oif = fl->key.oif_phys_ifindex ?
+		       fl->key.oif_phys_ifindex : cr->tx_ifindex;
+	cr->logical_iif = fl->key.logical_iif;
+	cr->br_iif = fl->key.br_iif;
+	cr->br_oif = fl->key.br_oif;
+	cr->nh_ifindex = fl->key.nh_ifindex;
+	cr->ppp_sess_ifindex = fl->key.pppoe_session.session_ifindex;
+	cr->pppoe_vid = fl->key.pppoe_session.vid;
+	cr->port_id = fl->key.port_id;
+	cr->vlan_edit_flags = fl->key.vlan_edit_flags;
+	cr->in_xfrm = fl->key.in_xfrm_id != 0;
+}
+
+static void fdo_flow_credit_single_stats(const struct fdo_flow_stats_credit *cr,
+					 u64 d_packets, u64 d_bytes)
+{
+	if (!(d_packets | d_bytes))
+		return;
+
+	if (!cr->in_xfrm) {
+		fdo_port_stats_add(cr->phys_iif, d_packets, d_bytes, 0, 0);
+		if (cr->rx_ifindex && cr->rx_ifindex != cr->phys_iif)
+			fdo_port_stats_add(cr->rx_ifindex, d_packets,
+					   d_bytes, 0, 0);
+		if (cr->logical_iif && cr->logical_iif != cr->phys_iif &&
+		    cr->logical_iif != cr->rx_ifindex)
+			fdo_port_stats_add(cr->logical_iif, d_packets,
+					   d_bytes, 0, 0);
+		if (cr->br_iif && cr->br_iif != cr->phys_iif &&
+		    cr->br_iif != cr->rx_ifindex)
+			fdo_port_stats_add(cr->br_iif, d_packets,
+					   d_bytes, 0, 0);
+		if ((cr->vlan_edit_flags & FDO_VLANF_PPPOE_STRIP) &&
+		    cr->ppp_sess_ifindex > 0) {
+			u64 hdr = d_packets *
+				  (22U + (cr->pppoe_vid ? 4U : 0U));
+			u64 pbytes = d_bytes > hdr ? d_bytes - hdr : d_bytes;
+
+			fdo_port_stats_add(cr->ppp_sess_ifindex,
+					   d_packets, pbytes, 0, 0);
+		}
+	}
+	fdo_port_stats_add(cr->phys_oif, 0, 0, d_packets, d_bytes);
+	if (cr->tx_ifindex && cr->tx_ifindex != cr->phys_oif)
+		fdo_port_stats_add(cr->tx_ifindex, 0, 0, d_packets, d_bytes);
+	if (cr->br_oif && cr->br_oif != cr->phys_oif &&
+	    cr->br_oif != cr->tx_ifindex)
+		fdo_port_stats_add(cr->br_oif, 0, 0, d_packets, d_bytes);
+	if (cr->nh_ifindex && cr->nh_ifindex != cr->phys_oif &&
+	    cr->nh_ifindex != cr->tx_ifindex && cr->nh_ifindex != cr->br_oif) {
+		struct net_device *nhd;
+		bool credit_nh = false;
+
+		rcu_read_lock();
+		nhd = dev_get_by_index_rcu(&init_net, cr->nh_ifindex);
+		if (nhd && !netif_is_bond_master(nhd))
+			credit_nh = true;
+		rcu_read_unlock();
+		if (credit_nh)
+			fdo_port_stats_add(cr->nh_ifindex, 0, 0,
+					   d_packets, d_bytes);
+	}
+	if ((cr->vlan_edit_flags & FDO_VLANF_PPPOE_INSERT) &&
+	    cr->ppp_sess_ifindex > 0) {
+		u64 hdr = d_packets * (22U + (cr->pppoe_vid ? 4U : 0U));
+		u64 pbytes = d_bytes > hdr ? d_bytes - hdr : d_bytes;
+
+		fdo_port_stats_add(cr->ppp_sess_ifindex, 0, 0, d_packets, pbytes);
+	}
+	if (!cr->in_xfrm)
+		fdo_align_account(cr->port_id, cr->vlan_edit_flags, d_bytes);
+}
+
+/*
+ * T-M8-3: refresh a HW-backed flow's counters from the silicon FE ehash
+ * record (slow path: scan cache miss or multi-port bond ingress).
+ *
+ * Caller has already snapshotted @key, @generation, and @fe_token and dropped
+ * RCU. Returns:
+ *   1  -> refreshed from silicon (d_packets/d_bytes populated)
+ *   0  -> transient silicon read miss (flow still alive; keepalive only)
+ *  -ENOENT -> flow vanished or was recycled while reading silicon
+ */
+static int fdo_fe_flow_refresh_hw_stats_slow(struct fdo_flow_table *t,
+					     u64 cookie,
+					     const struct fdo_flow_key *key,
+					     u64 generation, u64 fe_token,
+					     u64 *d_packets, u64 *d_bytes)
+{
 	u8 kbuf[FDO_FE_KEY_SIZE_DUAL];
 	u64 hw_pkts = 0, hw_bytes = 0;
 	u64 prim_pkts = 0, prim_bytes = 0;
@@ -8331,85 +8452,60 @@ static bool fdo_fe_flow_refresh_hw_stats(struct fdo_flow_table *t, u64 cookie,
 	u64 peer_bytes[FDO_MAX_BOND_PEERS] = {};
 	struct fdo_flow *fl;
 	struct fman *fm;
-	u64 generation, fe_token;
-	bool cached;
-	u8 port_id, hw_port, i;
+	u8 hw_port, klen, i;
 
 	*d_packets = 0;
 	*d_bytes = 0;
-	*is_hw_backed = false;
 
-	rcu_read_lock();
-	fl = fdo_flow_lookup(t, cookie);
-	if (!fl || !fl->hw_backed) {
-		rcu_read_unlock();
-		return false;
-	}
-	*is_hw_backed = true;
-	key = fl->key;          /* value copy; safe to use after unlock */
-	port_id = fl->key.port_id;
-	hw_port = fdo_flow_hw_port(&key);
-	generation = fl->generation;
-	fe_token = fl->fe_token;
-	cached = fdo_stats_scan_fresh(fl, &hw_pkts, &hw_bytes);
-	rcu_read_unlock();
+	fm = fdo_hw_get_fman();
+	if (!fm)
+		return 0;
 
-	/* F-315: the per-flow read only when the batched scan has not
-	 * reported this record within FDO_STATS_SCAN_FRESH. */
-	if (!cached) {
-		u8 klen;
-
-		fm = fdo_hw_get_fman();
-		if (!fm)
-			return false;
-
-		if (key.table_idx) {
-			fdo_fe_build_key_g4_udp(&key, kbuf);
-			klen = FDO_FE_KEY_SIZE_G4_UDP;
-		} else {
-			fdo_fe_build_key_dual(&key, kbuf);
-			klen = FDO_FE_KEY_SIZE_DUAL;
-		}
-		if (fman_pcd_fe_class_flow_get_stats_identified(fm, hw_port,
-								key.table_idx,
-								kbuf, klen,
-								FMAN_PCD_FE_OWNER_FDO,
-								fe_token,
-								&prim_pkts,
-								&prim_bytes,
-								NULL) != 0)
-			return false;
-		hw_pkts = prim_pkts;
-		hw_bytes = prim_bytes;
-
-		for (i = 0; i < key.n_bond_peers && i < FDO_MAX_BOND_PEERS; i++) {
-			struct fdo_flow_key pkey = key;
-			u8 pkbuf[FDO_FE_KEY_SIZE_DUAL];
-			u8 pklen;
-
-			pkey.port_id = key.bond_peer_pids[i];
-			pkey.table_idx = key.bond_peer_tidx[i];
-			if (pkey.table_idx) {
-				fdo_fe_build_key_g4_udp(&pkey, pkbuf);
-				pklen = FDO_FE_KEY_SIZE_G4_UDP;
-			} else {
-				fdo_fe_build_key_dual(&pkey, pkbuf);
-				pklen = FDO_FE_KEY_SIZE_DUAL;
-			}
-			if (fman_pcd_fe_class_flow_get_stats_identified(
-					fm, pkey.port_id, pkey.table_idx,
-					pkbuf, pklen, FMAN_PCD_FE_OWNER_FDO,
-					fe_token, &peer_pkts[i],
-					&peer_bytes[i], NULL) == 0) {
-				hw_pkts += peer_pkts[i];
-				hw_bytes += peer_bytes[i];
-			}
-		}
+	hw_port = fdo_flow_hw_port(key);
+	if (key->table_idx) {
+		fdo_fe_build_key_g4_udp(key, kbuf);
+		klen = FDO_FE_KEY_SIZE_G4_UDP;
 	} else {
-		prim_pkts = hw_pkts;
-		prim_bytes = hw_bytes;
+		fdo_fe_build_key_dual(key, kbuf);
+		klen = FDO_FE_KEY_SIZE_DUAL;
 	}
-	if (key.in_xfrm_id) {
+	if (fman_pcd_fe_class_flow_get_stats_identified(fm, hw_port,
+							key->table_idx,
+							kbuf, klen,
+							FMAN_PCD_FE_OWNER_FDO,
+							fe_token,
+							&prim_pkts,
+							&prim_bytes,
+							NULL) != 0)
+		return 0;
+	hw_pkts = prim_pkts;
+	hw_bytes = prim_bytes;
+
+	for (i = 0; i < key->n_bond_peers && i < FDO_MAX_BOND_PEERS; i++) {
+		struct fdo_flow_key pkey = *key;
+		u8 pkbuf[FDO_FE_KEY_SIZE_DUAL];
+		u8 pklen;
+
+		pkey.port_id = key->bond_peer_pids[i];
+		pkey.table_idx = key->bond_peer_tidx[i];
+		if (pkey.table_idx) {
+			fdo_fe_build_key_g4_udp(&pkey, pkbuf);
+			pklen = FDO_FE_KEY_SIZE_G4_UDP;
+		} else {
+			fdo_fe_build_key_dual(&pkey, pkbuf);
+			pklen = FDO_FE_KEY_SIZE_DUAL;
+		}
+		if (fman_pcd_fe_class_flow_get_stats_identified(
+				fm, pkey.port_id, pkey.table_idx,
+				pkbuf, pklen, FMAN_PCD_FE_OWNER_FDO,
+				fe_token, &peer_pkts[i],
+				&peer_bytes[i], NULL) == 0) {
+			hw_pkts += peer_pkts[i];
+			hw_bytes += peer_bytes[i];
+		}
+	}
+
+	if (key->in_xfrm_id) {
 		u64 shim = hw_pkts * VLAN_HLEN;
 
 		hw_bytes = hw_bytes > shim ? hw_bytes - shim : 0;
@@ -8417,24 +8513,21 @@ static bool fdo_fe_flow_refresh_hw_stats(struct fdo_flow_table *t, u64 cookie,
 
 	/*
 	 * Re-look-up and store only if the SAME live flow still owns the
-	 * cookie. The cookie is a recycled slab pointer; a DESTROY->REPLACE
-	 * during the getter's fe_lock window can hand it to a NEWER flow. The
-	 * generation stamp (immutable per flow) is the identity check every
-	 * other path here uses (fdo_flow_gen_is_current); without it we would
-	 * write one flow's silicon totals onto an unrelated recycled flow.
+	 * cookie. The generation stamp (immutable per flow) guards against a
+	 * DESTROY->REPLACE recycling the cookie while we queried silicon.
 	 */
 	rcu_read_lock();
 	fl = fdo_flow_lookup(t, cookie);
 	if (fl && fl->hw_backed && fl->generation == generation &&
 	    fl->fe_token == fe_token) {
-		u32 rx_ifindex, tx_ifindex, phys_iif, phys_oif;
+		struct fdo_flow_stats_credit cr;
 		u64 d_prim_pkts = 0, d_prim_bytes = 0;
 		u64 d_peer_pkts[FDO_MAX_BOND_PEERS] = {};
 		u64 d_peer_bytes[FDO_MAX_BOND_PEERS] = {};
 
 		fdo_flow_set_hw_stats(fl, hw_pkts, hw_bytes,
 				      d_packets, d_bytes);
-		if (key.n_bond_peers) {
+		if (key->n_bond_peers) {
 			if (prim_pkts >= fl->primary_reported_packets) {
 				d_prim_pkts = prim_pkts - fl->primary_reported_packets;
 				d_prim_bytes = prim_bytes > fl->primary_reported_bytes ?
@@ -8442,7 +8535,7 @@ static bool fdo_fe_flow_refresh_hw_stats(struct fdo_flow_table *t, u64 cookie,
 				fl->primary_reported_packets = prim_pkts;
 				fl->primary_reported_bytes = prim_bytes;
 			}
-			for (i = 0; i < key.n_bond_peers && i < FDO_MAX_BOND_PEERS; i++) {
+			for (i = 0; i < key->n_bond_peers && i < FDO_MAX_BOND_PEERS; i++) {
 				if (peer_pkts[i] >= fl->bond_peer_reported_packets[i]) {
 					d_peer_pkts[i] = peer_pkts[i] -
 							 fl->bond_peer_reported_packets[i];
@@ -8455,218 +8548,188 @@ static bool fdo_fe_flow_refresh_hw_stats(struct fdo_flow_table *t, u64 cookie,
 				}
 			}
 		}
-		rx_ifindex = fl->key.iif;
-		tx_ifindex = fl->oif;
-		phys_iif = fl->key.phys_iif ? fl->key.phys_iif : rx_ifindex;
-		phys_oif = fl->key.oif_phys_ifindex ?
-			   fl->key.oif_phys_ifindex : tx_ifindex;
+		fdo_flow_snapshot_credit(fl, &cr);
 		rcu_read_unlock();
 
-		/*
-		 * Design 2 + Tier 1.2: attribute offloaded deltas to BOTH the
-		 * physical DPAA port(s) AND any distinct logical upper netdevs
-		 * (802.1Q VLAN vifs, PPPoE sessions, IRB bridge/SVI). Bond
-		 * masters are never directly credited because bond_get_stats()
-		 * already sums slave dev_get_stats().
-		 */
-		if (!key.in_xfrm_id) {
-			if (key.n_bond_peers) {
-				fdo_port_stats_add(phys_iif, d_prim_pkts,
-						   d_prim_bytes, 0, 0);
-				for (i = 0; i < key.n_bond_peers &&
-					    i < FDO_MAX_BOND_PEERS; i++)
-					fdo_port_stats_add(key.bond_peer_iifs[i],
-							   d_peer_pkts[i],
-							   d_peer_bytes[i], 0, 0);
-			} else {
-				fdo_port_stats_add(phys_iif, *d_packets,
+		if (!key->n_bond_peers) {
+			fdo_flow_credit_single_stats(&cr, *d_packets, *d_bytes);
+			return 1;
+		}
+		if (!cr.in_xfrm) {
+			fdo_port_stats_add(cr.phys_iif, d_prim_pkts,
+					   d_prim_bytes, 0, 0);
+			for (i = 0; i < key->n_bond_peers &&
+				    i < FDO_MAX_BOND_PEERS; i++)
+				fdo_port_stats_add(key->bond_peer_iifs[i],
+						   d_peer_pkts[i],
+						   d_peer_bytes[i], 0, 0);
+			if (cr.rx_ifindex && cr.rx_ifindex != cr.phys_iif)
+				fdo_port_stats_add(cr.rx_ifindex, *d_packets,
 						   *d_bytes, 0, 0);
-			}
-			if (rx_ifindex && rx_ifindex != phys_iif)
-				fdo_port_stats_add(rx_ifindex, *d_packets,
+			if (cr.logical_iif && cr.logical_iif != cr.phys_iif &&
+			    cr.logical_iif != cr.rx_ifindex)
+				fdo_port_stats_add(cr.logical_iif, *d_packets,
 						   *d_bytes, 0, 0);
-			if (key.logical_iif && key.logical_iif != phys_iif &&
-			    key.logical_iif != rx_ifindex)
-				fdo_port_stats_add(key.logical_iif, *d_packets,
+			if (cr.br_iif && cr.br_iif != cr.phys_iif &&
+			    cr.br_iif != cr.rx_ifindex)
+				fdo_port_stats_add(cr.br_iif, *d_packets,
 						   *d_bytes, 0, 0);
-			if (key.br_iif && key.br_iif != phys_iif &&
-			    key.br_iif != rx_ifindex)
-				fdo_port_stats_add(key.br_iif, *d_packets,
-						   *d_bytes, 0, 0);
-			if ((key.vlan_edit_flags & FDO_VLANF_PPPOE_STRIP) &&
-			    key.pppoe_session.session_ifindex > 0) {
+			if ((cr.vlan_edit_flags & FDO_VLANF_PPPOE_STRIP) &&
+			    cr.ppp_sess_ifindex > 0) {
 				u64 hdr = *d_packets *
-					  (22U + (key.pppoe_session.vid ? 4U : 0U));
-				u64 pbytes = *d_bytes > hdr ? *d_bytes - hdr : *d_bytes;
+					  (22U + (cr.pppoe_vid ? 4U : 0U));
+				u64 pbytes = *d_bytes > hdr ?
+					     *d_bytes - hdr : *d_bytes;
 
-				fdo_port_stats_add(key.pppoe_session.session_ifindex,
+				fdo_port_stats_add(cr.ppp_sess_ifindex,
 						   *d_packets, pbytes, 0, 0);
 			}
 		}
-		fdo_port_stats_add(phys_oif, 0, 0, *d_packets, *d_bytes);
-		if (tx_ifindex && tx_ifindex != phys_oif)
-			fdo_port_stats_add(tx_ifindex, 0, 0, *d_packets, *d_bytes);
-		if (key.br_oif && key.br_oif != phys_oif &&
-		    key.br_oif != tx_ifindex)
-			fdo_port_stats_add(key.br_oif, 0, 0, *d_packets, *d_bytes);
-		if (key.nh_ifindex && key.nh_ifindex != phys_oif &&
-		    key.nh_ifindex != tx_ifindex && key.nh_ifindex != key.br_oif) {
+		fdo_port_stats_add(cr.phys_oif, 0, 0, *d_packets, *d_bytes);
+		if (cr.tx_ifindex && cr.tx_ifindex != cr.phys_oif)
+			fdo_port_stats_add(cr.tx_ifindex, 0, 0,
+					   *d_packets, *d_bytes);
+		if (cr.br_oif && cr.br_oif != cr.phys_oif &&
+		    cr.br_oif != cr.tx_ifindex)
+			fdo_port_stats_add(cr.br_oif, 0, 0,
+					   *d_packets, *d_bytes);
+		if (cr.nh_ifindex && cr.nh_ifindex != cr.phys_oif &&
+		    cr.nh_ifindex != cr.tx_ifindex &&
+		    cr.nh_ifindex != cr.br_oif) {
 			struct net_device *nhd;
 			bool credit_nh = false;
 
 			rcu_read_lock();
-			nhd = dev_get_by_index_rcu(&init_net, key.nh_ifindex);
+			nhd = dev_get_by_index_rcu(&init_net, cr.nh_ifindex);
 			if (nhd && !netif_is_bond_master(nhd))
 				credit_nh = true;
 			rcu_read_unlock();
 			if (credit_nh)
-				fdo_port_stats_add(key.nh_ifindex, 0, 0,
+				fdo_port_stats_add(cr.nh_ifindex, 0, 0,
 						   *d_packets, *d_bytes);
 		}
-		if ((key.vlan_edit_flags & FDO_VLANF_PPPOE_INSERT) &&
-		    key.pppoe_session.session_ifindex > 0) {
+		if ((cr.vlan_edit_flags & FDO_VLANF_PPPOE_INSERT) &&
+		    cr.ppp_sess_ifindex > 0) {
 			u64 hdr = *d_packets *
-				  (22U + (key.pppoe_session.vid ? 4U : 0U));
-			u64 pbytes = *d_bytes > hdr ? *d_bytes - hdr : *d_bytes;
+				  (22U + (cr.pppoe_vid ? 4U : 0U));
+			u64 pbytes = *d_bytes > hdr ?
+				     *d_bytes - hdr : *d_bytes;
 
-			fdo_port_stats_add(key.pppoe_session.session_ifindex,
+			fdo_port_stats_add(cr.ppp_sess_ifindex,
 					   0, 0, *d_packets, pbytes);
 		}
-		/* Adaptive RX alignment: bytes per ingress port and edit class. */
-		if (!key.in_xfrm_id) {
-			if (key.n_bond_peers) {
-				fdo_align_account(port_id, key.vlan_edit_flags,
-						  d_prim_bytes);
-				for (i = 0; i < key.n_bond_peers &&
-					    i < FDO_MAX_BOND_PEERS; i++)
-					fdo_align_account(key.bond_peer_pids[i],
-							  key.vlan_edit_flags,
-							  d_peer_bytes[i]);
-			} else {
-				fdo_align_account(port_id, key.vlan_edit_flags,
-						  *d_bytes);
-			}
+		if (!cr.in_xfrm) {
+			fdo_align_account(cr.port_id, cr.vlan_edit_flags,
+					  d_prim_bytes);
+			for (i = 0; i < key->n_bond_peers &&
+				    i < FDO_MAX_BOND_PEERS; i++)
+				fdo_align_account(key->bond_peer_pids[i],
+						  cr.vlan_edit_flags,
+						  d_peer_bytes[i]);
 		}
-		return true;
+		return 1;
 	}
 	rcu_read_unlock();
-	return false;
+	return -ENOENT;
 }
 
-static int fdo_flow_offload_stats(struct flow_cls_offload *f)
+static int fdo_flow_offload_stats(void *cb_priv, struct flow_cls_offload *f)
 {
 	struct fdo_flow_table *t = fdo_flow_default_table();
-	u64 packets = 0, bytes = 0, last_seen_ns = 0;
+	struct fdo_flow_block_priv *p = cb_priv;
+	struct fdo_flow *fl;
+	struct fdo_flow_key key;
+	struct fdo_flow_stats_credit cr;
+	u64 cookie = (u64)f->cookie;
 	u64 d_packets = 0, d_bytes = 0;
-	bool is_hw_backed = false, refreshed;
-	int rc;
+	u64 hw_pkts = 0, hw_bytes = 0;
+	u64 generation, fe_token, owner;
+	unsigned long lastused;
+	bool is_hw_backed, refreshed;
+	int slow_rc;
 
 	if (!t)
 		return -EOPNOTSUPP;
 
 	/*
-	 * T-M8-3: for a HW-backed flow, pull the silicon counters into the
-	 * cached absolute stats (for `dump-flows`/`get-flow`) and get back the
-	 * per-poll DELTA to feed the nft flowtable's ACCUMULATING
-	 * flow_stats_update(). For a software-fallback flow (no silicon
-	 * record) the cached fdo_flow.stats already carry SW-path counters, so
-	 * fall back to reporting those.
+	 * Single-RCU-lookup fast path:
+	 *  - Non-owner flowtable blocks return -EOPNOTSUPP on CL0 so
+	 *    nf_flow_offload_tuple() executes stats once per flow, not N times.
+	 *  - SW-fallback flows read cached stats inline.
+	 *  - HW-backed non-bonded flows with a fresh F-315 scan cache update
+	 *    deltas inline without copying struct fdo_flow_key or re-looking
+	 *    up the cookie.
 	 */
-	refreshed = fdo_fe_flow_refresh_hw_stats(t, (u64)f->cookie,
-						 &d_packets, &d_bytes,
-						 &is_hw_backed);
+	rcu_read_lock();
+	fl = fdo_flow_lookup(t, cookie);
+	if (!fl) {
+		rcu_read_unlock();
+		return -ENOENT;
+	}
+	owner = READ_ONCE(fl->owner_block_id);
+	if (p && owner && owner != p->id) {
+		rcu_read_unlock();
+		return -EOPNOTSUPP;
+	}
 
-	rc = fdo_flow_get_stats(t, (u64)f->cookie,
-				&packets, &bytes, &last_seen_ns);
-	if (rc)
-		return rc;
-
+	is_hw_backed = fl->hw_backed;
 	if (!is_hw_backed) {
-		/* SW-fallback: no per-poll HW delta exists. Report the cached
-		 * absolute totals (legacy behaviour; these are the SW-path
-		 * counts maintained by fdo_flow_update_stats). */
-		d_packets = packets;
-		d_bytes = bytes;
-	} else if (!refreshed) {
-		/* HW-backed but the silicon read missed this poll (transient):
-		 * keepalive only, no counter delta. */
-		d_packets = 0;
-		d_bytes = 0;
-	}
+		unsigned int seq;
 
-	/*
-	 * PR14z3 (2026-05-19): keep offloaded flows alive against the
-	 * netfilter flowtable's idle-timeout sweeper.
-	 *
-	 * Root cause of the PR14z2 throughput regression (0.941 Gbps /
-	 * 2.08% CPU on the M2 gate): once a cookie is successfully
-	 * installed in silicon, ALL data-plane packets bypass the kernel
-	 * and never touch nf_flow_table_lookup(). The flowtable code in
-	 * net/netfilter/nf_flow_table_core.c uses `flow->timeout` —
-	 * driven exclusively by `flow_stats_update(..., lastused, ...)`
-	 * — to decide when to garbage-collect the entry. With no SW
-	 * packets and fdo_flow_update_stats() never invoked from the
-	 * production datapath (it's only called from selftests, see
-	 * grep), `last_seen_ns` stays frozen at install time. The
-	 * sweeper then runs (~every 30 s on the established-flow path),
-	 * sees `lastused` lagging by >30 s, calls flow_offload_teardown()
-	 * → FLOW_CLS_DESTROY arrives, fdo_flow_offload_destroy() removes
-	 * the silicon entry, and the next packet of the same conntrack
-	 * gets re-offered as FLOW_CLS_REPLACE. The PR14r dedup logic
-	 * blocks the re-install because the cookie pointer recycled
-	 * from slab matches one still in our rhashtable for ~1 RCU
-	 * grace period. Result: install→destroy→reinstall-blocked churn
-	 * at ~1 Hz, traffic falls to slow path, throughput collapses to
-	 * single-core forward rate.
-	 *
-	 * Fix: report `jiffies` (the kernel-time the flowtable code
-	 * actually compares against, see nf_flow_offload_gc_step()) as
-	 * the lastused value. As long as the HW slot still holds this
-	 * cookie — and we know it does because fdo_flow_get_stats() just
-	 * returned 0 — the flow IS alive, regardless of whether we can
-	 * read a packet counter back from FMan PCD CC. The kernel
-	 * flowtable interprets this as a refresh and re-arms the timer.
-	 *
-	 * Side-note on units: the prior code passed last_seen_ns
-	 * (nanoseconds, from ktime_get_ns()) as `lastused`, but the
-	 * flow_stats_update() lastused parameter is documented in
-	 * jiffies (see include/net/flow_offload.h and the call sites
-	 * in mlx5/mlxsw/sfc drivers). Even if fdo_flow_update_stats()
-	 * were wired into a polling loop, the unit was wrong. Passing
-	 * `jiffies` directly is both semantically correct and decouples
-	 * keep-alive from per-flow HW counter polling (which we will
-	 * still want eventually for accurate Gbps reporting via
-	 * `nft list flowtable`, but is orthogonal to M2 gate pass).
-	 */
-	/*
-	 * Idle aging (2026-10-06): the unconditional jiffies keep-alive above
-	 * predates per-flow silicon counters (T-M8-3) and kept every offloaded
-	 * flow alive forever -- conntrack and the ehash table grew by every
-	 * connection ever offloaded (churn gate: 2074 -> 4518 records in 41
-	 * cycles, none freed after idle). Now that the silicon delta is real,
-	 * refresh only on observed activity, like mlx5/mtk/sfc: a HW-backed
-	 * flow with a successful read and zero new packets reports lastused 0
-	 * (no timeout extension) and the flowtable tears it down after its
-	 * normal idle timeout. A missed read or a SW-fallback flow keeps the
-	 * old keep-alive.
-	 */
-	{
-		unsigned long lastused = jiffies;
+		do {
+			seq = u64_stats_fetch_begin(&fl->stats.syncp);
+			d_packets = fl->stats.packets;
+			d_bytes = fl->stats.bytes;
+		} while (u64_stats_fetch_retry(&fl->stats.syncp, seq));
+		rcu_read_unlock();
 
-		if (is_hw_backed && refreshed && !d_packets)
-			lastused = 0;
-		/* Silicon saw this flow's packets: same evidence the kernel's
-		 * UDP tracker needs to mark it assured (early_drop protection). */
-		if (is_hw_backed && refreshed && d_packets)
-			fdo_flow_cookie_assure_udp((unsigned long)f->cookie);
-
-		/* flow_stats_update() ACCUMULATES; cumulative silicon totals
-		 * must never be passed directly. d_* is current minus the
-		 * previous poll's per-flow baseline (or current after a
-		 * silicon record reset). */
-		flow_stats_update(&f->stats, d_bytes, d_packets, 0, lastused,
+		flow_stats_update(&f->stats, d_bytes, d_packets, 0, jiffies,
 				  FLOW_ACTION_HW_STATS_DELAYED);
+		return 0;
 	}
+
+	if (fdo_stats_scan_fresh(fl, &hw_pkts, &hw_bytes)) {
+		if (fl->key.in_xfrm_id) {
+			u64 shim = hw_pkts * VLAN_HLEN;
+
+			hw_bytes = hw_bytes > shim ? hw_bytes - shim : 0;
+		}
+		fdo_flow_set_hw_stats(fl, hw_pkts, hw_bytes,
+				      &d_packets, &d_bytes);
+		if (d_packets | d_bytes)
+			fdo_flow_snapshot_credit(fl, &cr);
+		rcu_read_unlock();
+
+		if (d_packets | d_bytes)
+			fdo_flow_credit_single_stats(&cr, d_packets, d_bytes);
+		refreshed = true;
+	} else {
+		key = fl->key;
+		generation = fl->generation;
+		fe_token = fl->fe_token;
+		rcu_read_unlock();
+
+		slow_rc = fdo_fe_flow_refresh_hw_stats_slow(t, cookie, &key,
+							    generation,
+							    fe_token,
+							    &d_packets,
+							    &d_bytes);
+		if (slow_rc < 0)
+			return slow_rc;
+		refreshed = slow_rc > 0;
+	}
+
+	/*
+	 * Idle aging: refresh lastused only when silicon observed new packets.
+	 * A transient missed read falls back to keep-alive (jiffies) with zero
+	 * counter delta so the flowtable does not prematurely evict the flow.
+	 */
+	lastused = (refreshed && !d_packets) ? 0 : jiffies;
+	if (refreshed && d_packets)
+		fdo_flow_cookie_assure_udp((unsigned long)f->cookie);
+
+	flow_stats_update(&f->stats, d_bytes, d_packets, 0, lastused,
+			  FLOW_ACTION_HW_STATS_DELAYED);
 	return 0;
 }
 
@@ -8833,9 +8896,12 @@ static int fdo_flow_owned_replace(void *cb_priv, struct net_device *dev,
 	fresh = !rc;
 	rc = fdo_flow_offload_replace(dev, f);
 	if (!rc || rc == -EINPROGRESS) {
-		if (!fresh)
+		if (!fresh) {
 			xa_store(&fdo_flow_owner_block, cookie,
 				 xa_mk_value(p->id), GFP_KERNEL);
+			fdo_flow_stamp_owner(fdo_flow_default_table(),
+					     (u64)cookie, p->id);
+		}
 	} else if (fresh) {
 		fdo_flow_owner_forget_settled((u64)cookie);
 	}
@@ -8872,6 +8938,8 @@ static void fdo_flow_block_withdraw(struct fdo_flow_block_priv *p)
 		}
 		xa_store(&fdo_flow_owner_block, cookie,
 			 xa_mk_value(FDO_FLOW_OWNER_ORPHAN), GFP_KERNEL);
+		fdo_flow_stamp_owner(fdo_flow_default_table(), (u64)cookie,
+				     FDO_FLOW_OWNER_ORPHAN);
 		orphaned++;
 	}
 	mutex_unlock(&fdo_flow_lifecycle_lock);
@@ -8940,7 +9008,7 @@ int fdo_flow_offload_setup_tc_block_cb(enum tc_setup_type type, void *type_data,
 	case FLOW_CLS_STATS:
 		/* STATS fires once per refresh interval per flow; keep at
 		 * dbg level to avoid spam. */
-		return fdo_flow_offload_stats(f);
+		return fdo_flow_offload_stats(cb_priv, f);
 	default:
 		pr_warn_ratelimited("fdo: flow_offload: unexpected flow_cls command=%u\n",
 				    f->command);

@@ -975,78 +975,78 @@ int fdo_intent_lower(const struct fdo_flow_intent *in,
 		     u32 *out_oif, u32 *out_action_flags);
 
 struct fdo_flow {
-struct rhash_head node;
-struct rcu_head rcu;
-u64 cookie;
-u64 fe_token;
-struct fdo_flow_key key;
-u32 hw_flow_id;
-u32 oif;
-u32 action_flags;
-/*
- * PR14z5: which silicon pipeline (FWD or REV) owns this flow's
- * CC slot.  Snapshotted at insert time so the remove path (which
- * only has the cookie / hw_flow_id) can route teardown to the
- * correct cc_tree without re-deriving direction from oif.
- */
-u8  dir;
-/*
- * True iff fdo_hw_flow_insert() actually programmed silicon for this
- * flow, i.e. @hw_flow_id is a real xarray cookie from
- * fdo_hw_cookie_alloc() rather than a software-only counter value.
- *
- * This exists because @hw_flow_id ALONE CANNOT ANSWER THAT QUESTION.
- * Two producers share its numeric space and both start at 1 and
- * increment densely: xa_alloc(..., XA_LIMIT(1, U32_MAX), ...) for real
- * HW cookies, and atomic_inc_return(&t->fake_hw_id_seq) for SW-only
- * fallbacks. The first flow of each class therefore collides, and
- * fdo_hw_flow_remove() resolves whatever it is given as an xarray
- * cookie — so a SW-fallback teardown used to free an unrelated real
- * flow's CC slot and HM next-hop reference while that flow stayed in
- * this table believing it was still offloaded.
- *
- * Set once at insert, never mutated, so it is safe to read under
- * rcu_read_lock() alongside @hw_flow_id.
- */
-bool hw_backed;
-bool destroy_warned; /* warn once per retained unsettled DESTROY */
-int hw_fallback_rc; /* -ENODEV / -EOPNOTSUPP when !hw_backed; immutable */
-u16 v6frag_slot; /* held IPv6 fragment-ID pair slot + 1, 0 = none (fdo_flow.c); immutable */
-/*
- * T-M6-A3: the ownership generation this flow was published under. Set once
- * at insert, immutable, read under rcu_read_lock alongside hw_flow_id. A
- * DESTROY/worker carrying an older generation must not act on this flow.
- */
-u64 generation;
-u64 first_seen_ns; /* host ktime_get_ns() at flow insert; immutable */
-struct fdo_flow_stats stats;
-/*
- * T-M8-3: baseline of the silicon FE ehash record's cumulative
- * packet/byte counters as of the previous FLOW_CLS_STATS poll. The
- * hardware totals are absolute; the nft flowtable's flow_stats_update()
- * ACCUMULATES, so fdo_flow_offload_stats() must report the delta since
- * this baseline (mirrors sfc/cxgb4/enetc old_* pattern) and then advance
- * it. Guarded by stats.syncp. A record belongs to one flow (one fe_token),
- * so its counters never reset under this flow; a read below the baseline
- * is an older value (F-315 cache) and leaves the baseline unchanged.
- * Distinct from stats.packets/bytes, which hold the ABSOLUTE total that
- * dump-flows/get-flow report.
- */
-u64 hw_reported_packets;
-u64 hw_reported_bytes;
-u64 primary_reported_packets;
-u64 primary_reported_bytes;
-u64 bond_peer_reported_packets[FDO_MAX_BOND_PEERS];
-u64 bond_peer_reported_bytes[FDO_MAX_BOND_PEERS];
-/*
- * F-315 stats cache: silicon counters written by the once-a-second batched
- * scan (fdo_flow_offload.c, fman_pcd_fe_stats_scan) and read by
- * FLOW_CLS_STATS while hw_scan_jiffies is fresh. hw_scan_jiffies is stored
- * last with release semantics; 0 = never scanned.
- */
-u64 hw_scan_packets;
-u64 hw_scan_bytes;
-unsigned long hw_scan_jiffies;
+	/*
+	 * Cache line 0 (64 B): hot on rhashtable_lookup_fast(), FLOW_CLS_STATS
+	 * owner-block filtering, and the F-315 262k-entry batched stats scan.
+	 * fdo_stats_scan_record() touches only this line.
+	 */
+	struct rhash_head node;
+	u64 cookie;
+	u64 fe_token;
+	/*
+	 * Owning flow_block_priv::id (0 = unowned/orphan/KUnit). Set under
+	 * fdo_flow_lifecycle_lock so FLOW_CLS_STATS fan-out across N bound
+	 * ports skips non-owner blocks in O(1) without touching colder lines.
+	 */
+	u64 owner_block_id;
+	/*
+	 * F-315 stats cache: silicon counters written by the batched scan
+	 * (fdo_flow_offload.c, fman_pcd_fe_stats_scan) and read by
+	 * FLOW_CLS_STATS while hw_scan_jiffies is fresh. hw_scan_jiffies is
+	 * stored last with release semantics; 0 = never scanned.
+	 */
+	u64 hw_scan_packets;
+	u64 hw_scan_bytes;
+	unsigned long hw_scan_jiffies;
+	u32 oif;
+	/*
+	 * True iff fdo_hw_flow_insert() actually programmed silicon for this
+	 * flow, i.e. @hw_flow_id is a real xarray cookie from
+	 * fdo_hw_cookie_alloc() rather than a software-only counter value.
+	 *
+	 * Set once at insert, never mutated, so it is safe to read under
+	 * rcu_read_lock() alongside @hw_flow_id.
+	 */
+	bool hw_backed;
+	/*
+	 * PR14z5: which silicon pipeline (FWD or REV) owns this flow's
+	 * CC slot. Snapshotted at insert time so the remove path can route
+	 * teardown to the correct cc_tree without re-deriving direction.
+	 */
+	u8  dir;
+	bool destroy_warned; /* warn once per retained unsettled DESTROY */
+	bool has_bond_peers; /* cached key.n_bond_peers != 0; keeps scan in CL0 */
+
+	/*
+	 * Cache line 1: hot on FLOW_CLS_STATS delta computation and genl dump.
+	 *
+	 * T-M8-3: baseline of the silicon FE ehash record's cumulative
+	 * packet/byte counters as of the previous FLOW_CLS_STATS poll. The
+	 * hardware totals are absolute; the nft flowtable's flow_stats_update()
+	 * ACCUMULATES, so fdo_flow_offload_stats() must report the delta since
+	 * this baseline and advance it. Guarded by stats.syncp.
+	 */
+	u64 hw_reported_packets;
+	u64 hw_reported_bytes;
+	struct fdo_flow_stats stats;
+	/*
+	 * T-M6-A3: the ownership generation this flow was published under.
+	 * Immutable, read under rcu_read_lock alongside hw_flow_id.
+	 */
+	u64 generation;
+	u64 first_seen_ns; /* host ktime_get_ns() at flow insert; immutable */
+	u32 hw_flow_id;
+	u32 action_flags;
+
+	/* Cold fields: only touched on insert, slow-path stats, or teardown. */
+	int hw_fallback_rc; /* -ENODEV / -EOPNOTSUPP when !hw_backed; immutable */
+	u16 v6frag_slot; /* held IPv6 fragment-ID pair slot + 1, 0 = none; immutable */
+	struct fdo_flow_key key;
+	u64 primary_reported_packets;
+	u64 primary_reported_bytes;
+	u64 bond_peer_reported_packets[FDO_MAX_BOND_PEERS];
+	u64 bond_peer_reported_bytes[FDO_MAX_BOND_PEERS];
+	struct rcu_head rcu;
 };
 
 /*
