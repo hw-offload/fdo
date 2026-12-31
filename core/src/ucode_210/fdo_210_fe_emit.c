@@ -275,7 +275,7 @@ int fdo_210_emit_fe_program(const struct fdo_flow_spec *spec,
 	out->enqueue_param_off = enq_off;
 
 	fdo_put_be16(&out->params[enq_off + 0U], has_preempt ? act->egress_mtu : 0xffffU);
-	out->params[enq_off + 2U] = 0U; /* hdr_xpnd_sz */
+	out->params[enq_off + 2U] = (m & FDO_ACT_INSERT_L3_TNL) ? act->tnl_hdr_len : 0U;
 	out->params[enq_off + 3U] = (has_preempt && ctx) ? ctx->frag_bpid : 0U;
 	fdo_put_be32(&out->params[enq_off + 4U], act->target_tx_fqid & 0x00ffffffU);
 
@@ -284,10 +284,15 @@ int fdo_210_emit_fe_program(const struct fdo_flow_spec *spec,
 		uint8_t op_mask = (uint8_t)(0x01U | (spec->match.addr_family == 4U ? 0x02U : 0U));
 		if (ctx && ctx->frag_disable)
 			w2 |= (0x08U << 24);
-		fdo_put_be32(&out->params[enq_off + 8U], w2);
+		if ((m & FDO_ACT_SEC_POLICER) != 0U) {
+			op_mask |= 0x04U; /* F-344 PREEMPT_POLICE_PKT */
+			out->params[pre_off + 3U] = (uint8_t)(act->policer_profile_id & 0xffU);
+		}
+		/* F-262 / fman_pcd.c:3912-3924: word2 lives at enq_off + 12 */
+		fdo_put_be32(&out->params[enq_off + 12U], w2);
 		/* Seal 8B en_ehash_preempt_op at pre_off */
-		out->params[pre_off + 0U] = op_mask;
-		fdo_put_be16(&out->params[pre_off + 2U], enq_off);
+		out->params[pre_off + 0U] = (uint8_t)(enq_off - pre_off);
+		out->params[pre_off + 1U] = op_mask;
 	}
 
 	return FDO_OK;

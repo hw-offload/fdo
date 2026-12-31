@@ -148,8 +148,11 @@ int main(void)
 	assert(prog.opcodes[8] == FDO_OPC_INSERT_L2_HDR);
 	assert(prog.opcodes[9] == FDO_OPC_ENQUEUE_PKT);
 	assert(fdo_get_be16(&prog.params[prog.enqueue_param_off]) == 1492U);
-	assert(prog.params[prog.enqueue_param_off + 3U] == 9U); /* frag_bpid */
-	assert(fdo_get_be32(&prog.params[prog.enqueue_param_off + 8U]) == 0x00023500U);
+	assert(prog.params[prog.enqueue_param_off + 2U] == 40U); /* F-358 hdr_xpnd_sz */
+	assert(prog.params[prog.enqueue_param_off + 3U] == 9U);  /* frag_bpid */
+	assert(fdo_get_be32(&prog.params[prog.enqueue_param_off + 12U]) == 0x00023500U);
+	assert(prog.params[0U] == (uint8_t)prog.enqueue_param_off); /* pre_off mtu_offset */
+	assert(prog.params[1U] == 0x03U); /* TX_VALIDATE | DFBIT_HONOR (IPv4) */
 
 	/* 5. F-343 IPsec NAT-T inbound: 0x06 (136B) + 0x17 (8B) + 0x03 (0B) = 144B */
 	memset(&spec, 0, sizeof(spec));

@@ -129,9 +129,16 @@ flowchart LR
 - [x] **Slice 2 — KeyGen (`FMKG_AR`) indirect register engine migrated to freestanding `core/src/common/fdo_keygen.c`:**
   - Implemented `FMKG_AR` indirect access (`SEL=0` 23-word scheme read/write/verify/SPC/`F-323` cold-boot reset, `SEL=1` `F-214` cls-plan0 pass-all, `SEL=2` MSB-first port partition bind/unbind), `F-259` 50B dual-lane GEC builder, and `B7a`/`F-255` L2 scheme builder.
   - Verified by `tests/test_keygen_hw.c` AND live packet execution in `tests/emulator/test_dual_ucode_emulator.py` (`fman_emu.soc.Ls1046a` Hard Parser + KeyGen extracts bit-exact 50/50-byte keys & 64-bit CRC-64 digests on real IPv4/TCP and VLAN+IPv6/UDP frames, `SPC=2`, clean `F-323` teardown).
-- [ ] **Migrate remaining `reference-pcd-snapshot/fman_pcd*.c` blocks incrementally into `core/src/`:**
-  - Slice 3: FE internal buffer pool (`33 KiB` + stats scratch `256 B` + `F-262` frag info `288 B`), per-port FM_CTL params page (`+0x54` / `+0x58`), 512-byte DDR flow block slab/pool, bucket chain insert/lookup/unlink with `INV0` SYNC quarantine, lock-free-hash stats (`F-314`), and `X16` timestamps.
-  - Slice 4: Inline IPsec O/H `0x05` tables (`W1-1..W1-7`), post-SEC fragmentation (`F-342`), multicast chain (`F-355`), and `W4-2`/`W4-3` port recovery.
+- [x] **Slice 3 — FE-VM MURAM pool, per-port FM_CTL params page, and DDR ehash slab engine migrated to freestanding `core/src/ucode_210/fdo_210_ehash_tbl.c`:**
+  - Implemented per-PCD internal buffer pool (`32 KiB + 256B global_mem + 256B stats scratch + 288B F-262 frag/F-328 DSCP->FQID`), `F-354` DSCP->PCP 8-byte compile & SEC-counter-safe MURAM publish, `en_exthash_node` 4-word root AD / `FE_ENTER` AD / FE descriptor encoders, and per-port FM_CTL workspace (`+0x54`/`+0x58`) with `F-310` fail-closed `INV0` SYNC teardown.
+  - Implemented freestanding DDR ehash slab (512B flow blocks + 256B `F-269` cumulative collision node chains + `F-219` duplicate key eviction + `F-254`/`F-256`/`F-271` `INV0` SYNC retry & quarantine recovery + `F-314`/`X16` lock-free stats/timestamp reader + full drain).
+  - Fixed `F-262`/`F-344`/`F-358` `ENQUEUE_PKT` word2 (`+12`) and `PREEMPTIVE_CHECKS` (`mtu_offset`/`op_mask`) wire offsets in `fdo_210_fe_emit.c` to match proven silicon (`fman_pcd.c:3912-3924`).
+  - Verified by `tests/test_ehash_lifecycle.c` and live emulated `soc.fman.muram` lifecycle tests in `tests/emulator/test_dual_ucode_emulator.py`.
+- [x] **Automated CI verification hardened:**
+  - Live `kernel.org/releases.json` daily + PR ARM64 cross-compile matrix (`lts-6.18`, `latest-stable`, auto-deduplicated `mainline-rc` canary) via `scripts/resolve-kernel.py` and `scripts/verify-substrate.sh`.
+  - Read-only Coccinelle (`spatch`) silicon invariant checker (`scripts/cocci/`, `make cocci-check`) with built-in negative self-tests enforcing `GFP_DMA32`, MMIO `memcpy_toio`/`memset_io` discipline, and lock/unlock return balance.
+- [ ] **Slice 4 — Remaining PCD blocks & `0002` retirement:**
+  - Inline IPsec O/H `0x05` tables (`W1-1..W1-7`), post-SEC fragmentation (`F-342`), multicast chain (`F-355`), and `W4-2`/`W4-3` port recovery.
 - [ ] **Switch remaining `linux/kmod/fdo_hw.c` / `fdo_flow_offload.c` call sites to `fdo_core_*()`** and **retire `0002-fman-pcd-post-fixup-subsystem.patch`** (~12K+ LOC removed from the kernel patch stack).
 - [ ] **Expand `tests/emulator/test_dual_ucode_emulator.py`** for full `fdo_core_init -> port_engage -> flow_add -> port_disengage_s0` register-diff checks against `Ls1046a`.
 

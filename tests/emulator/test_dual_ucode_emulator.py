@@ -113,14 +113,70 @@ class FdoFlowTuple(ctypes.Structure):
 
 CCSR_RD_CB = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32)
 CCSR_WR_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32)
+MURAM_TO_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t)
+MURAM_FROM_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_size_t)
+MURAM_SET_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint8, ctypes.c_size_t)
+MURAM_ALLOC_CB = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t)
+MURAM_FREE_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int32, ctypes.c_size_t)
+MURAM_AVAIL_CB = ctypes.CFUNCTYPE(ctypes.c_size_t, ctypes.c_void_p)
+HC_SYNC_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
 
-# Layout matches core/include/fdo_core/fdo_hal.h up to ccsr_write32 (rest opaque)
+
+class Fdo210IntBuf(ctypes.Structure):
+    _fields_ = [
+        ("refcount", ctypes.c_uint32),
+        ("raw_off", ctypes.c_int32),
+        ("raw_size", ctypes.c_size_t),
+        ("aligned_off", ctypes.c_uint32),
+        ("stats_off", ctypes.c_uint32),
+        ("frag_off", ctypes.c_uint32),
+        ("pcp_map", ctypes.c_uint8 * 8),
+        ("pcp_verified", ctypes.c_bool),
+    ]
+
+
+class Fdo210PortWorkspace(ctypes.Structure):
+    _fields_ = [
+        ("active", ctypes.c_bool),
+        ("hw_port_id", ctypes.c_uint8),
+        ("total_tnums", ctypes.c_uint8),
+        ("params_page_off", ctypes.c_uint32),
+        ("pool_raw_off", ctypes.c_int32),
+        ("pool_raw_size", ctypes.c_size_t),
+        ("pool_aligned_off", ctypes.c_uint32),
+        ("pool_size", ctypes.c_size_t),
+        ("mgmt_off", ctypes.c_int32),
+        ("mgmt_size", ctypes.c_size_t),
+    ]
+
+
+# Exact layout matching core/include/fdo_core/fdo_hal.h
 FdoHalOps._fields_ = [
     ("os_ctx", ctypes.c_void_p),
     ("get_substrate_info", ctypes.c_void_p),
     ("ccsr_read32", CCSR_RD_CB),
     ("ccsr_write32", CCSR_WR_CB),
-    ("_rest", ctypes.c_void_p * 19),
+    ("muram_memcpy_to", MURAM_TO_CB),
+    ("muram_memcpy_from", MURAM_FROM_CB),
+    ("muram_memset", MURAM_SET_CB),
+    ("muram_alloc", MURAM_ALLOC_CB),
+    ("muram_free", MURAM_FREE_CB),
+    ("muram_largest_free", MURAM_AVAIL_CB),
+    ("dma32_alloc", ctypes.c_void_p),
+    ("dma32_free", ctypes.c_void_p),
+    ("dma_wmb", ctypes.c_void_p),
+    ("dma_rmb", ctypes.c_void_p),
+    ("dma_sync_for_device", ctypes.c_void_p),
+    ("port_get_info", ctypes.c_void_p),
+    ("port_quiesce_rx", ctypes.c_void_p),
+    ("port_resume_rx", ctypes.c_void_p),
+    ("hc_inv0_sync", HC_SYNC_CB),
+    ("bman_drain_hw_fq", ctypes.c_void_p),
+    ("lock_irqsave", ctypes.c_void_p),
+    ("unlock_irqrestore", ctypes.c_void_p),
+    ("monotonic_ns", ctypes.c_void_p),
+    ("udelay", ctypes.c_void_p),
+    ("log", ctypes.c_void_p),
 ]
 
 
@@ -215,6 +271,27 @@ def main():
         ctypes.POINTER(FdoFlowTuple), ctypes.c_char_p,
     ]
     lib.fdo_key_serialize_routed_50b.restype = ctypes.c_int
+
+    lib.fdo_210_int_buf_acquire.argtypes = [
+        ctypes.POINTER(FdoHalOps), ctypes.POINTER(Fdo210IntBuf),
+    ]
+    lib.fdo_210_int_buf_acquire.restype = ctypes.c_int
+    lib.fdo_210_int_buf_release.argtypes = [
+        ctypes.POINTER(FdoHalOps), ctypes.POINTER(Fdo210IntBuf),
+    ]
+    lib.fdo_210_pcp_map_publish.argtypes = [
+        ctypes.POINTER(FdoHalOps), ctypes.POINTER(Fdo210IntBuf), ctypes.c_uint8 * 8,
+    ]
+    lib.fdo_210_pcp_map_publish.restype = ctypes.c_int
+    lib.fdo_210_port_workspace_create.argtypes = [
+        ctypes.POINTER(FdoHalOps), ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint32,
+        ctypes.POINTER(Fdo210PortWorkspace),
+    ]
+    lib.fdo_210_port_workspace_create.restype = ctypes.c_int
+    lib.fdo_210_port_workspace_destroy.argtypes = [
+        ctypes.POINTER(FdoHalOps), ctypes.POINTER(Fdo210PortWorkspace),
+    ]
+    lib.fdo_210_port_workspace_destroy.restype = ctypes.c_int
 
     got = lib.fdo_crc64_ecma182(b"123456789", 9)
     assert got == 0x66A2364420E6C605, f"unexpected crc64: {got:#x}"
@@ -317,9 +394,66 @@ def main():
             return
         raw_wr(off, val)
 
+    muram_mock = bytearray(384 * 1024)
+    muram_state = {"bump": 0x04000, "live": 0, "syncs": 0}
+
+    @MURAM_TO_CB
+    def muram_to(_ctx, off, src, length):
+        data = ctypes.string_at(src, length)
+        if soc is not None:
+            soc.write(FMAN_BASE + off, data)
+        else:
+            muram_mock[off:off + length] = data
+
+    @MURAM_FROM_CB
+    def muram_from(_ctx, dst, off, length):
+        if soc is not None:
+            data = soc.read(FMAN_BASE + off, length)
+        else:
+            data = bytes(muram_mock[off:off + length])
+        ctypes.memmove(dst, data, length)
+
+    @MURAM_SET_CB
+    def muram_set(_ctx, off, val, length):
+        data = bytes([val]) * length
+        if soc is not None:
+            soc.write(FMAN_BASE + off, data)
+        else:
+            muram_mock[off:off + length] = data
+
+    @MURAM_ALLOC_CB
+    def muram_alloc(_ctx, size, _align):
+        off = (muram_state["bump"] + 15) & ~15
+        if off + size > 384 * 1024:
+            return -12
+        muram_state["bump"] = off + size
+        muram_state["live"] += 1
+        return off
+
+    @MURAM_FREE_CB
+    def muram_free(_ctx, _off, _size):
+        assert muram_state["live"] > 0
+        muram_state["live"] -= 1
+
+    @MURAM_AVAIL_CB
+    def muram_avail(_ctx):
+        return 384 * 1024 - muram_state["bump"]
+
+    @HC_SYNC_CB
+    def hc_sync(_ctx):
+        muram_state["syncs"] += 1
+        return 0
+
     hal = FdoHalOps()
     hal.ccsr_read32 = ccsr_rd
     hal.ccsr_write32 = ccsr_wr
+    hal.muram_memcpy_to = muram_to
+    hal.muram_memcpy_from = muram_from
+    hal.muram_memset = muram_set
+    hal.muram_alloc = muram_alloc
+    hal.muram_free = muram_free
+    hal.muram_largest_free = muram_avail
+    hal.hc_inv0_sync = hc_sync
 
     # 1. Drive freestanding fdo_plcr_enable_global() over live CCSR callbacks
     rc = lib.fdo_plcr_enable_global(ctypes.byref(hal))
@@ -436,6 +570,31 @@ def main():
     assert lib.fdo_kg_hw_clear_scheme(ctypes.byref(hal), 4) == 0
     assert lib.fdo_kg_hw_port_bind_scheme(ctypes.byref(hal), 0x10, 4, False) == 0
 
+    # 4. Drive Slice 3 MURAM FE internal buffer pool + F-354 PCP + port params page (+0x54/+0x58)
+    ibuf = Fdo210IntBuf()
+    assert lib.fdo_210_int_buf_acquire(ctypes.byref(hal), ctypes.byref(ibuf)) == 0
+    frag_hdr = (soc.read(FMAN_BASE + ibuf.frag_off, 28) if soc is not None
+                else bytes(muram_mock[ibuf.frag_off:ibuf.frag_off + 28]))
+    assert int.from_bytes(frag_hdr[0:2], "big") == 0x000C
+    assert int.from_bytes(frag_hdr[24:28], "big") == 1
+
+    pcp_arr = (ctypes.c_uint8 * 8)(0, 1, 2, 3, 4, 5, 6, 7)
+    assert lib.fdo_210_pcp_map_publish(ctypes.byref(hal), ctypes.byref(ibuf), pcp_arr) == 0
+    assert ibuf.pcp_verified
+
+    pp_off = 0x00001000
+    ws = Fdo210PortWorkspace()
+    assert lib.fdo_210_port_workspace_create(ctypes.byref(hal), 0x10, 8, pp_off, ctypes.byref(ws)) == 0
+    pp54 = (soc.read(FMAN_BASE + pp_off + 0x54, 4) if soc is not None
+            else bytes(muram_mock[pp_off + 0x54:pp_off + 0x58]))
+    assert int.from_bytes(pp54, "big") == ws.mgmt_off
+    assert lib.fdo_210_port_workspace_destroy(ctypes.byref(hal), ctypes.byref(ws)) == 0
+    pp54_after = (soc.read(FMAN_BASE + pp_off + 0x54, 4) if soc is not None
+                  else bytes(muram_mock[pp_off + 0x54:pp_off + 0x58]))
+    assert int.from_bytes(pp54_after, "big") == 0
+    lib.fdo_210_int_buf_release(ctypes.byref(hal), ctypes.byref(ibuf))
+    assert muram_state["live"] == 0 and muram_state["syncs"] == 1
+
     if args.qef_blob:
         data = open(args.qef_blob, "rb").read()
         lib.fdo_qef_crc32_no_comp.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
@@ -447,7 +606,7 @@ def main():
 
     print(
         f"PASS: test_dual_ucode_emulator (CRC-64=0x{got:016x}, FMPL=OK, "
-        f"FMKG={kg_frame_proof}, {mode})"
+        f"FMKG={kg_frame_proof}, FE-MURAM=OK, {mode})"
     )
     return 0
 
