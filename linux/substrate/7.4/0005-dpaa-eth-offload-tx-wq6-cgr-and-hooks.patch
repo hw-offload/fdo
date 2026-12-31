@@ -1,0 +1,4717 @@
+diff --git a/drivers/net/ethernet/freescale/dpaa/dpaa_eth.c b/drivers/net/ethernet/freescale/dpaa/dpaa_eth.c
+index 9da505271..4ea11c404 100644
+--- a/drivers/net/ethernet/freescale/dpaa/dpaa_eth.c
++++ b/drivers/net/ethernet/freescale/dpaa/dpaa_eth.c
+@@ -16,6 +16,7 @@
+ #include <linux/icmp.h>
+ #include <linux/ip.h>
+ #include <linux/ipv6.h>
++#include <net/ipv6.h>
+ #include <linux/platform_device.h>
+ #include <linux/udp.h>
+ #include <linux/tcp.h>
+@@ -29,8 +30,16 @@
+ #include <linux/sort.h>
+ #include <linux/bpf.h>
+ #include <linux/bpf_trace.h>
++#include <net/xdp_sock_drv.h>
++#include <net/pkt_cls.h>
++#include <net/flow_offload.h>
++#include <linux/fsl/dpaa_flow_offload.h>
++#include <linux/srcu.h>
++#include "dpaa_flavor.h"
++#include "dpaa_fman_caps.h"
+ #include <soc/fsl/bman.h>
+ #include <soc/fsl/qman.h>
++#include <linux/fsl/fman_pcd.h>
+ #include "fman.h"
+ #include "fman_port.h"
+ #include "mac.h"
+@@ -41,7 +50,20 @@
+  */
+ #define CREATE_TRACE_POINTS
+ #include "dpaa_eth_trace.h"
+-
++#include "dpaa_ceetm.h"
++
++extern void *fman_pcd_ic_vaddr;
++extern void *fman_pcd_ic_buf_base;
++extern u64 fman_pcd_kg_hash;
++extern unsigned int fman_pcd_hash_off;
++/* T-M6-8 VLAN-v6 CC-comparator-input dig (F-239); see the buffer's own
++ * comment in fman_pcd.c for the full rationale and the
++ * synchronous-capture safety argument (this is deliberately NOT a
++ * repeat of the F-072/F-170 pattern F-216 removed after a panic -- no
++ * pointer is stashed here). */
++#define FMAN_PCD_PROBE2_LEN 176
++extern u8 fman_pcd_probe2_buf[FMAN_PCD_PROBE2_LEN];
++extern bool fman_pcd_probe2_valid;
+ static int debug = -1;
+ module_param(debug, int, 0444);
+ MODULE_PARM_DESC(debug, "Module/Driver verbosity level (0=none,...,16=all)");
+@@ -65,15 +87,18 @@ MODULE_PARM_DESC(tx_timeout, "The Tx timeout in ms");
+ 			  NETIF_MSG_LINK | NETIF_MSG_IFUP | \
+ 			  NETIF_MSG_IFDOWN | NETIF_MSG_HW)
+ 
+-#define DPAA_INGRESS_CS_THRESHOLD 0x10000000
+-/* Ingress congestion threshold on FMan ports
+- * The size in bytes of the ingress tail-drop threshold on FMan ports.
+- * Traffic piling up above this value will be rejected by QMan and discarded
+- * by FMan.
+- */
++static uint dpaa_ingress_quarters = 2;
++module_param_named(ingress_quarters, dpaa_ingress_quarters, uint, 0444);
++MODULE_PARM_DESC(ingress_quarters,
++		 "Quarters of a port's pool seed its queues to the CPU may hold (1-4)");
++
++static uint dpaa_offload_queue_us = 2000;
++module_param_named(offload_queue_us, dpaa_offload_queue_us, uint, 0444);
++MODULE_PARM_DESC(offload_queue_us,
++		 "Target microseconds of line-rate buffering for offload TX CGR (100-10000; capped at half RX pool)");
+ 
+ /* Size in bytes of the FQ taildrop threshold */
+-#define DPAA_FQ_TD 0x200000
++#define DPAA_FQ_TD 0x400000
+ 
+ #define DPAA_CS_THRESHOLD_1G 0x06000000
+ /* Egress congestion threshold on 1G ports, range 0x1000 .. 0x10000000
+@@ -143,7 +168,7 @@ MODULE_PARM_DESC(tx_timeout, "The Tx timeout in ms");
+ #define DPAA_BUFF_RELEASE_MAX 8 /* maximum number of buffers released at once */
+ 
+ #define FSL_DPAA_BPID_INV		0xff
+-#define FSL_DPAA_ETH_MAX_BUF_COUNT	128
++#define FSL_DPAA_ETH_MAX_BUF_COUNT	1280
+ #define FSL_DPAA_ETH_REFILL_THRESHOLD	80
+ 
+ #define DPAA_TX_PRIV_DATA_SIZE	16
+@@ -152,7 +177,7 @@ MODULE_PARM_DESC(tx_timeout, "The Tx timeout in ms");
+ #define DPAA_HASH_RESULTS_SIZE 8
+ #define DPAA_HWA_SIZE (DPAA_PARSE_RESULTS_SIZE + DPAA_TIME_STAMP_SIZE \
+ 		       + DPAA_HASH_RESULTS_SIZE)
+-#define DPAA_RX_PRIV_DATA_DEFAULT_SIZE (DPAA_TX_PRIV_DATA_SIZE + \
++#define DPAA_RX_PRIV_DATA_DEFAULT_SIZE ( \
+ 					XDP_PACKET_HEADROOM - DPAA_HWA_SIZE)
+ #ifdef CONFIG_DPAA_ERRATUM_A050385
+ #define DPAA_RX_PRIV_DATA_A050385_SIZE (DPAA_A050385_ALIGN - DPAA_HWA_SIZE)
+@@ -163,11 +188,8 @@ MODULE_PARM_DESC(tx_timeout, "The Tx timeout in ms");
+ #define DPAA_RX_PRIV_DATA_SIZE DPAA_RX_PRIV_DATA_DEFAULT_SIZE
+ #endif
+ 
+-#define DPAA_ETH_PCD_RXQ_NUM	128
+-
+ #define DPAA_ENQUEUE_RETRIES	100000
+ 
+-enum port_type {RX, TX};
+ 
+ struct fm_port_fqs {
+ 	struct dpaa_fq *tx_defq;
+@@ -180,7 +202,20 @@ struct fm_port_fqs {
+ /* All the dpa bps in use at any moment */
+ static struct dpaa_bp *dpaa_bp_array[BM_MAX_NUM_OF_POOLS];
+ 
+-#define DPAA_BP_RAW_SIZE 4096
++/* F-203: order-1 (8 KiB) RX buffers so jumbo-ish MTU frames arrive in a
++ * single contiguous buffer (keeps them eligible for ASK FE HW offload).
++ */
++/* F-222(order0-revert): order-1 (8 KiB) RX buffers wedge the port under
++ * sustained load via dev_alloc_pages() failure on a fragmented Normal zone
++ * (board .185 2026-08-21, ~800 Mbit/s routed transit, MemFree ~6.8 GB).
++ * Restore order-0 4 KiB RX buffers; all F-203 sites derive from this
++ * define. The companion 3600 ASK MTU cap was historical: current guards
++ * permit 1280-9000, not proof of validation across the entire range.
++ * CPU RX has sg_fd_to_skb(); FE forwarding of SG frames was separately
++ * tested at MTU 9000. Intermittent 9k bidirectional HW collapse remains
++ * open, and the WireGuard fast path drops SG frames. */
++#define DPAA_BP_ORDER 0
++#define DPAA_BP_RAW_SIZE (4096 << DPAA_BP_ORDER)
+ 
+ #ifdef CONFIG_DPAA_ERRATUM_A050385
+ #define dpaa_bp_size(raw_size) (SKB_WITH_OVERHEAD(raw_size) & \
+@@ -205,6 +240,12 @@ static int dpaa_netdev_init(struct net_device *net_dev,
+ 	struct dpaa_priv *priv = netdev_priv(net_dev);
+ 	struct device *dev = net_dev->dev.parent;
+ 	struct mac_device *mac_dev = priv->mac_dev;
++
++	/* 0198: the tc-flower static-ACL rule list (the DESTROY lookup). */
++	spin_lock_init(&priv->flower_lock);
++	INIT_LIST_HEAD(&priv->cls_flowers);
++	mutex_init(&priv->flower_mutex);	/* F-279 */
++	INIT_LIST_HEAD(&priv->cls_flower_orphans);
+ 	struct dpaa_percpu_priv *percpu_priv;
+ 	const u8 *mac_addr;
+ 	int i, err;
+@@ -230,6 +271,30 @@ static int dpaa_netdev_init(struct net_device *net_dev,
+ 				 NETIF_F_RXHASH);
+ 
+ 	net_dev->hw_features |= NETIF_F_SG | NETIF_F_HIGHDMA;
++
++	/* HM offload (spec sec 5.5): on ucode-210 boards the FMan
++	 * Header-Manipulation engine can strip a VLAN tag in hardware.
++	 * Advertise NETIF_F_HW_VLAN_CTAG_RX so the stack (and the VyOS
++	 * 'set interfaces ethernet ethX hw-offload vlan-strip' CLI via
++	 * 'ethtool -K ethX rxvlan on') can toggle it; dpaa_set_features()
++	 * installs/destroys the HM node. Gated on the runtime HM cap so
++	 * mainline-ucode boards never expose a knob that would -ENOTSUPP.
++	 */
++	if (fman_hm_caps_supported())
++		net_dev->hw_features |= NETIF_F_HW_VLAN_CTAG_RX;
++	/* Policer offload (spec sec 5.6 / board 0104): advertise NETIF_F_HW_TC
++	 * so tc_can_offload() is true and the tc core routes an ingress
++	 * `matchall action police` filter to dpaa_setup_tc()'s TC_SETUP_BLOCK
++	 * handler (-> fman_policer_install slot 0). Without it the netdev shows
++	 * `hw-tc-offload: off [fixed]`, skip_sw filters are rejected ("TC
++	 * offload is disabled on net device") and non-skip_sw filters install
++	 * software-only (not_in_hw). Gated on the runtime policer cap so
++	 * mainline-ucode boards never expose an offload the FMan can't perform;
++	 * dpaa_setup_tc_block_cb() still fail-softs unsupported tc types with
++	 * -EOPNOTSUPP.
++	 */
++	if (fman_policer_caps_supported())
++		net_dev->hw_features |= NETIF_F_HW_TC;
+ 	/* The kernels enables GSO automatically, if we declare NETIF_F_SG.
+ 	 * For conformity, we'll still declare GSO explicitly.
+ 	 */
+@@ -246,7 +311,8 @@ static int dpaa_netdev_init(struct net_device *net_dev,
+ 
+ 	net_dev->xdp_features = NETDEV_XDP_ACT_BASIC |
+ 				NETDEV_XDP_ACT_REDIRECT |
+-				NETDEV_XDP_ACT_NDO_XMIT;
++				NETDEV_XDP_ACT_NDO_XMIT |
++				NETDEV_XDP_ACT_XSK_ZEROCOPY;
+ 
+ 	if (is_valid_ether_addr(mac_addr)) {
+ 		memcpy(net_dev->perm_addr, mac_addr, net_dev->addr_len);
+@@ -345,6 +411,9 @@ static void dpaa_tx_timeout(struct net_device *net_dev, unsigned int txqueue)
+ /* Calculates the statistics for the given device by adding the statistics
+  * collected by each CPU.
+  */
++static void dpaa_get_offload_stats(struct net_device *net_dev,
++				   struct rtnl_link_stats64 *s);
++
+ static void dpaa_get_stats64(struct net_device *net_dev,
+ 			     struct rtnl_link_stats64 *s)
+ {
+@@ -364,10 +433,14 @@ static void dpaa_get_stats64(struct net_device *net_dev,
+ 		for (j = 0; j < numstats; j++)
+ 			netstats[j] += cpustats[j];
+ 	}
++
++	/* Fold in hardware-offloaded packets/bytes (ASK2) which bypassed
++	 * the software per-CPU counters above. The backend adds only its
++	 * own disjoint counters, so there is no double counting. */
++	dpaa_get_offload_stats(net_dev, s);
+ }
+ 
+-static int dpaa_setup_tc(struct net_device *net_dev, enum tc_setup_type type,
+-			 void *type_data)
++static int dpaa_setup_tc_mqprio(struct net_device *net_dev, void *type_data)
+ {
+ 	struct dpaa_priv *priv = netdev_priv(net_dev);
+ 	int num_txqs_per_tc = dpaa_num_txqs_per_tc();
+@@ -375,12 +448,17 @@ static int dpaa_setup_tc(struct net_device *net_dev, enum tc_setup_type type,
+ 	u8 num_tc;
+ 	int i;
+ 
+-	if (type != TC_SETUP_QDISC_MQPRIO)
+-		return -EOPNOTSUPP;
+-
+ 	mqprio->hw = TC_MQPRIO_HW_OFFLOAD_TCS;
+ 	num_tc = mqprio->num_tc;
+ 
++#if IS_ENABLED(CONFIG_DPAA_HW_CEETM)
++	if (priv->ceetm) {
++		netdev_err(net_dev,
++			   "remove the HTB offload qdisc before configuring mqprio\n");
++		return -EBUSY;
++	}
++#endif
++
+ 	if (num_tc == priv->num_tc)
+ 		return 0;
+ 
+@@ -407,6 +485,833 @@ static int dpaa_setup_tc(struct net_device *net_dev, enum tc_setup_type type,
+ 	return 0;
+ }
+ 
++/* Ingress rate-limit policer offload (spec sec 5.6, board patch 0104).
++ *
++ * Bridges a single 'tc filter ... matchall action police' (or the
++ * equivalent nftables ingress rate-limit) onto the dormant FMan PCD
++ * Policer install body (fman_policer_install/destroy, board patch 0100).
++ * One profile slot per netdev (slot 0); the matchall classifier is the
++ * userspace surface the install body was missing.
++ *
++ * struct fman * and the FMan port id are resolved exactly as the HM
++ * VLAN-strip bridge (patch 0101) does: fman_bind(mac_dev->fman_dev) and
++ * fman_port_get_qman_channel_id(mac_dev->port[RX]).
++ *
++ * Fail-soft: gated on fman_policer_caps_supported() so a board whose
++ * ucode lacks POLICER_TRTCM rejects the offload with -EOPNOTSUPP and an
++ * extack message instead of a silent no-op; tc then leaves the filter in
++ * software.
++ */
++static int dpaa_setup_tc_matchall_replace(struct net_device *net_dev,
++					  struct tc_cls_matchall_offload *f)
++{
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct netlink_ext_ack *extack = f->common.extack;
++	struct fman_pcd_plcr_hw_profile hw = {};
++	const struct flow_action_entry *act;
++	struct fman_pcd *pcd;
++	struct fman *fm;
++	u8 port_id;
++	int err;
++
++	if (!fman_policer_caps_supported()) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "hardware policer not available on this ucode");
++		return -EOPNOTSUPP;
++	}
++
++	if (priv->ingress_police_installed) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "only one ingress policer per interface is supported");
++		return -EOPNOTSUPP;
++	}
++
++	if (!flow_offload_has_one_action(&f->rule->action)) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "matchall offload supports exactly one action");
++		return -EOPNOTSUPP;
++	}
++
++	if (!flow_action_basic_hw_stats_check(&f->rule->action, extack))
++		return -EOPNOTSUPP;
++
++	act = &f->rule->action.entries[0];
++	if (act->id != FLOW_ACTION_POLICE) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "matchall offload supports only the police action");
++		return -EOPNOTSUPP;
++	}
++
++	if (act->police.rate_pkt_ps) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "packet-per-second policing is not supported");
++		return -EOPNOTSUPP;
++	}
++
++	if (act->police.exceed.act_id != FLOW_ACTION_DROP) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "exceed action must be drop");
++		return -EOPNOTSUPP;
++	}
++
++	if (act->police.notexceed.act_id != FLOW_ACTION_ACCEPT &&
++	    act->police.notexceed.act_id != FLOW_ACTION_PIPE &&
++	    act->police.notexceed.act_id != FLOW_ACTION_CONTINUE) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "conform action must be accept/pipe/continue");
++		return -EOPNOTSUPP;
++	}
++
++	if (!priv->mac_dev)
++		return -ENODEV;
++
++	if (!act->police.rate_bytes_ps) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "policer requires a positive byte rate");
++		return -EOPNOTSUPP;
++	}
++	if (!act->police.burst) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "policer requires a positive burst size");
++		return -EOPNOTSUPP;
++	}
++	if (act->police.avrate) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "avrate policing is not supported");
++		return -EOPNOTSUPP;
++	}
++	if (act->police.overhead) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "policer overhead is not supported");
++		return -EOPNOTSUPP;
++	}
++	if (check_mul_overflow(act->police.rate_bytes_ps, 8ULL, &hw.cir_bps) ||
++	    hw.cir_bps > 100000000000ULL) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "policer rate exceeds hardware range");
++		return -ERANGE;
++	}
++	if (!priv->mac_dev || !priv->mac_dev->fman_dev || !priv->mac_dev->port[RX])
++		return -ENODEV;
++	fm = dev_get_drvdata(priv->mac_dev->fman_dev);
++	if (!fm)
++		return -ENODEV;
++	pcd = fman_get_pcd(fm);
++	if (!pcd) {
++		NL_SET_ERR_MSG_MOD(extack, "FMan PCD subsystem unavailable");
++		return -ENODEV;
++	}
++	port_id = fman_port_get_id(priv->mac_dev->port[RX]);
++
++	/* F-329 (G10 Phase 4): relocate port-wide ingress policing to
++	 * HWP -> PLCR -> downstream (fmbm_rfpne = 0x004C0000, per-port physical
++	 * slot = port_id) so ASK2-engaged and disengaged ports are metered
++	 * identically without colliding across ports. Linux tc police passes
++	 * only green (conforming to both rate/burst and peakrate/mtu) and drops
++	 * yellow + red (drop_yellow = true).
++	 * Note: F-266 control-plane punt intentionally exits ahead of HWP->PLCR;
++	 * ports with F-323 soft-parser class dispatch override $nia directly. */
++	hw.color_aware = false;
++	hw.drop_yellow = true;
++	hw.cbs_bytes   = act->police.burst;
++	if (act->police.peakrate_bytes_ps) {
++		if (check_mul_overflow(act->police.peakrate_bytes_ps, 8ULL,
++				       &hw.pir_bps) ||
++		    hw.pir_bps > 100000000000ULL ||
++		    hw.pir_bps < hw.cir_bps) {
++			NL_SET_ERR_MSG_MOD(extack,
++					   "policer peakrate out of range or below rate");
++			return -ERANGE;
++		}
++		if (!act->police.mtu) {
++			NL_SET_ERR_MSG_MOD(extack,
++					   "peakrate policing requires a positive mtu");
++			return -EOPNOTSUPP;
++		}
++		/* A460: FLS_L2 meters Ethernet + 802.1Q tag; add VLAN_HLEN so
++		 * mtu 1514 on a tagged WAN admits full-size 1518-byte frames. */
++		if (check_add_overflow(act->police.mtu, (u32)VLAN_HLEN,
++				       &hw.pbs_bytes)) {
++			NL_SET_ERR_MSG_MOD(extack,
++					   "policer mtu exceeds hardware range");
++			return -ERANGE;
++		}
++		hw.trtcm     = true;
++	} else {
++		hw.trtcm     = false;
++		hw.pir_bps   = hw.cir_bps;
++		hw.pbs_bytes = hw.cbs_bytes;
++	}
++
++	err = fman_port_plcr_attach(priv->mac_dev->port[RX], pcd,
++				    port_id, &hw);
++	if (err) {
++		NL_SET_ERR_MSG_MOD(extack, "policer attach failed");
++		netif_err(priv, drv, net_dev,
++			  "ingress policer attach failed: %d\n", err);
++		return err;
++	}
++
++	priv->ingress_police_installed = true;
++	priv->ingress_police_cookie = f->cookie;
++	priv->ingress_police_stats_valid =
++		!fman_port_plcr_read_counters(priv->mac_dev->port[RX], pcd,
++					      &priv->ingress_police_last_green,
++					      &priv->ingress_police_last_yellow,
++					      &priv->ingress_police_last_red);
++	return 0;
++}
++
++static int dpaa_setup_tc_matchall_destroy(struct net_device *net_dev)
++{
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct fman *fm;
++
++	if (!priv->ingress_police_installed)
++		return 0;
++
++	if (priv->mac_dev && priv->mac_dev->fman_dev && priv->mac_dev->port[RX]) {
++		fm = dev_get_drvdata(priv->mac_dev->fman_dev);
++		if (fm) {
++			struct fman_pcd *pcd = fman_get_pcd(fm);
++
++			if (pcd)
++				fman_port_plcr_detach(priv->mac_dev->port[RX], pcd);
++		}
++	}
++
++	priv->ingress_police_installed = false;
++	priv->ingress_police_cookie = 0;
++	priv->ingress_police_stats_valid = false;
++	return 0;
++}
++
++static u32 dpaa_police_counter_delta(u32 last, u32 now)
++{
++	return now >= last ? now - last : now;
++}
++
++static int dpaa_setup_tc_matchall_stats(struct net_device *net_dev,
++					struct tc_cls_matchall_offload *f)
++{
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct fman *fm;
++	struct fman_pcd *pcd;
++	u32 g, y, r, dg, dy, dr;
++	u64 total_pkts, total_drops;
++	int err;
++
++	if (!priv->ingress_police_installed ||
++	    priv->ingress_police_cookie != f->cookie)
++		return -ENOENT;
++	if (!priv->mac_dev || !priv->mac_dev->fman_dev || !priv->mac_dev->port[RX])
++		return -ENODEV;
++	fm = dev_get_drvdata(priv->mac_dev->fman_dev);
++	pcd = fm ? fman_get_pcd(fm) : NULL;
++	if (!pcd)
++		return -ENODEV;
++
++	err = fman_port_plcr_read_counters(priv->mac_dev->port[RX], pcd,
++					   &g, &y, &r);
++	if (err)
++		return err;
++	if (!priv->ingress_police_stats_valid) {
++		dg = dy = dr = 0;
++		priv->ingress_police_stats_valid = true;
++	} else {
++		dg = dpaa_police_counter_delta(priv->ingress_police_last_green, g);
++		dy = dpaa_police_counter_delta(priv->ingress_police_last_yellow, y);
++		dr = dpaa_police_counter_delta(priv->ingress_police_last_red, r);
++	}
++	priv->ingress_police_last_green = g;
++	priv->ingress_police_last_yellow = y;
++	priv->ingress_police_last_red = r;
++
++	/* FMPL counts frames per colour only (no byte counter). With
++	 * drop_yellow = true, both yellow and red frames are discarded. */
++	total_pkts = (u64)dg + dy + dr;
++	total_drops = (u64)dy + dr;
++	flow_stats_update(&f->stats, 0, total_pkts, total_drops,
++			  total_pkts ? jiffies : 0,
++			  FLOW_ACTION_HW_STATS_IMMEDIATE);
++	return 0;
++}
++
++/* 0198: tc-flower static-ACL rules tracked for the DESTROY lookup. */
++struct dpaa_cls_flower {
++	struct list_head node;
++	unsigned long cookie;	/* F-351: full 64-bit tc/nft rule cookie */
++	u8 key[FMAN_PCD_FE_ROUTED_KEY_SIZE];	/* F-259 routed key */
++	u8 key_size;
++};
++
++static bool dpaa_ipv6_mask_is_exact(const struct in6_addr *mask)
++{
++	return mask->s6_addr32[0] == cpu_to_be32(0xffffffffU) &&
++	       mask->s6_addr32[1] == cpu_to_be32(0xffffffffU) &&
++	       mask->s6_addr32[2] == cpu_to_be32(0xffffffffU) &&
++	       mask->s6_addr32[3] == cpu_to_be32(0xffffffffU);
++}
++
++#define DPAA_CLS_FLOWER_KEY_MAX	FMAN_PCD_FE_ROUTED_KEY_SIZE /* F-259 */
++
++/* F-279: an ehash delete is settled when the record is gone (0) or was
++ * already unlinked/quarantined by the PCD (-ENOENT). Anything else may
++ * leave the record linked, so the driver keeps owning it. */
++static bool dpaa_cls_flower_del_settled(int err)
++{
++	return !err || err == -ENOENT;
++}
++
++static bool dpaa_cls_flower_same_key(const struct dpaa_cls_flower *fl,
++				     const u8 *key, u8 key_size)
++{
++	return fl->key_size == key_size && !memcmp(fl->key, key, key_size);
++}
++
++/* Caller holds flower_mutex and has unlinked @fl from cls_flowers. */
++static int dpaa_cls_flower_release(struct dpaa_priv *priv, struct fman *fm,
++				   u8 port_id, struct dpaa_cls_flower *fl)
++{
++	int err = fman_pcd_fe_flow_del_owner(fm, port_id, fl->key,
++					     fl->key_size,
++					     FMAN_PCD_FE_OWNER_FLOWER);
++
++	if (dpaa_cls_flower_del_settled(err)) {
++		kfree(fl);
++		return 0;
++	}
++	netdev_err(priv->net_dev,
++		   "F-279: flower record delete failed (%d); retained\n", err);
++	spin_lock(&priv->flower_lock);
++	list_add_tail(&fl->node, &priv->cls_flower_orphans);
++	spin_unlock(&priv->flower_lock);
++	return err;
++}
++
++/* Caller holds flower_mutex. */
++static void dpaa_cls_flower_orphan_retry(struct dpaa_priv *priv,
++					 struct fman *fm, u8 port_id)
++{
++	struct dpaa_cls_flower *pos, *tmp;
++
++	list_for_each_entry_safe(pos, tmp, &priv->cls_flower_orphans, node) {
++		if (!dpaa_cls_flower_del_settled(
++			fman_pcd_fe_flow_del_owner(fm, port_id, pos->key,
++						   pos->key_size,
++						   FMAN_PCD_FE_OWNER_FLOWER)))
++			continue;
++		spin_lock(&priv->flower_lock);
++		list_del(&pos->node);
++		spin_unlock(&priv->flower_lock);
++		kfree(pos);
++	}
++}
++
++/*
++ * 0198: translate one tc-flower filter into an ehash record. Exact-match
++ * only: the basic (the eth type + the L4 proto), the v4/v6 addresses and
++ * the L4 ports must all be fully masked; the sole supported action is
++ * the DROP (the EXIT FE terminal via the action.drop_action flag).
++ */
++static int dpaa_setup_tc_flower_replace(struct net_device *net_dev,
++					struct flow_cls_offload *f)
++{
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
++	struct fman_pcd_fe_flow_action action = {};
++	struct flow_match_basic mb;
++	struct flow_match_ipv4_addrs m4;
++	struct flow_match_ipv6_addrs m6;
++	struct flow_match_ports mp;
++	struct dpaa_cls_flower *fl, *pos, *old;
++	struct fman *fm;
++	u8 port_id;
++	u8 key[DPAA_CLS_FLOWER_KEY_MAX];
++	u8 key_size = 0;
++	bool is_v6;
++	int err;
++
++	/* F-351 (T-FR-X3): fail closed on any dissector key the ehash
++	 * 5-tuple cannot express (VLAN, TCP flags, DSCP, MAC, etc.). */
++	if (rule->match.dissector->used_keys &
++	    ~(BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
++	      BIT_ULL(FLOW_DISSECTOR_KEY_BASIC) |
++	      BIT_ULL(FLOW_DISSECTOR_KEY_IPV4_ADDRS) |
++	      BIT_ULL(FLOW_DISSECTOR_KEY_IPV6_ADDRS) |
++	      BIT_ULL(FLOW_DISSECTOR_KEY_PORTS)))
++		return -EOPNOTSUPP;
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL)) {
++		struct flow_match_control mc;
++
++		flow_rule_match_control(rule, &mc);
++		if (mc.mask->flags)
++			return -EOPNOTSUPP;
++	}
++
++	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC))
++		return -EOPNOTSUPP;
++	flow_rule_match_basic(rule, &mb);
++	if (mb.mask->n_proto != cpu_to_be16(0xffff) ||
++	    mb.mask->ip_proto != 0xff)
++		return -EOPNOTSUPP;
++
++	is_v6 = (mb.key->n_proto == cpu_to_be16(ETH_P_IPV6));
++	if (!is_v6 && mb.key->n_proto != cpu_to_be16(ETH_P_IP))
++		return -EOPNOTSUPP;
++
++	if (is_v6) {
++		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV6_ADDRS))
++			return -EOPNOTSUPP;
++		flow_rule_match_ipv6_addrs(rule, &m6);
++		if (!dpaa_ipv6_mask_is_exact(&m6.mask->src) ||
++		    !dpaa_ipv6_mask_is_exact(&m6.mask->dst))
++			return -EOPNOTSUPP;
++	} else {
++		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS))
++			return -EOPNOTSUPP;
++		flow_rule_match_ipv4_addrs(rule, &m4);
++		if (m4.mask->src != cpu_to_be32(0xffffffff) ||
++		    m4.mask->dst != cpu_to_be32(0xffffffff))
++			return -EOPNOTSUPP;
++	}
++
++	if (mb.key->ip_proto == IPPROTO_TCP ||
++	    mb.key->ip_proto == IPPROTO_UDP ||
++	    mb.key->ip_proto == IPPROTO_SCTP) {
++		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
++			return -EOPNOTSUPP;
++	} else if (mb.key->ip_proto != IPPROTO_ICMP &&
++		   mb.key->ip_proto != IPPROTO_ICMPV6) {
++		return -EOPNOTSUPP;
++	}
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS)) {
++		flow_rule_match_ports(rule, &mp);
++		if (mp.mask->src != cpu_to_be16(0xffff) ||
++		    mp.mask->dst != cpu_to_be16(0xffff))
++			return -EOPNOTSUPP;
++	}
++
++	if (rule->action.num_entries != 1 ||
++	    rule->action.entries[0].id != FLOW_ACTION_DROP)
++		return -EOPNOTSUPP;
++
++	if (!priv->mac_dev)
++		return -ENODEV;
++	fm = fman_bind(priv->mac_dev->fman_dev);
++	if (!fm)
++		return -ENODEV;
++	port_id = fman_port_get_id(priv->mac_dev->port[0]);
++
++	err = fman_pcd_fe_ehash_keysize(fm, port_id);
++	if (err < 0)
++		return err;
++	if (err != 14 && err != DPAA_CLS_FLOWER_KEY_MAX)
++		return -EOPNOTSUPP;
++	key_size = err;
++
++	memset(key, 0, sizeof(key));
++	if (key_size == 14) {
++		if (is_v6)
++			return -EOPNOTSUPP;	/* the 14-byte table is v4-only */
++		key[0] = 0;
++		memcpy(key + 1, &m4.key->src, 4);
++		memcpy(key + 5, &m4.key->dst, 4);
++		key[9] = mb.key->ip_proto;
++		if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS)) {
++			memcpy(key + 10, &mp.key->src, 2);
++			memcpy(key + 12, &mp.key->dst, 2);
++		}
++	} else {
++		key[0] = is_v6 ? 0x60 : 0x40;
++		if (is_v6) {
++			memcpy(key + 9, &m6.key->src, 16);
++			memcpy(key + 25, &m6.key->dst, 16);
++			key[41] = mb.key->ip_proto;
++			if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS)) {
++				memcpy(key + 42, &mp.key->src, 2);
++				memcpy(key + 44, &mp.key->dst, 2);
++			}
++		} else {
++			memcpy(key + 1, &m4.key->src, 4);
++			memcpy(key + 5, &m4.key->dst, 4);
++			key[41] = mb.key->ip_proto;
++			if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS)) {
++				memcpy(key + 42, &mp.key->src, 2);
++				memcpy(key + 44, &mp.key->dst, 2);
++			}
++		}
++	}
++
++	/* F-279: serialize flower ownership. Retry retained deletes first,
++	 * refuse a key whose old record is not yet settled, and refuse a key
++	 * another rule already owns (a duplicate insert would evict it). */
++	mutex_lock(&priv->flower_mutex);
++	dpaa_cls_flower_orphan_retry(priv, fm, port_id);
++	err = -EBUSY;
++	list_for_each_entry(pos, &priv->cls_flower_orphans, node)
++		if (dpaa_cls_flower_same_key(pos, key, key_size))
++			goto out_unlock;
++	old = NULL;
++	err = -EEXIST;
++	list_for_each_entry(pos, &priv->cls_flowers, node) {
++		if (pos->cookie == f->cookie)
++			old = pos;
++		else if (dpaa_cls_flower_same_key(pos, key, key_size))
++			goto out_unlock;
++	}
++	err = 0;
++	if (old && dpaa_cls_flower_same_key(old, key, key_size))
++		goto out_unlock;
++
++	fl = kzalloc(sizeof(*fl), GFP_KERNEL);
++	if (!fl) {
++		err = -ENOMEM;
++		goto out_unlock;
++	}
++
++	memset(&action, 0, sizeof(action));
++	memcpy(action.key, key, key_size);
++	action.key_size = key_size;
++	action.table_idx = 0;
++	action.drop_action = 1;	/* F-247: the EXIT FE terminal */
++	action.flags = FMAN_PCD_FE_OWNER_FLOWER;	/* F-280 */
++
++	err = fman_pcd_fe_flow_add(fm, port_id, &action);
++	if (err) {
++		kfree(fl);
++		goto out_unlock;
++	}
++
++	fl->cookie = f->cookie;
++	memcpy(fl->key, key, key_size);
++	fl->key_size = key_size;
++	spin_lock(&priv->flower_lock);
++	list_add_tail(&fl->node, &priv->cls_flowers);
++	if (old)
++		list_del(&old->node);
++	spin_unlock(&priv->flower_lock);
++	/* The new key is live; the old one is now released or retained. */
++	if (old)
++		dpaa_cls_flower_release(priv, fm, port_id, old);
++
++out_unlock:
++	mutex_unlock(&priv->flower_mutex);
++	return err;
++}
++
++static int dpaa_setup_tc_flower_destroy(struct net_device *net_dev,
++					struct flow_cls_offload *f)
++{
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct dpaa_cls_flower *pos, *fl = NULL;
++	struct fman *fm;
++	u8 port_id;
++	int err = 0;
++
++	if (!priv->mac_dev)
++		return -ENODEV;
++	fm = fman_bind(priv->mac_dev->fman_dev);
++	if (!fm)
++		return -ENODEV;
++	port_id = fman_port_get_id(priv->mac_dev->port[0]);
++
++	mutex_lock(&priv->flower_mutex);
++	dpaa_cls_flower_orphan_retry(priv, fm, port_id);
++	spin_lock(&priv->flower_lock);
++	list_for_each_entry(pos, &priv->cls_flowers, node) {
++		if (pos->cookie == f->cookie) {
++			fl = pos;
++			list_del(&fl->node);
++			break;
++		}
++	}
++	spin_unlock(&priv->flower_lock);
++	/* F-279: tc forgets the filter even on error, so a failed delete
++	 * keeps the record owned on cls_flower_orphans instead of freeing. */
++	if (fl)
++		err = dpaa_cls_flower_release(priv, fm, port_id, fl);
++	mutex_unlock(&priv->flower_mutex);
++	return err;
++}
++
++static int dpaa_setup_tc_block_cb(enum tc_setup_type type, void *type_data,
++				  void *cb_priv)
++{
++	struct net_device *net_dev = cb_priv;
++	struct tc_cls_matchall_offload *f = type_data;
++
++	if (!tc_cls_can_offload_and_chain0(net_dev, type_data))
++		return -EOPNOTSUPP;
++
++	if (type == TC_SETUP_CLSMATCHALL) {
++		struct dpaa_priv *priv = netdev_priv(net_dev);
++
++		switch (f->command) {
++		case TC_CLSMATCHALL_REPLACE:
++			return dpaa_setup_tc_matchall_replace(net_dev, f);
++		case TC_CLSMATCHALL_DESTROY:
++			if (!priv->ingress_police_installed ||
++			    priv->ingress_police_cookie != f->cookie)
++				return -ENOENT;
++			return dpaa_setup_tc_matchall_destroy(net_dev);
++		case TC_CLSMATCHALL_STATS:
++			return dpaa_setup_tc_matchall_stats(net_dev, f);
++		default:
++			return -EOPNOTSUPP;
++		}
++	}
++
++	if (type == TC_SETUP_CLSFLOWER) {
++		struct flow_cls_offload *clsf = type_data;
++
++		switch (clsf->command) {
++		case FLOW_CLS_REPLACE:
++			return dpaa_setup_tc_flower_replace(net_dev, clsf);
++		case FLOW_CLS_DESTROY:
++			return dpaa_setup_tc_flower_destroy(net_dev, clsf);
++		case FLOW_CLS_STATS:
++			/* F-351 (T-FR-X3): nft ingress flags offload queries
++			 * FLOW_CLS_STATS on ruleset dump; no per-rule HW
++			 * counters exist, so succeed with zero delta. */
++			return 0;
++		default:
++			return -EOPNOTSUPP;
++		}
++	}
++
++	return -EOPNOTSUPP;
++}
++
++static LIST_HEAD(dpaa_block_cb_list);
++
++/* External flow-offload backend registration (ASK2). */
++static const struct dpaa_flow_offload_ops __rcu *dpaa_fo_ops_slot;
++static DEFINE_SPINLOCK(dpaa_fo_ops_lock);
++/* F-326: sleepable SRCU for process-context TC/FT block setup;
++ * atomic ndo_get_stats64() (dpaa_get_offload_stats) stays on RCU.
++ */
++DEFINE_STATIC_SRCU(dpaa_fo_srcu);
++
++int dpaa_register_flow_offload_handler(const struct dpaa_flow_offload_ops *ops)
++{
++	const struct dpaa_flow_offload_ops *cur;
++
++	if (!ops || !ops->setup_tc_block)
++		return -EINVAL;
++
++	spin_lock(&dpaa_fo_ops_lock);
++	cur = rcu_dereference_protected(dpaa_fo_ops_slot,
++					lockdep_is_held(&dpaa_fo_ops_lock));
++	if (cur) {
++		spin_unlock(&dpaa_fo_ops_lock);
++		return -EBUSY;
++	}
++	if (ops->owner && !try_module_get(ops->owner)) {
++		spin_unlock(&dpaa_fo_ops_lock);
++		return -ENODEV;
++	}
++
++	rcu_assign_pointer(dpaa_fo_ops_slot, ops);
++	spin_unlock(&dpaa_fo_ops_lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(dpaa_register_flow_offload_handler);
++
++int dpaa_unregister_flow_offload_handler(const struct dpaa_flow_offload_ops *ops)
++{
++	const struct dpaa_flow_offload_ops *cur;
++
++	if (!ops)
++		return -EINVAL;
++
++	spin_lock(&dpaa_fo_ops_lock);
++	cur = rcu_dereference_protected(dpaa_fo_ops_slot,
++					lockdep_is_held(&dpaa_fo_ops_lock));
++	if (cur != ops) {
++		spin_unlock(&dpaa_fo_ops_lock);
++		return -EINVAL;
++	}
++
++	rcu_assign_pointer(dpaa_fo_ops_slot, NULL);
++	spin_unlock(&dpaa_fo_ops_lock);
++	synchronize_rcu();
++	synchronize_srcu(&dpaa_fo_srcu);
++
++	if (ops->owner)
++		module_put(ops->owner);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(dpaa_unregister_flow_offload_handler);
++
++/* ASK2 hardware-offload bandwidth fold-in. Called from dpaa_get_stats64().
++ * The registered offload backend (ask.ko) adds only the counters for flows
++ * forwarded in silicon, which are disjoint from the software per-CPU totals
++ * already summed into *s. Runs under rcu_read_lock(), never sleeps. */
++static const struct net_device_ops dpaa_ops;
++
++static void dpaa_get_offload_stats(struct net_device *net_dev,
++				   struct rtnl_link_stats64 *s)
++{
++	const struct dpaa_flow_offload_ops *ops;
++
++	rcu_read_lock();
++	ops = rcu_dereference(dpaa_fo_ops_slot);
++	if (ops && ops->offload_stats)
++		ops->offload_stats(net_dev, s);
++	rcu_read_unlock();
++}
++
++/* F-348: fold hardware-offloaded stats into non-DPAA logical netdevs
++ * (VLAN, PPPoE, bridge). Skips physical DPAA ports (already folded in
++ * dpaa_get_stats64()) and bonding masters (bond_get_stats() sums slaves).
++ */
++void dpaa_accumulate_offload_stats(struct net_device *net_dev,
++				   struct rtnl_link_stats64 *s)
++{
++	if (!net_dev || !s || !net_eq(dev_net(net_dev), &init_net))
++		return;
++	if (net_dev->netdev_ops == &dpaa_ops)
++		return;
++	if (netif_is_bond_master(net_dev))
++		return;
++	dpaa_get_offload_stats(net_dev, s);
++}
++EXPORT_SYMBOL_GPL(dpaa_accumulate_offload_stats);
++
++static int dpaa_setup_tc_flow_block(struct net_device *net_dev,
++				struct flow_block_offload *f)
++{
++	const struct dpaa_flow_offload_ops *ops;
++	int idx, err;
++
++	idx = srcu_read_lock(&dpaa_fo_srcu);
++	ops = srcu_dereference(dpaa_fo_ops_slot, &dpaa_fo_srcu);
++	if (!ops) {
++		srcu_read_unlock(&dpaa_fo_srcu, idx);
++		return -EOPNOTSUPP;
++	}
++
++	err = ops->setup_tc_block(net_dev, f);
++	srcu_read_unlock(&dpaa_fo_srcu, idx);
++
++	return err;
++}
++
++/* F-327: sleepable CEETM egress-change callout under RTNL + dpaa_fo_srcu. */
++int dpaa_fo_notify_egress_change(struct net_device *net_dev,
++				 enum dpaa_egress_event ev, u32 fqid)
++{
++	const struct dpaa_flow_offload_ops *ops;
++	int idx, err = 0;
++
++	idx = srcu_read_lock(&dpaa_fo_srcu);
++	ops = srcu_dereference(dpaa_fo_ops_slot, &dpaa_fo_srcu);
++	if (ops && ops->egress_change)
++		err = ops->egress_change(net_dev, ev, fqid);
++	srcu_read_unlock(&dpaa_fo_srcu, idx);
++	return err;
++}
++
++/* Block-unbind self-heal (BUG 3b).
++ *
++ * The ingress qdisc/block can be torn down WITHOUT the matchall filter's
++ * TC_CLSMATCHALL_DESTROY ever reaching this driver: net/sched/cls_api.c's
++ * __tcf_block_put() runs tcf_block_offload_unbind() (which removes our
++ * block-cb) BEFORE tcf_block_flush_all_chains() destroys the filter, so
++ * mall_destroy_hw_filter() -> tc_setup_cb_destroy() iterates over zero
++ * registered cbs and dpaa_setup_tc_matchall_destroy() is never called.
++ * VyOS hits exactly this path: ingress-policer update() runs
++ * super().update() -> set_mirror_redirect(), which deletes the whole
++ * ingress qdisc first. Without a revert here the FMan RX KeyGen scheme
++ * stays stuck in next-engine=PLCR and the port stays dead.
++ *
++ * flow_block_cb_alloc()'s release callback IS invoked on block-unbind
++ * (tcf_block_unbind() -> flow_block_cb_free() -> block_cb->release()),
++ * so reverting the policer scheme here guarantees recovery on every
++ * teardown path. dpaa_setup_tc_matchall_destroy() is idempotent
++ * (guards on priv->ingress_police_installed), so the normal
++ * TC_CLSMATCHALL_DESTROY path co-existing with this one is harmless.
++ *
++ * Do NOT take rtnl here: block-unbind runs from the qdisc teardown path
++ * which already holds rtnl, and the revert only touches FMan PCD
++ * registers (internally locked) plus the idempotent installed flag.
++ */
++static void dpaa_tc_block_release(void *cb_priv)
++{
++	struct net_device *net_dev = cb_priv;
++
++	dpaa_setup_tc_matchall_destroy(net_dev);
++}
++
++static int dpaa_setup_tc_block(struct net_device *net_dev,
++			       struct flow_block_offload *f)
++{
++	struct flow_block_cb *block_cb;
++
++	/* F-328 (G10 Phase 3): clsact egress flower ip_dscp -> CEETM CQ map. */
++	if (f->binder_type == FLOW_BLOCK_BINDER_TYPE_CLSACT_EGRESS)
++		return dpaa_ceetm_setup_dscp_block(net_dev, f);
++	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
++		return -EOPNOTSUPP;
++
++	f->driver_block_list = &dpaa_block_cb_list;
++
++	switch (f->command) {
++	case FLOW_BLOCK_BIND:
++		if (flow_block_cb_is_busy(dpaa_setup_tc_block_cb, net_dev,
++					  &dpaa_block_cb_list))
++			return -EBUSY;
++
++		block_cb = flow_block_cb_alloc(dpaa_setup_tc_block_cb,
++					       net_dev, net_dev,
++					       dpaa_tc_block_release);
++		if (IS_ERR(block_cb))
++			return PTR_ERR(block_cb);
++
++		flow_block_cb_add(block_cb, f);
++		list_add_tail(&block_cb->driver_list, &dpaa_block_cb_list);
++		return 0;
++	case FLOW_BLOCK_UNBIND:
++		block_cb = flow_block_cb_lookup(f->block,
++						dpaa_setup_tc_block_cb,
++						net_dev);
++		if (!block_cb)
++			return -ENOENT;
++
++		flow_block_cb_remove(block_cb, f);
++		list_del(&block_cb->driver_list);
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static int dpaa_setup_tc(struct net_device *net_dev, enum tc_setup_type type,
++		 void *type_data)
++{
++	int err;
++
++	switch (type) {
++	case TC_SETUP_QDISC_MQPRIO:
++		return dpaa_setup_tc_mqprio(net_dev, type_data);
++	case TC_SETUP_BLOCK:
++		err = dpaa_setup_tc_block(net_dev, type_data);
++		if (err != -EOPNOTSUPP)
++			return err;
++		return dpaa_setup_tc_flow_block(net_dev, type_data);
++	case TC_SETUP_FT:
++		return dpaa_setup_tc_flow_block(net_dev, type_data);
++	case TC_SETUP_QDISC_HTB:
++		return dpaa_ceetm_setup_htb(net_dev, type_data);
++	case TC_SETUP_QDISC_RED:	/* F-330: G10 Phase 5a frame-mode WRED */
++		return dpaa_ceetm_setup_red(net_dev, type_data);
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
+ static struct mac_device *dpaa_mac_dev_get(struct platform_device *pdev)
+ {
+ 	struct dpaa_eth_data *eth_data;
+@@ -612,28 +1517,67 @@ static void dpaa_bp_drain(struct dpaa_bp *bp)
+ 
+ static void dpaa_bp_free(struct dpaa_bp *dpaa_bp)
+ {
+-	struct dpaa_bp *bp = dpaa_bpid2pool(dpaa_bp->bpid);
++	struct dpaa_bp *bp = NULL;
++
++	if (!dpaa_bp)
++		return;
++
++	if (dpaa_bp->bpid != FSL_DPAA_BPID_INV)
++		bp = dpaa_bpid2pool(dpaa_bp->bpid);
+ 
+ 	/* the mapping between bpid and dpaa_bp is done very late in the
+ 	 * allocation procedure; if something failed before the mapping, the bp
+-	 * was not configured, therefore we don't need the below instructions
++	 * was not configured, therefore only free its host wrapper
+ 	 */
+-	if (!bp)
++	if (!bp) {
++		free_percpu(dpaa_bp->percpu_count);
++		kfree(dpaa_bp);
+ 		return;
++	}
+ 
+-	if (!refcount_dec_and_test(&bp->refs))
++	if (!refcount_dec_and_test(&bp->refs)) {
++		if (bp != dpaa_bp) {
++			free_percpu(dpaa_bp->percpu_count);
++			kfree(dpaa_bp);
++		}
+ 		return;
++	}
+ 
+ 	if (bp->free_buf_cb)
+ 		dpaa_bp_drain(bp);
+ 
+ 	dpaa_bp_array[bp->bpid] = NULL;
+ 	bman_free_pool(bp->pool);
++	if (bp != dpaa_bp) {
++		free_percpu(dpaa_bp->percpu_count);
++		kfree(dpaa_bp);
++	}
++	free_percpu(bp->percpu_count);
++	kfree(bp);
+ }
+ 
+ static void dpaa_bps_free(struct dpaa_priv *priv)
+ {
+ 	dpaa_bp_free(priv->dpaa_bp);
++	priv->dpaa_bp = NULL;
++}
++
++/* F-320: release non-devm parent allocations only when all FQs are settled. */
++static void dpaa_free_parent_resources(struct dpaa_priv *priv)
++{
++	unsigned int i;
++
++	for (i = 0; i < priv->fq_chunk_cnt; i++) {
++		kfree(priv->fq_chunks[i]);
++		priv->fq_chunks[i] = NULL;
++	}
++	priv->fq_chunk_cnt = 0;
++	free_percpu(priv->percpu_priv);
++	priv->percpu_priv = NULL;
++	kfree(priv->conf_fqs);
++	priv->conf_fqs = NULL;
++	kfree(priv->egress_fqs);
++	priv->egress_fqs = NULL;
+ }
+ 
+ /* Use multiple WQs for FQ assignment:
+@@ -693,7 +1637,7 @@ static inline void dpaa_assign_wq(struct dpaa_fq *fq, int idx)
+ 	}
+ }
+ 
+-static struct dpaa_fq *dpaa_fq_alloc(struct device *dev,
++static struct dpaa_fq *dpaa_fq_alloc(struct dpaa_priv *priv,
+ 				     u32 start, u32 count,
+ 				     struct list_head *list,
+ 				     enum dpaa_fq_type fq_type)
+@@ -701,9 +1645,13 @@ static struct dpaa_fq *dpaa_fq_alloc(struct device *dev,
+ 	struct dpaa_fq *dpaa_fq;
+ 	int i;
+ 
+-	dpaa_fq = devm_kzalloc_objs(dev, *dpaa_fq, count);
++	if (WARN_ON(priv->fq_chunk_cnt >= ARRAY_SIZE(priv->fq_chunks)))
++		return NULL;
++
++	dpaa_fq = kcalloc(count, sizeof(*dpaa_fq), GFP_KERNEL);
+ 	if (!dpaa_fq)
+ 		return NULL;
++	priv->fq_chunks[priv->fq_chunk_cnt++] = dpaa_fq;
+ 
+ 	for (i = 0; i < count; i++) {
+ 		dpaa_fq[i].fq_type = fq_type;
+@@ -717,19 +1665,20 @@ static struct dpaa_fq *dpaa_fq_alloc(struct device *dev,
+ 	return dpaa_fq;
+ }
+ 
+-static int dpaa_alloc_all_fqs(struct device *dev, struct list_head *list,
++static int dpaa_alloc_all_fqs(struct device *dev, struct dpaa_priv *priv,
++			      struct list_head *list,
+ 			      struct fm_port_fqs *port_fqs)
+ {
+ 	struct dpaa_fq *dpaa_fq;
+ 	u32 fq_base, fq_base_aligned, i;
+ 
+-	dpaa_fq = dpaa_fq_alloc(dev, 0, 1, list, FQ_TYPE_RX_ERROR);
++	dpaa_fq = dpaa_fq_alloc(priv, 0, 1, list, FQ_TYPE_RX_ERROR);
+ 	if (!dpaa_fq)
+ 		goto fq_alloc_failed;
+ 
+ 	port_fqs->rx_errq = &dpaa_fq[0];
+ 
+-	dpaa_fq = dpaa_fq_alloc(dev, 0, 1, list, FQ_TYPE_RX_DEFAULT);
++	dpaa_fq = dpaa_fq_alloc(priv, 0, 1, list, FQ_TYPE_RX_DEFAULT);
+ 	if (!dpaa_fq)
+ 		goto fq_alloc_failed;
+ 
+@@ -748,30 +1697,30 @@ static int dpaa_alloc_all_fqs(struct device *dev, struct list_head *list,
+ 	     i < (fq_base + 2 * DPAA_ETH_PCD_RXQ_NUM); i++)
+ 		qman_release_fqid(i);
+ 
+-	dpaa_fq = dpaa_fq_alloc(dev, fq_base_aligned, DPAA_ETH_PCD_RXQ_NUM,
++	dpaa_fq = dpaa_fq_alloc(priv, fq_base_aligned, DPAA_ETH_PCD_RXQ_NUM,
+ 				list, FQ_TYPE_RX_PCD);
+ 	if (!dpaa_fq)
+ 		goto fq_alloc_failed;
+ 
+ 	port_fqs->rx_pcdq = &dpaa_fq[0];
+ 
+-	if (!dpaa_fq_alloc(dev, 0, dpaa_max_num_txqs(), list,
++	if (!dpaa_fq_alloc(priv, 0, dpaa_max_num_txqs(), list,
+ 			   FQ_TYPE_TX_CONF_MQ))
+ 		goto fq_alloc_failed;
+ 
+-	dpaa_fq = dpaa_fq_alloc(dev, 0, 1, list, FQ_TYPE_TX_ERROR);
++	dpaa_fq = dpaa_fq_alloc(priv, 0, 1, list, FQ_TYPE_TX_ERROR);
+ 	if (!dpaa_fq)
+ 		goto fq_alloc_failed;
+ 
+ 	port_fqs->tx_errq = &dpaa_fq[0];
+ 
+-	dpaa_fq = dpaa_fq_alloc(dev, 0, 1, list, FQ_TYPE_TX_CONFIRM);
++	dpaa_fq = dpaa_fq_alloc(priv, 0, 1, list, FQ_TYPE_TX_CONFIRM);
+ 	if (!dpaa_fq)
+ 		goto fq_alloc_failed;
+ 
+ 	port_fqs->tx_defq = &dpaa_fq[0];
+ 
+-	if (!dpaa_fq_alloc(dev, 0, dpaa_max_num_txqs(), list, FQ_TYPE_TX))
++	if (!dpaa_fq_alloc(priv, 0, dpaa_max_num_txqs(), list, FQ_TYPE_TX))
+ 		goto fq_alloc_failed;
+ 
+ 	return 0;
+@@ -821,6 +1770,70 @@ static void dpaa_eth_add_channel(u16 channel, struct device *dev)
+ 	}
+ }
+ 
++/* F-300: keep unsettled CGR owners alive, without retaining their netdev. */
++static struct dpaa_cgr_context *dpaa_cgr_alloc(struct dpaa_priv *priv)
++{
++	struct dpaa_cgr_context *ctx;
++
++	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return NULL;
++	ctx->priv = priv;
++	return ctx;
++}
++
++static void dpaa_cgr_deactivate(struct dpaa_cgr_context *ctx)
++{
++	if (!ctx)
++		return;
++	qman_cgr_disable_callback(&ctx->cgr);
++	ctx->priv = NULL;
++}
++
++static void dpaa_cgr_create_failed(struct device *dev,
++				   struct dpaa_cgr_context **owner, int err)
++{
++	struct dpaa_cgr_context *ctx = *owner;
++
++	dev_err(dev, "CGR %u creation failed (%d); retaining ID for this kernel; "
++		"cold reset required before reuse\n",
++		ctx->cgr.cgrid, err);
++	kfree(ctx);
++	*owner = NULL;
++}
++
++static void dpaa_cgr_quarantine(struct device *dev,
++				struct dpaa_cgr_context **owner, int err)
++{
++	struct dpaa_cgr_context *ctx = *owner;
++
++	dpaa_cgr_deactivate(ctx);
++	dev_err(dev, "CGR %u unsettled (%d); retaining owner and ID for this kernel; "
++		"cold reset required before reuse\n",
++		ctx->cgr.cgrid, err);
++	*owner = NULL;
++}
++
++static void dpaa_cgr_release(struct device *dev,
++			     struct dpaa_cgr_context **owner)
++{
++	struct dpaa_cgr_context *ctx = *owner;
++	int err;
++
++	if (!ctx)
++		return;
++	dpaa_cgr_deactivate(ctx);
++	err = qman_delete_cgr_safe(&ctx->cgr);
++	if (err) {
++		dpaa_cgr_quarantine(dev, owner, err);
++		return;
++	}
++	dev_warn(dev, "CGR %u removed; retaining ID for this kernel; "
++		 "cold reset required before reuse\n", ctx->cgr.cgrid);
++	kfree(ctx);
++	*owner = NULL;
++}
++
+ /* Congestion group state change notification callback.
+  * Stops the device's egress queues while they are congested and
+  * wakes them upon exiting congested state.
+@@ -829,17 +1842,27 @@ static void dpaa_eth_add_channel(u16 channel, struct device *dev)
+ static void dpaa_eth_cgscn(struct qman_portal *qm, struct qman_cgr *cgr,
+ 			   int congested)
+ {
+-	struct dpaa_priv *priv = (struct dpaa_priv *)container_of(cgr,
+-		struct dpaa_priv, cgr_data.cgr);
++	struct dpaa_cgr_context *ctx = container_of(cgr, struct dpaa_cgr_context,
++						    cgr);
++	struct dpaa_priv *priv;
+ 
+-	if (congested) {
++	priv = ctx->priv;
++	if (priv && congested) {
++#if IS_ENABLED(CONFIG_DPAA_HW_CEETM)
++		WRITE_ONCE(priv->ceetm_cgr_congested, true);	/* F-330 (A458) */
++#endif
+ 		priv->cgr_data.congestion_start_jiffies = jiffies;
+ 		netif_tx_stop_all_queues(priv->net_dev);
+ 		priv->cgr_data.cgr_congested_count++;
+-	} else {
++	} else if (priv) {
+ 		priv->cgr_data.congested_jiffies +=
+ 			(jiffies - priv->cgr_data.congestion_start_jiffies);
+-		netif_tx_wake_all_queues(priv->net_dev);
++#if IS_ENABLED(CONFIG_DPAA_HW_CEETM)
++		WRITE_ONCE(priv->ceetm_cgr_congested, false);	/* F-330 (A458) */
++		smp_mb();
++		if (!READ_ONCE(priv->ceetm_tx_paused))	/* F-330 (A458) */
++#endif
++			netif_tx_wake_all_queues(priv->net_dev);
+ 	}
+ }
+ 
+@@ -849,14 +1872,20 @@ static int dpaa_eth_cgr_init(struct dpaa_priv *priv)
+ 	u32 cs_th;
+ 	int err;
+ 
+-	err = qman_alloc_cgrid(&priv->cgr_data.cgr.cgrid);
++	priv->cgr_data.ctx = dpaa_cgr_alloc(priv);
++	if (!priv->cgr_data.ctx)
++		return -ENOMEM;
++
++	err = qman_alloc_cgrid(&priv->cgr_data.ctx->cgr.cgrid);
+ 	if (err < 0) {
++		kfree(priv->cgr_data.ctx);
++		priv->cgr_data.ctx = NULL;
+ 		if (netif_msg_drv(priv))
+ 			pr_err("%s: Error %d allocating CGR ID\n",
+ 			       __func__, err);
+ 		goto out_error;
+ 	}
+-	priv->cgr_data.cgr.cb = dpaa_eth_cgscn;
++	priv->cgr_data.ctx->cgr.cb = dpaa_eth_cgscn;
+ 
+ 	/* Enable Congestion State Change Notifications and CS taildrop */
+ 	memset(&initcgr, 0, sizeof(initcgr));
+@@ -877,24 +1906,150 @@ static int dpaa_eth_cgr_init(struct dpaa_priv *priv)
+ 	initcgr.we_mask |= cpu_to_be16(QM_CGR_WE_CSTD_EN);
+ 	initcgr.cgr.cstd_en = QM_CGR_EN;
+ 
+-	err = qman_create_cgr(&priv->cgr_data.cgr, QMAN_CGR_FLAG_USE_INIT,
++	err = qman_create_cgr(&priv->cgr_data.ctx->cgr, QMAN_CGR_FLAG_USE_INIT,
+ 			      &initcgr);
+ 	if (err < 0) {
+ 		if (netif_msg_drv(priv))
+ 			pr_err("%s: Error %d creating CGR with ID %d\n",
+-			       __func__, err, priv->cgr_data.cgr.cgrid);
+-		qman_release_cgrid(priv->cgr_data.cgr.cgrid);
++			       __func__, err, priv->cgr_data.ctx->cgr.cgrid);
++		dpaa_cgr_create_failed(priv->net_dev->dev.parent,
++				    &priv->cgr_data.ctx, err);
+ 		goto out_error;
+ 	}
+ 	if (netif_msg_drv(priv))
+ 		pr_debug("Created CGR %d for netdev with hwaddr %pM on QMan channel %d\n",
+-			 priv->cgr_data.cgr.cgrid, priv->mac_dev->addr,
+-			 priv->cgr_data.cgr.chan);
++			 priv->cgr_data.ctx->cgr.cgrid, priv->mac_dev->addr,
++			 priv->cgr_data.ctx->cgr.chan);
+ 
+ out_error:
+ 	return err;
+ }
+ 
++/* F-316: compute shared frame-mode offload TX CGR threshold for speed/MTU. */
++static u32 dpaa_offload_cgr_frames(const struct dpaa_priv *priv, int speed,
++				   unsigned int mtu)
++{
++	u64 rate_mbps, queue_us, wire_bytes, target;
++	u64 bp_size, first_cap, max_frame, bufs_per_frame, pool_bufs, pool_cap;
++	u32 mtu_eff;
++
++	if (speed > 0 && speed != SPEED_UNKNOWN)
++		rate_mbps = speed;
++	else if (priv->mac_dev->phylink_config.mac_capabilities & MAC_10000FD)
++		rate_mbps = SPEED_10000;
++	else
++		rate_mbps = SPEED_1000;
++
++	mtu_eff = max_t(u32, mtu, ETH_DATA_LEN);
++	queue_us = clamp_t(u64, dpaa_offload_queue_us, 100, 10000);
++	wire_bytes = (u64)mtu_eff + ETH_HLEN + ETH_FCS_LEN + 20;
++	target = div64_u64(rate_mbps * queue_us, wire_bytes * 8);
++	target = max_t(u64, target, 32);
++
++	bp_size = priv->dpaa_bp ? priv->dpaa_bp->size : 0;
++	if (!bp_size)
++		bp_size = 3584;
++	first_cap = bp_size > priv->rx_headroom ?
++		    bp_size - priv->rx_headroom : bp_size;
++	max_frame = (u64)mtu_eff + ETH_HLEN + ETH_FCS_LEN + 2 * VLAN_HLEN;
++	if (max_frame <= first_cap)
++		bufs_per_frame = 1;
++	else
++		bufs_per_frame = 2 + DIV_ROUND_UP(max_frame - first_cap, bp_size);
++
++	pool_bufs = (u64)(priv->dpaa_bp && priv->dpaa_bp->config_count ?
++			  priv->dpaa_bp->config_count :
++			  FSL_DPAA_ETH_MAX_BUF_COUNT) * num_possible_cpus();
++	pool_cap = max_t(u64, pool_bufs / 2 / bufs_per_frame, 1);
++
++	return (u32)min_t(u64, target, pool_cap);
++}
++
++static int dpaa_offload_cgr_init(struct dpaa_priv *priv)
++{
++	struct device *dev = priv->net_dev->dev.parent;
++	struct qm_mcc_initcgr initcgr;
++	u32 cs_th;
++	int err;
++
++	priv->offload_cgr = dpaa_cgr_alloc(priv);
++	if (!priv->offload_cgr)
++		return -ENOMEM;
++
++	err = qman_alloc_cgrid(&priv->offload_cgr->cgr.cgrid);
++	if (err < 0) {
++		kfree(priv->offload_cgr);
++		priv->offload_cgr = NULL;
++		if (netif_msg_drv(priv))
++			pr_err("Error %d allocating offload CGR ID\n", err);
++		goto out_error;
++	}
++
++	priv->offload_cgr_speed = SPEED_UNKNOWN;
++	memset(&initcgr, 0, sizeof(initcgr));
++	initcgr.we_mask = cpu_to_be16(QM_CGR_WE_MODE | QM_CGR_WE_CS_THRES |
++				      QM_CGR_WE_CSCN_EN | QM_CGR_WE_CSTD_EN);
++	initcgr.cgr.mode = QMAN_CGR_MODE_FRAME;
++	initcgr.cgr.cscn_en = 0;
++	initcgr.cgr.cstd_en = QM_CGR_EN;
++	cs_th = dpaa_offload_cgr_frames(priv, SPEED_UNKNOWN, priv->net_dev->mtu);
++	qm_cgr_cs_thres_set64(&initcgr.cgr.cs_thres, cs_th, 0);
++
++	err = qman_create_cgr(&priv->offload_cgr->cgr, QMAN_CGR_FLAG_USE_INIT,
++			      &initcgr);
++	if (err < 0) {
++		if (netif_msg_drv(priv))
++			pr_err("Error %d creating offload CGR with ID %d\n",
++			       err, priv->offload_cgr->cgr.cgrid);
++		dpaa_cgr_create_failed(dev, &priv->offload_cgr, err);
++		goto out_error;
++	}
++
++	dev_info(dev,
++		 "F-316: offload TX CGR %u frame-mode cs_thres=%llu (target %u, mtu %u)\n",
++		 priv->offload_cgr->cgr.cgrid,
++		 (unsigned long long)qm_cgr_cs_thres_get64(&initcgr.cgr.cs_thres),
++		 cs_th, priv->net_dev->mtu);
++
++out_error:
++	return err;
++}
++
++static void dpaa_offload_cgr_update(struct dpaa_priv *priv, int speed,
++				    unsigned int mtu)
++{
++	struct qm_mcc_initcgr opts = { };
++	unsigned int eff_mtu;
++	int eff_speed, err;
++	u32 cs_th;
++
++	if (!priv->offload_cgr)
++		return;
++
++	mutex_lock(&priv->offload_cgr_lock);
++	eff_speed = (speed > 0 && speed != SPEED_UNKNOWN) ?
++		    speed : priv->offload_cgr_speed;
++	eff_mtu = mtu ? mtu : READ_ONCE(priv->net_dev->mtu);
++	cs_th = dpaa_offload_cgr_frames(priv, eff_speed, eff_mtu);
++	opts.we_mask = cpu_to_be16(QM_CGR_WE_CS_THRES);
++	qm_cgr_cs_thres_set64(&opts.cgr.cs_thres, cs_th, 0);
++	err = qman_update_cgr_safe(&priv->offload_cgr->cgr, &opts);
++	if (!err)
++		priv->offload_cgr_speed = eff_speed;
++	mutex_unlock(&priv->offload_cgr_lock);
++
++	if (err)
++		netdev_err(priv->net_dev,
++			   "could not update offload CGR %u: %d\n",
++			   priv->offload_cgr->cgr.cgrid, err);
++	else
++		netdev_info(priv->net_dev,
++			    "F-316: offload TX CGR %u cs_thres=%llu (speed %d, mtu %u)\n",
++			    priv->offload_cgr->cgr.cgrid,
++			    (unsigned long long)qm_cgr_cs_thres_get64(&opts.cgr.cs_thres),
++			    eff_speed, eff_mtu);
++}
++
+ static void dpaa_eth_cgr_set_speed(struct mac_device *mac_dev, int speed)
+ {
+ 	struct net_device *net_dev = to_net_dev(mac_dev->phylink_config.dev);
+@@ -915,9 +2070,10 @@ static void dpaa_eth_cgr_set_speed(struct mac_device *mac_dev, int speed)
+ 	}
+ 	qm_cgr_cs_thres_set64(&opts.cgr.cs_thres, cs_th, 1);
+ 
+-	err = qman_update_cgr_safe(&priv->cgr_data.cgr, &opts);
++	err = qman_update_cgr_safe(&priv->cgr_data.ctx->cgr, &opts);
+ 	if (err)
+ 		netdev_err(net_dev, "could not update speed: %d\n", err);
++	dpaa_offload_cgr_update(priv, speed, 0);
+ }
+ 
+ static inline void dpaa_setup_ingress(const struct dpaa_priv *priv,
+@@ -976,12 +2132,66 @@ static int dpaa_fq_setup(struct dpaa_priv *priv,
+ 		case FQ_TYPE_RX_ERROR:
+ 			dpaa_setup_ingress(priv, fq, &fq_cbs->rx_errq);
+ 			break;
+-		case FQ_TYPE_RX_PCD:
++		case FQ_TYPE_RX_PCD: {
++			u16 band_idx;
++			u16 band_size;
++
+ 			if (!num_portals)
+ 				continue;
+ 			dpaa_setup_ingress(priv, fq, &fq_cbs->rx_defq);
+-			fq->channel = channels[portal_cnt++ % num_portals];
++
++			/* M3-3 step 2c: dedicated banding.
++			 *
++			 * Replace round-robin PCD-FQ -> portal mapping with
++			 * contiguous-banding mapping. Round-robin
++			 * (channels[portal_cnt % num_portals]) scatters
++			 * consecutive PCD FQs across every CPU portal; with
++			 * FMan KeyGen output landing on FQ index =
++			 * hash % DPAA_ETH_PCD_RXQ_NUM, back-to-back frames
++			 * of the same flow can hit different portals when
++			 * their KG hashes fall on adjacent indices.
++			 *
++			 * Banding instead pins each contiguous
++			 *   band_size = DPAA_ETH_PCD_RXQ_NUM / num_portals
++			 * block of FQs to one portal, so a flow stays on
++			 * one CPU as long as its hash stays in the same
++			 * band.
++			 *
++			 * Concretely on LS1046A (num_portals=4,
++			 * DPAA_ETH_PCD_RXQ_NUM=128):
++			 *   band 0: FQs   0..31  -> channels[0] -> CPU 0
++			 *   band 1: FQs  32..63  -> channels[1] -> CPU 1
++			 *   band 2: FQs  64..95  -> channels[2] -> CPU 2
++			 *   band 3: FQs  96..127 -> channels[3] -> CPU 3
++			 *
++			 * Eliminates HOLDACTIVE arbitration: each band's
++			 * 32 FQs now resolve on ONE portal/CPU rather than
++			 * arbitrating across all four. This also populates
++			 * priv->qmap[band].fqid_base / swp_id so the
++			 * af_xdp_pool flavor module (patch 0082) can find
++			 * the right channel for an XSK-bound qband without
++			 * re-deriving it, and so the qmap debugfs node
++			 * starts showing non-zero columns.
++			 *
++			 * Spec: specs/dpaa1-afxdp-modernization-spec.md
++			 * sec 5.2.
++			 */
++			band_size = max_t(u16, 1u,
++					  DPAA_ETH_PCD_RXQ_NUM /
++					  (u16)num_portals);
++			band_idx = portal_cnt / band_size;
++			if (band_idx >= num_portals)
++				band_idx = num_portals - 1;
++			fq->channel = channels[band_idx];
++
++			if (band_idx < priv->xsk_max_qbands &&
++			    priv->qmap[band_idx].fqid_base == 0) {
++				priv->qmap[band_idx].fqid_base = fq->fqid;
++				priv->qmap[band_idx].swp_id    = fq->channel;
++			}
++			portal_cnt++;
+ 			break;
++		}
+ 		case FQ_TYPE_TX:
+ 			dpaa_setup_egress(priv, fq, tx_port,
+ 					  &fq_cbs->egress_ern);
+@@ -1020,7 +2230,8 @@ static inline int dpaa_tx_fq_to_id(const struct dpaa_priv *priv,
+ 	return -EINVAL;
+ }
+ 
+-static int dpaa_fq_init(struct dpaa_fq *dpaa_fq, bool td_enable)
++static int dpaa_fq_init(struct dpaa_fq *dpaa_fq, bool td_enable,
++			bool *retain_failed_fq)
+ {
+ 	const struct dpaa_priv	*priv;
+ 	struct qman_fq *confq = NULL;
+@@ -1074,7 +2285,7 @@ static int dpaa_fq_init(struct dpaa_fq *dpaa_fq, bool td_enable)
+ 		    dpaa_fq->fq_type == FQ_TYPE_TX_CONF_MQ) {
+ 			initfq.we_mask |= cpu_to_be16(QM_INITFQ_WE_CGID);
+ 			initfq.fqd.fq_ctrl |= cpu_to_be16(QM_FQCTRL_CGE);
+-			initfq.fqd.cgid = (u8)priv->cgr_data.cgr.cgrid;
++			initfq.fqd.cgid = (u8)priv->cgr_data.ctx->cgr.cgrid;
+ 			/* Set a fixed overhead accounting, in an attempt to
+ 			 * reduce the impact of fixed-size skb shells and the
+ 			 * driver's needed headroom on system memory. This is
+@@ -1092,10 +2303,10 @@ static int dpaa_fq_init(struct dpaa_fq *dpaa_fq, bool td_enable)
+ 				       (size_t)FSL_QMAN_MAX_OAL));
+ 		}
+ 
+-		if (td_enable) {
++		if (td_enable && dpaa_fq->fq_type != FQ_TYPE_TX_NO_CONFIRM) {
+ 			initfq.we_mask |= cpu_to_be16(QM_INITFQ_WE_TDTHRESH);
+ 			qm_fqd_set_taildrop(&initfq.fqd, DPAA_FQ_TD, 1);
+-			initfq.fqd.fq_ctrl = cpu_to_be16(QM_FQCTRL_TDE);
++			initfq.fqd.fq_ctrl |= cpu_to_be16(QM_FQCTRL_TDE);
+ 		}
+ 
+ 		if (dpaa_fq->fq_type == FQ_TYPE_TX) {
+@@ -1113,10 +2324,58 @@ static int dpaa_fq_init(struct dpaa_fq *dpaa_fq, bool td_enable)
+ 			 * ContextB B0(ASPID): 0 (absolute Virtual Storage ID)
+ 			 */
+ 				qm_fqd_context_a_set64(&initfq.fqd,
+-						       0x1e00000080000000ULL);
++						       0x9a00000080000000ULL);
+ 			}
+ 		}
+ 
++		/* F-199 (T-M7-2 S4): offload TX FQ with NO TX confirmation.
++		 * context_a = vendor-proven no-TX-confirm value 0x9a000000c0000000
++		 * (NXP SDK sdk_dpaa FQ_FLAG_NO_TXCONFIRM; devman.c hi=0x9a000000
++		 * lo=0xc0000000). FMan deallocates the buffer in hardware and
++		 * enqueues NO TX-confirm FD, so no per-frame NAPI skb-free runs.
++		 * The kernel's own TX FQs (FQ_TYPE_TX, 0x1e00000080000000) keep
++		 * B0V=1 confirmation for skb reclaim.
++		 * SILICON-VALIDATED 2026-08-24 (board .185, image 0500, 7.76 Gbit/s
++		 * bidirectional HIT, 13.6 GB / ~9.7M frames): 'tx confirm [TOTAL]'
++		 * advanced only +9/+5 (control-plane) and F-227 dropped-confirm
++		 * count stayed 0, board idle. F-232 (now retired) first DISPROVED
++		 * the earlier guess 0x1c00000080000000 (mainline value with B0V
++		 * cleared): the record correctly targeted this FQ
++		 * (hit_fqid=0x2ba/0x2bb) yet F-227 still dropped ~600K confirms/s,
++		 * proving clearing B0V alone does NOT suppress the confirm FD on
++		 * 210.10.1; the full vendor value 0x9a000000c0000000 does. */
++		if (dpaa_fq->fq_type == FQ_TYPE_TX_NO_CONFIRM) {
++			initfq.we_mask |= cpu_to_be16(QM_INITFQ_WE_CONTEXTA);
++			qm_fqd_context_a_set64(&initfq.fqd,
++					       0x9a000000c0000000ULL);
++			/* F-316: shared frame-mode offload CGR (no per-FQ TDE,
++			 * no byte-mode OAC; preserves PREFERINCACHE; always
++			 * write ICS_CRED so recycled FQIDs do not keep stale
++			 * DRR credits). */
++			initfq.we_mask |= cpu_to_be16(QM_INITFQ_WE_CGID |
++						      QM_INITFQ_WE_ICSCRED);
++			initfq.fqd.fq_ctrl |= cpu_to_be16(QM_FQCTRL_CGE);
++			initfq.fqd.cgid = (u8)priv->offload_cgr->cgr.cgrid;
++			initfq.fqd.ics_cred = cpu_to_be16(dpaa_fq->ics_cred);
++		}
++
++		if (dpaa_fq->fq_type == FQ_TYPE_TX_WGFP) {
++			/* F-322: confirmed WGFP TX FQ on priv->offload_cgr.
++			 * context_a 0x9a00000080000000 honors FM_FD_CMD_FCO
++			 * override to per-CPU WGFP confirm FQ for bpid=0xff;
++			 * clear context_b and ics_cred on recycled FQIDs. */
++			initfq.we_mask |= cpu_to_be16(QM_INITFQ_WE_CONTEXTA |
++						      QM_INITFQ_WE_CONTEXTB |
++						      QM_INITFQ_WE_CGID |
++						      QM_INITFQ_WE_ICSCRED);
++			qm_fqd_context_a_set64(&initfq.fqd,
++					       0x9a00000080000000ULL);
++			initfq.fqd.context_b = 0;
++			initfq.fqd.fq_ctrl |= cpu_to_be16(QM_FQCTRL_CGE);
++			initfq.fqd.cgid = (u8)priv->offload_cgr->cgr.cgrid;
++			initfq.fqd.ics_cred = 0;
++		}
++
+ 		/* Put all the ingress queues in our "ingress CGR". */
+ 		if (priv->use_ingress_cgr &&
+ 		    (dpaa_fq->fq_type == FQ_TYPE_RX_DEFAULT ||
+@@ -1124,7 +2383,7 @@ static int dpaa_fq_init(struct dpaa_fq *dpaa_fq, bool td_enable)
+ 		     dpaa_fq->fq_type == FQ_TYPE_RX_PCD)) {
+ 			initfq.we_mask |= cpu_to_be16(QM_INITFQ_WE_CGID);
+ 			initfq.fqd.fq_ctrl |= cpu_to_be16(QM_FQCTRL_CGE);
+-			initfq.fqd.cgid = (u8)priv->ingress_cgr.cgrid;
++			initfq.fqd.cgid = (u8)priv->ingress_cgr->cgr.cgrid;
+ 			/* Set a fixed overhead accounting, just like for the
+ 			 * egress CGR.
+ 			 */
+@@ -1153,7 +2412,10 @@ static int dpaa_fq_init(struct dpaa_fq *dpaa_fq, bool td_enable)
+ 		if (err < 0) {
+ 			dev_err(dev, "qman_init_fq(%u) = %d\n",
+ 				qman_fq_fqid(fq), err);
+-			qman_destroy_fq(fq);
++			if (retain_failed_fq)
++				*retain_failed_fq = true;
++			else
++				qman_destroy_fq(fq);
+ 			return err;
+ 		}
+ 	}
+@@ -1184,27 +2446,38 @@ static int dpaa_fq_init(struct dpaa_fq *dpaa_fq, bool td_enable)
+ 
+ static int dpaa_fq_free_entry(struct device *dev, struct qman_fq *fq)
+ {
+-	const struct dpaa_priv  *priv;
++	const struct dpaa_priv *priv;
+ 	struct dpaa_fq *dpaa_fq;
+-	int err, error;
+-
+-	err = 0;
++	int err;
+ 
+ 	dpaa_fq = container_of(fq, struct dpaa_fq, fq_base);
++	if (!fq->fqid) {
++		list_del(&dpaa_fq->list);
++		return 0;
++	}
+ 	priv = netdev_priv(dpaa_fq->net_dev);
+ 
+ 	if (dpaa_fq->init) {
+ 		err = qman_retire_fq(fq, NULL);
+-		if (err < 0 && netif_msg_drv(priv))
+-			dev_err(dev, "qman_retire_fq(%u) = %d\n",
+-				qman_fq_fqid(fq), err);
++		if (err > 0) {
++			if (netif_msg_drv(priv))
++				dev_err(dev, "qman_retire_fq(%u) pending; retaining FQ\n",
++					qman_fq_fqid(fq));
++			return -EBUSY;
++		}
++		if (err < 0) {
++			if (netif_msg_drv(priv))
++				dev_err(dev, "qman_retire_fq(%u) = %d\n",
++					qman_fq_fqid(fq), err);
++			return err;
++		}
+ 
+-		error = qman_oos_fq(fq);
+-		if (error < 0 && netif_msg_drv(priv)) {
+-			dev_err(dev, "qman_oos_fq(%u) = %d\n",
+-				qman_fq_fqid(fq), error);
+-			if (err >= 0)
+-				err = error;
++		err = qman_oos_fq(fq);
++		if (err < 0) {
++			if (netif_msg_drv(priv))
++				dev_err(dev, "qman_oos_fq(%u) = %d\n",
++					qman_fq_fqid(fq), err);
++			return err;
+ 		}
+ 	}
+ 
+@@ -1216,7 +2489,7 @@ static int dpaa_fq_free_entry(struct device *dev, struct qman_fq *fq)
+ 	qman_destroy_fq(fq);
+ 	list_del(&dpaa_fq->list);
+ 
+-	return err;
++	return 0;
+ }
+ 
+ static int dpaa_fq_free(struct device *dev, struct list_head *list)
+@@ -1347,10 +2620,58 @@ static int dpaa_eth_init_ports(struct mac_device *mac_dev,
+ 	return err;
+ }
+ 
++/* Bad-page hunt (plans/ASK2-WIREGUARD-FASTPATH-PLAN.md, 2026-11-09): FMan RX
++ * DMA'd a received frame into a live page table, so a BMan pool held the
++ * address of a page the kernel had already freed.  Pool buffers are order-0
++ * pages the driver holds a reference on: a buffer page with no reference, or
++ * with a page type (buddy, page table, slab), is a stale pool entry.  Checked
++ * where software returns buffers to BMan and where an RX frame is dequeued;
++ * a stale buffer is reported and leaked, never handed on.
++ * Off by default: the RX check reads every frame's struct page, which cost
++ * 1T WireGuard download 1.1-1.5% and upload 1% (.106, image 0746), and it
++ * has not fired since it was added.  fsl_dpa.buf_check=1 (or the 0644
++ * parameter at runtime) turns it on for a hunt.
++ */
++static bool buf_check;
++module_param(buf_check, bool, 0644);
++MODULE_PARM_DESC(buf_check, "Report and leak BMan buffers whose page the driver does not own");
++static atomic64_t dpaa_buf_stale = ATOMIC64_INIT(0);
++
++bool dpaa_buf_stale_check(dma_addr_t addr, u8 bpid, const char *where);
++bool dpaa_buf_stale_check(dma_addr_t addr, u8 bpid, const char *where)
++{
++	static DEFINE_RATELIMIT_STATE(rs, 5 * HZ, 8);
++	unsigned long pfn = PHYS_PFN(addr);
++	struct page *page;
++	u64 n;
++
++	if (!READ_ONCE(buf_check))
++		return false;
++	page = pfn_valid(pfn) ? pfn_to_page(pfn) : NULL;
++	if (likely(page && page_ref_count(page) > 0 && !page_has_type(page)))
++		return false;
++	n = atomic64_inc_return(&dpaa_buf_stale);
++	WARN_ONCE(1, "dpaa: stale BMan buffer %pad bpid %u at %s\n",
++		  &addr, bpid, where);
++	if (__ratelimit(&rs)) {
++		pr_err("dpaa: stale BMan buffer %pad bpid %u at %s: ref %d type 0x%x (%llu so far)\n",
++		       &addr, bpid, where, page ? page_ref_count(page) : -1,
++		       page ? data_race(page->page_type) : 0, n);
++		if (page)
++			dump_page(page, "dpaa stale BMan buffer");
++	}
++	return true;
++}
++
+ static int dpaa_bman_release(const struct dpaa_bp *dpaa_bp,
+ 			     struct bm_buffer *bmb, int cnt)
+ {
+-	int err;
++	int err, i;
++
++	for (i = 0; i < cnt; i++)
++		if (unlikely(dpaa_buf_stale_check(bm_buf_addr(&bmb[i]),
++						  dpaa_bp->bpid, "release")))
++			return 0;	/* leak the whole batch */
+ 
+ 	err = bman_release(dpaa_bp->pool, bmb, cnt);
+ 	/* Should never occur, address anyway to avoid leaking the buffers */
+@@ -1389,8 +2710,9 @@ static void dpaa_release_sgt_members(struct qm_sg_entry *sgt)
+ 	} while (!qm_sg_entry_is_final(&sgt[i - 1]));
+ }
+ 
+-static void dpaa_fd_release(const struct net_device *net_dev,
+-			    const struct qm_fd *fd)
++/* F-327: shared with dpaa_ceetm.c for CQ drain FD reclamation. */
++void dpaa_fd_release(const struct net_device *net_dev,
++		     const struct qm_fd *fd)
+ {
+ 	struct qm_sg_entry *sgt;
+ 	struct dpaa_bp *dpaa_bp;
+@@ -1427,7 +2749,61 @@ static void dpaa_fd_release(const struct net_device *net_dev,
+ 	dpaa_bman_release(dpaa_bp, &bmb, 1);
+ }
+ 
+-static void count_ern(struct dpaa_percpu_priv *percpu_priv,
++/* WireGuard fast path lab (plans/ASK2-WIREGUARD-FASTPATH-PLAN.md, P1).
++ * dpaa_wgfp.c drains frames steered to its own frame queues and returns
++ * the buffers to BMan; the pool lookup, the DMA device and the RX error
++ * mask are file-local here, so expose three narrow helpers.
++ */
++struct device *dpaa_wgfp_dma_dev(u8 bpid);
++bool dpaa_wgfp_fd_has_error(const struct qm_fd *fd);
++void dpaa_wgfp_fd_release(const struct qm_fd *fd);
++
++struct device *dpaa_wgfp_dma_dev(u8 bpid)
++{
++	struct dpaa_bp *dpaa_bp = dpaa_bpid2pool(bpid);
++
++	return dpaa_bp ? dpaa_bp->priv->rx_dma_dev : NULL;
++}
++
++bool dpaa_wgfp_fd_has_error(const struct qm_fd *fd)
++{
++	return !!(be32_to_cpu(fd->status) & FM_FD_STAT_RX_ERRORS);
++}
++
++bool dpaa_wgfp_has_tx_slots(void);
++bool dpaa_wgfp_tx_error_claim(const struct qm_fd *fd);
++bool __weak dpaa_wgfp_has_tx_slots(void) { return false; }
++bool __weak dpaa_wgfp_tx_error_claim(const struct qm_fd *fd) { return false; }
++
++/* F-335: release S/G data fragments via dpaa_fd_release() (no BMan leak). */
++void dpaa_wgfp_fd_release(const struct qm_fd *fd)
++{
++	struct dpaa_bp *dpaa_bp = dpaa_bpid2pool(fd->bpid);
++
++	if (!dpaa_bp || !qm_fd_addr(fd))
++		return;
++	dpaa_fd_release(dpaa_bp->priv->net_dev, fd);
++}
++
++/* F-322: release up to 8 RX buffers in a single BMan RCR command. */
++void dpaa_wgfp_bman_release_batch(u8 bpid, const dma_addr_t *addrs, int n)
++{
++	struct dpaa_bp *dpaa_bp = dpaa_bpid2pool(bpid);
++	struct bm_buffer bmb[8];
++	int i;
++
++	if (unlikely(!dpaa_bp || n <= 0))
++		return;
++	if (unlikely(n > 8))
++		n = 8;
++	for (i = 0; i < n; i++) {
++		bmb[i].data = 0;
++		bm_buffer_set64(&bmb[i], addrs[i]);
++	}
++	dpaa_bman_release(dpaa_bp, bmb, n);
++}
++
++void count_ern(struct dpaa_percpu_priv *percpu_priv,
+ 		      const union qm_mr_entry *msg)
+ {
+ 	switch (msg->ern.rc & QM_MR_RC_MASK) {
+@@ -1565,7 +2941,7 @@ static int dpaa_bp_add_8_bufs(const struct dpaa_bp *dpaa_bp)
+ 	u8 i;
+ 
+ 	for (i = 0; i < 8; i++) {
+-		p = dev_alloc_pages(0);
++		p = dev_alloc_pages(DPAA_BP_ORDER);
+ 		if (unlikely(!p)) {
+ 			netdev_err(net_dev, "dev_alloc_pages() failed\n");
+ 			goto release_previous_buffs;
+@@ -1674,7 +3050,7 @@ static int dpaa_eth_refill_bpools(struct dpaa_priv *priv)
+  * No skb backpointer is set when transmitting XDP frames. Cleanup the buffer
+  * and return NULL in this case.
+  */
+-static struct sk_buff *dpaa_cleanup_tx_fd(const struct dpaa_priv *priv,
++struct sk_buff *dpaa_cleanup_tx_fd(const struct dpaa_priv *priv,
+ 					  const struct qm_fd *fd, bool ts)
+ {
+ 	const enum dma_data_direction dma_dir = DMA_TO_DEVICE;
+@@ -1682,12 +3058,24 @@ static struct sk_buff *dpaa_cleanup_tx_fd(const struct dpaa_priv *priv,
+ 	struct skb_shared_hwtstamps shhwtstamps;
+ 	dma_addr_t addr = qm_fd_addr(fd);
+ 	void *vaddr = phys_to_virt(addr);
++
++
+ 	const struct qm_sg_entry *sgt;
+ 	struct dpaa_eth_swbp *swbp;
+ 	struct sk_buff *skb;
+ 	u64 ns;
+ 	int i;
+ 
++	/* F-227: a real-BPID FD is not a kernel skb/XDP TX mapping. Its
++	 * ownership is unknown here: FMan may have recycled a successful
++	 * frame or returned a still-owned error. Do not unmap or release it.
++	 */
++	if (unlikely(fd->bpid != FSL_DPAA_BPID_INV)) {
++		net_warn_ratelimited("%s: F-227 skipped TX cleanup for bpid=%u; buffer ownership unknown\n",
++				     priv->net_dev->name, fd->bpid);
++		return NULL;
++	}
++
+ 	if (unlikely(qm_fd_get_format(fd) == qm_fd_sg)) {
+ 		dma_unmap_page(priv->tx_dma_dev, addr,
+ 			       qm_fd_get_offset(fd) + DPAA_SGT_SIZE,
+@@ -1799,7 +3187,7 @@ static struct sk_buff *contig_fd_to_skb(const struct dpaa_priv *priv,
+ 	return skb;
+ 
+ free_buffer:
+-	free_pages((unsigned long)vaddr, 0);
++	free_pages((unsigned long)vaddr, DPAA_BP_ORDER);
+ 	return NULL;
+ }
+ 
+@@ -1906,7 +3294,7 @@ static struct sk_buff *sg_fd_to_skb(const struct dpaa_priv *priv,
+ 	WARN_ONCE(i == DPAA_SGT_MAX_ENTRIES, "No final bit on SGT\n");
+ 
+ 	/* free the SG table buffer */
+-	free_pages((unsigned long)vaddr, 0);
++	free_pages((unsigned long)vaddr, DPAA_BP_ORDER);
+ 
+ 	return skb;
+ 
+@@ -1919,7 +3307,7 @@ static struct sk_buff *sg_fd_to_skb(const struct dpaa_priv *priv,
+ 		if (j > i)
+ 			dma_unmap_page(priv->rx_dma_dev, qm_sg_addr(&sgt[j]),
+ 				       DPAA_BP_RAW_SIZE, DMA_FROM_DEVICE);
+-		free_pages((unsigned long)sg_vaddr, 0);
++		free_pages((unsigned long)sg_vaddr, DPAA_BP_ORDER);
+ 		/* counters 0..i-1 were decremented */
+ 		if (j >= i) {
+ 			dpaa_bp = dpaa_bpid2pool(sgt[j].bpid);
+@@ -1933,7 +3321,7 @@ static struct sk_buff *sg_fd_to_skb(const struct dpaa_priv *priv,
+ 			break;
+ 	}
+ 	/* free the SGT fragment */
+-	free_pages((unsigned long)vaddr, 0);
++	free_pages((unsigned long)vaddr, DPAA_BP_ORDER);
+ 
+ 	return NULL;
+ }
+@@ -2107,9 +3495,35 @@ static inline int dpaa_xmit(struct dpaa_priv *priv,
+ 	struct qman_fq *egress_fq;
+ 	int err, i;
+ 
++#if IS_ENABLED(CONFIG_DPAA_HW_CEETM)
++	{
++		/* While an HTB offload qdisc is installed the FMan no longer
++		 * dequeues the conventional WQ egress FQs, so steer every
++		 * frame through the CEETM hierarchy instead.
++		 */
++		struct dpaa_ceetm *ceetm = smp_load_acquire(&priv->ceetm);
++
++		if (unlikely(ceetm)) {
++			egress_fq = dpaa_ceetm_egress_fq(ceetm, queue);
++			if (unlikely(!egress_fq))
++				egress_fq = priv->egress_fqs[queue];
++		} else {
++			egress_fq = priv->egress_fqs[queue];
++		}
++	}
++#else
+ 	egress_fq = priv->egress_fqs[queue];
+-	if (fd->bpid == FSL_DPAA_BPID_INV)
+-		fd->cmd |= cpu_to_be32(qman_fq_fqid(priv->conf_fqs[queue]));
++#endif
++	if (fd->bpid == FSL_DPAA_BPID_INV) {
++		unsigned int cq = queue;
++
++		/* CEETM leaf Tx queues live above the conf_fqs range; fold
++		 * them back to a valid confirmation FQ for this port.
++		 */
++		if (unlikely(cq >= dpaa_max_num_txqs()))
++			cq %= dpaa_max_num_txqs();
++		fd->cmd |= cpu_to_be32(qman_fq_fqid(priv->conf_fqs[cq]));
++	}
+ 
+ 	/* Trace this Tx fd */
+ 	trace_dpaa_tx_fd(priv->net_dev, egress_fq, fd);
+@@ -2405,6 +3819,23 @@ static void dpaa_rx_error(struct net_device *net_dev,
+ 	dpaa_fd_release(net_dev, fd);
+ }
+ 
++/* A zero-copy XSK Tx frame on an error path is not an skb: the flavor module
++ * completes its chunk to the XSK ring instead.
++ */
++static bool dpaa_tx_zc_fail(const struct dpaa_priv *priv,
++			    const struct qm_fd *fd)
++{
++	const struct dpaa_qmgmt_ops *ops;
++	bool claimed = false;
++
++	rcu_read_lock();
++	ops = rcu_dereference(priv->qmgmt_ops);
++	if (ops && ops->tx_err_zc)
++		claimed = ops->tx_err_zc((struct dpaa_priv *)priv, fd);
++	rcu_read_unlock();
++	return claimed;
++}
++
+ static void dpaa_tx_error(struct net_device *net_dev,
+ 			  const struct dpaa_priv *priv,
+ 			  struct dpaa_percpu_priv *percpu_priv,
+@@ -2419,6 +3850,13 @@ static void dpaa_tx_error(struct net_device *net_dev,
+ 
+ 	percpu_priv->stats.tx_errors++;
+ 
++	if (dpaa_tx_zc_fail(priv, fd))
++		return;
++
++	/* F-322: claim WGFP-owned bpid=0xff TX error FD before skb cleanup. */
++	if (unlikely(dpaa_wgfp_has_tx_slots() && dpaa_wgfp_tx_error_claim(fd)))
++		return;
++
+ 	skb = dpaa_cleanup_tx_fd(priv, fd, false);
+ 	dev_kfree_skb(skb);
+ }
+@@ -2427,22 +3865,86 @@ static int dpaa_eth_poll(struct napi_struct *napi, int budget)
+ {
+ 	struct dpaa_napi_portal *np =
+ 			container_of(napi, struct dpaa_napi_portal, napi);
++	struct dpaa_percpu_priv *pcpu =
++		container_of(np, struct dpaa_percpu_priv, np);
++	struct dpaa_priv *priv = netdev_priv(pcpu->net_dev);
++	const struct dpaa_qmgmt_ops *ops;
++	struct qman_portal *portal;
+ 	int cleaned;
+ 
+-	np->xdp_act = 0;
++	/* A portal's DQRR may only be walked with its interrupt masked, on its
++	 * own CPU. np->p is set by the portal interrupt after masking and is
++	 * cleared before unmasking, so it is NULL in a poll that only an XSK
++	 * wakeup scheduled. An interrupt during such a poll marks the NAPI
++	 * missed; the next poll then owns the portal.
++	 */
++	portal = READ_ONCE(np->p);
++	cleaned = portal ? qman_p_poll_dqrr(portal, budget) : 0;
+ 
+-	cleaned = qman_p_poll_dqrr(np->p, budget);
++	/* Flavor Tx drain and confirmation completion run on every poll, not
++	 * only when the poll ends early: a saturated Rx path would otherwise
++	 * starve XSK Tx.
++	 */
++	rcu_read_lock();
++	ops = rcu_dereference(priv->qmgmt_ops);
++	if (ops && ops->napi_tx_zc)
++		ops->napi_tx_zc(priv);
++	rcu_read_unlock();
++
++if (cleaned < budget) {
++		/* Give the portal up before another context can take the NAPI;
++		 * nothing sets np->p again until the unmask below.
++		 */
++		if (portal)
++			WRITE_ONCE(np->p, NULL);
++		napi_complete_done(napi, cleaned);
+ 
+-	if (np->xdp_act & XDP_REDIRECT)
+-		xdp_do_flush();
++		/* Phase 3a: give the flavor module a chance to arm the
++		 * XSK rx-need-wakeup flag before we re-enable the QMan
++		 * DQRR interrupt. With no flavor module loaded this is
++		 * a single NULL deref under RCU, no behaviour change.
++		 * Spec sec 5.4 RX path step 5.
++		 */
++	rcu_read_lock();
++	ops = rcu_dereference(priv->qmgmt_ops);
++	if (ops && ops->xsk_set_rx_need_wakeup)
++	ops->xsk_set_rx_need_wakeup(priv, np);
++
++	/* M3-3 step 5 (patch 0085): NAPI-hooked TX ZC submission and
++	 * tx-need-wakeup arming. Same RCU read-section, reuses the
++	 * local `ops`. napi_tx_zc drains the XSK Tx ring into the
++	 * DPAA1 egress FQs (xsk_tx_peek_release_desc_batch ->
++	 * qman_enqueue) honouring the software xsk_tx_inflight budget.
++	 * xsk_set_tx_need_wakeup arms tx-need-wakeup when the budget
++	 * is exhausted OR the Tx ring drained. Spec sec 6.1.4.
++	 */
++	if (ops && ops->xsk_set_tx_need_wakeup)
++	ops->xsk_set_tx_need_wakeup(priv, np);
+ 
+-	if (cleaned < budget) {
+-		napi_complete_done(napi, cleaned);
+-		qman_p_irqsource_add(np->p, QM_PIRQ_DQRI);
+-	} else if (np->down) {
+-		qman_p_irqsource_add(np->p, QM_PIRQ_DQRI);
++	rcu_read_unlock();
++
++		if (portal)
++			qman_p_irqsource_add(portal, QM_PIRQ_DQRI);
+ 	}
+ 
++	/* M3-3 step 4 (patch 0084) / step 7 sub-increment 5 (0103c):
++	 * NAPI-hooked BMan refill from the XSK fill ring.  Runs on
++	 * EVERY poll completion (not just the idle tail), because
++	 * sustained ingress traffic keeps cleaned == budget and the
++	 * idle-tail block above would never execute the refill.
++	 * Without this unconditional refill, the reprogrammed FMan RX
++	 * port drops all XSK-BPID frames at hardware level (BMan pool
++	 * stays empty from the bind-time seed short), and the oracles
++	 * (xsk_zc_eligible / xsk_zc_rx_redirect) stay pinned at 0
++	 * despite successful attach and NAPI wakeup.  Same
++	 * rcu_read_lock() contract; second dereference is cheap.
++	 */
++	rcu_read_lock();
++	ops = rcu_dereference(priv->qmgmt_ops);
++	if (ops && ops->napi_refill)
++		ops->napi_refill(priv);
++	rcu_read_unlock();
++
+ 	return cleaned;
+ }
+ 
+@@ -2465,6 +3967,12 @@ static void dpaa_tx_conf(struct net_device *net_dev,
+ 
+ 	percpu_priv->tx_confirm++;
+ 
++	/* F-322: guard tx_defq if a WGFP bpid=0xff FD ever misses FCO. */
++	if (unlikely(dpaa_wgfp_has_tx_slots() &&
++		     !(qm_fd_addr(fd) & ~PAGE_MASK) &&
++		     dpaa_wgfp_tx_error_claim(fd)))
++		return;
++
+ 	skb = dpaa_cleanup_tx_fd(priv, fd, true);
+ 
+ 	consume_skb(skb);
+@@ -2498,6 +4006,30 @@ static enum qman_cb_dqrr_result rx_error_dqrr(struct qman_portal *portal,
+ 
+ 	net_dev = dpaa_fq->net_dev;
+ 	priv = netdev_priv(net_dev);
++
++	/* AF_XDP ZC: an error FD may carry an XSK pool buffer. The pool is not
++	 * in dpaa_bp_array[], so the lookup below would drop the FD and leak
++	 * the buffer. Defer to NAPI first (the release takes a BH lock).
++	 */
++	if (READ_ONCE(priv->xsk_port)) {
++		const struct dpaa_qmgmt_ops *ops;
++
++		rcu_read_lock();
++		ops = rcu_dereference(priv->qmgmt_ops);
++		if (ops && ops->rx_release) {
++			if (dpaa_eth_napi_schedule(this_cpu_ptr(priv->percpu_priv),
++						   portal, sched_napi)) {
++				rcu_read_unlock();
++				return qman_cb_dqrr_stop;
++			}
++			if (ops->rx_release(priv, &dq->fd)) {
++				rcu_read_unlock();
++				return qman_cb_dqrr_consume;
++			}
++		}
++		rcu_read_unlock();
++	}
++
+ 	dpaa_bp = dpaa_bpid2pool(dq->fd.bpid);
+ 	if (!dpaa_bp)
+ 		return qman_cb_dqrr_consume;
+@@ -2641,7 +4173,7 @@ static u32 dpaa_run_xdp(struct dpaa_priv *priv, struct qm_fd *fd, void *vaddr,
+ 		xdp.frame_sz = DPAA_BP_RAW_SIZE;
+ 		xdpf = xdp_convert_buff_to_frame(&xdp);
+ 		if (unlikely(!xdpf)) {
+-			free_pages((unsigned long)vaddr, 0);
++			free_pages((unsigned long)vaddr, DPAA_BP_ORDER);
+ 			break;
+ 		}
+ 
+@@ -2657,7 +4189,7 @@ static u32 dpaa_run_xdp(struct dpaa_priv *priv, struct qm_fd *fd, void *vaddr,
+ 		err = xdp_do_redirect(priv->net_dev, &xdp, xdp_prog);
+ 		if (err) {
+ 			trace_xdp_exception(priv->net_dev, xdp_prog, xdp_act);
+-			free_pages((unsigned long)vaddr, 0);
++			free_pages((unsigned long)vaddr, DPAA_BP_ORDER);
+ 		}
+ 		break;
+ 	default:
+@@ -2668,10 +4200,16 @@ static u32 dpaa_run_xdp(struct dpaa_priv *priv, struct qm_fd *fd, void *vaddr,
+ 		fallthrough;
+ 	case XDP_DROP:
+ 		/* Free the buffer */
+-		free_pages((unsigned long)vaddr, 0);
++		free_pages((unsigned long)vaddr, DPAA_BP_ORDER);
+ 		break;
+ 	}
+ 
++	/* Per frame: whoever polls the shared portal runs this, be it another
++	 * port, CAAM or WGFP, and they do not flush for us.
++	 */
++	if (xdp_act == XDP_REDIRECT)
++		xdp_do_flush();
++
+ 	return xdp_act;
+ }
+ 
+@@ -2687,7 +4225,6 @@ static enum qman_cb_dqrr_result rx_default_dqrr(struct qman_portal *portal,
+ 	struct dpaa_percpu_priv *percpu_priv;
+ 	const struct qm_fd *fd = &dq->fd;
+ 	dma_addr_t addr = qm_fd_addr(fd);
+-	struct dpaa_napi_portal *np;
+ 	enum qm_fd_format fd_format;
+ 	struct net_device *net_dev;
+ 	u32 fd_status, hash_offset;
+@@ -2707,20 +4244,129 @@ static enum qman_cb_dqrr_result rx_default_dqrr(struct qman_portal *portal,
+ 	fd_format = qm_fd_get_format(fd);
+ 	net_dev = dpaa_fq->net_dev;
+ 	priv = netdev_priv(net_dev);
++	/* M3-3 step 7 sub-increment 4b fix (patch 0103f): true-ZC RX consume
++	 * MUST run BEFORE dpaa_bpid2pool(). The attached XSK BMan pool
++	 * (bpid=5) is not in dpaa_bp_array[] -- it is not a kernel page
++	 * pool -- so dpaa_bpid2pool(5) returns NULL and drops the FD.
++	 * This hook recognises the XSK bpid, Recovers the xdp_buff
++	 * from the 0103a reverse map, runs the XDP program, and
++	 * xdp_do_redirect()s into the XSKMAP -- consuming the FD without
++	 * ever needing a kernel page-pool lookup. With no flavor module
++	 * loaded (default flavor) ops is NULL and this branch is dead code
++	 * byte-identical to mainline.
++	 */
++	{
++		const struct dpaa_qmgmt_ops *ops;
++
++		rcu_read_lock();
++		ops = rcu_dereference(priv->qmgmt_ops);
++		if (ops && ops->rx_hook) {
++			/* 0110: NEVER run the ZC hook in hard-IRQ context.
++			 * rx_default_dqrr is invoked both from portal_isr
++			 * (hard IRQ, sched_napi=true) and from the NAPI
++			 * poller (softirq, sched_napi=false). The hook
++			 * redirects into an XSKMAP and must xdp_do_flush(),
++			 * and __xsk_map_flush()/xsk_flush() are only safe in
++			 * NAPI context -- concurrent hard-IRQ + NAPI flushes
++			 * of the same xsk corrupt the flush list (observed
++			 * dual-CPU Oops in __xsk_map_flush on LS1046A).
++			 * Mirror mainline ordering: defer to NAPI BEFORE any
++			 * frame processing; QMan re-delivers this DQRR entry
++			 * to the NAPI poller where the hook runs safely.
++			 * With no flavor module (ops NULL) this branch is
++			 * dead code and the mainline deferral below applies
++			 * unchanged.
++			 */
++			if (unlikely(dpaa_eth_napi_schedule(this_cpu_ptr(priv->percpu_priv),
++							    portal, sched_napi))) {
++				rcu_read_unlock();
++				return qman_cb_dqrr_stop;
++			}
++			if (ops->rx_hook(priv, fq, dq)) {
++				rcu_read_unlock();
++				return qman_cb_dqrr_consume;
++			}
++		}
++		rcu_read_unlock();
++	}
+ 	dpaa_bp = dpaa_bpid2pool(dq->fd.bpid);
+ 	if (!dpaa_bp)
+ 		return qman_cb_dqrr_consume;
++	if (unlikely(dpaa_buf_stale_check(addr, dq->fd.bpid, "rx")))
++		return qman_cb_dqrr_consume;
++
++	/* M3-3 step 3 (patch 0083): observational xsk-RX branch-eligibility
++	 * probe. Map the FD's FQID to a qband via the qmap[] populated by
++	 * dpaa_fq_setup() (patch 0082b), then RCU-deref priv->xsk_pool[band].
++	 * If a pool is bound, bump priv->xsk_rx_branch. Strictly diagnostic --
++	 * no change to packet handling. The actual ZC redirect (xdp_buff
++	 * recovery + bpf_prog_run_xdp + xdp_do_redirect into the XSK RX ring)
++	 * lands in patch 0084+. With no XSK pool ever bound (default flavor)
++	 * the rcu_dereference returns NULL on every FD and this branch is
++	 * effectively dead code, preserving byte-identical mainline behaviour.
++	 */
++	{
++		u16 _band = dpaa_fq_to_qband(priv, fq->fqid);
++		struct xsk_buff_pool *_xp;
++
++		rcu_read_lock();
++		_xp = rcu_dereference(priv->xsk_pool[_band]);
++		if (_xp) {
++			priv->xsk_rx_branch++;
++			/* The 0093/0096 recognition + Recover oracles that lived here
++ * were relocated by 0114 into af_xdp_pool_rx_hook(): the 0103f/0110
++ * dispatch above consumes ZC frames before this probe runs, so the
++ * increments were dead.  xsk_rx_branch (0083) remains as the
++ * band-has-bound-pool diagnostic for frames the hook declined.
++ */
++		}
++		rcu_read_unlock();
++	}
++
++	/* M3-3 step 7 sub-increment 4b (patch 0103b): true-ZC RX consume.
++	 * Give the flavor module first crack at the FD. If it returns true,
++	 * the FD was DMA'd by FMan into a dedicated XSK BMan chunk
++	 * (fd->bpid == priv->xsk_bpid[band]); the flavor has Recovered the
++	 * xdp_buff from the 0103a reverse map and xdp_do_redirect()ed it
++	 * into the XSKMAP (or dropped it per the XDP prog). We MUST NOT
++	 * dma_unmap_page() / build_skb() it -- the chunk is XSK-pool-owned,
++	 * not a kernel page-pool page. Consume the FD and return. Strictly
++	 * NAPI-context (rx_default_dqrr runs under qman_p_poll_dqrr). With
++	 * no flavor module loaded (default flavor) ops is NULL and the fast
++	 * path falls through to the unchanged mainline skbuf path verbatim.
++	 * Dormant until the attach-time reprogram-WRITE makes FMan DMA into
++	 * XSK chunks. Spec sec 6.1.7 mechanism 2 (Recover) + sec 6.1.16.
++	 */
++	{
++		const struct dpaa_qmgmt_ops *ops;
++		bool zc_consumed = false;
++
++		rcu_read_lock();
++		ops = rcu_dereference(priv->qmgmt_ops);
++		if (ops && ops->rx_hook)
++			zc_consumed = ops->rx_hook(priv, fq, dq);
++		rcu_read_unlock();
++		if (zc_consumed)
++			return qman_cb_dqrr_consume;
++	}
+ 
+ 	/* Trace the Rx fd */
+ 	trace_dpaa_rx_fd(net_dev, fq, &dq->fd);
+ 
+ 	percpu_priv = this_cpu_ptr(priv->percpu_priv);
+ 	percpu_stats = &percpu_priv->stats;
+-	np = &percpu_priv->np;
+ 
+ 	if (unlikely(dpaa_eth_napi_schedule(percpu_priv, portal, sched_napi)))
+ 		return qman_cb_dqrr_stop;
+ 
++	/* The NAPI also runs while the port is down, see dpaa_napi_add() */
++	if (unlikely(!netif_running(net_dev))) {
++		percpu_stats->rx_dropped++;
++		if (addr)
++			dpaa_fd_release(net_dev, fd);
++		return qman_cb_dqrr_consume;
++	}
++
+ 	/* Make sure we didn't run out of buffers */
+ 	if (unlikely(dpaa_eth_refill_bpools(priv))) {
+ 		/* Unable to refill the buffer pool due to insufficient
+@@ -2741,6 +4387,21 @@ static enum qman_cb_dqrr_result rx_default_dqrr(struct qman_portal *portal,
+ 		return qman_cb_dqrr_consume;
+ 	}
+ 
++	/* F-216(zero-fd-guard): dual-port v6 arm can transiently deliver a
++	 * good-status default-FQ descriptor with addr==0. phys_to_virt(0)
++	 * plus hash_offset (0x108) panicked at ffffffff80000108. Reject and
++	 * log before ANY DMA-unmap/headroom access; no valid buffer exists
++	 * to release. */
++	if (unlikely(!addr)) {
++		if (net_ratelimit())
++			netdev_warn(net_dev,
++				"zero-address RX FD: status=0x%08x format=%u bpid=%u off=%u len=%u fqid=%u\n",
++				fd_status, (unsigned int)fd_format, dq->fd.bpid,
++				qm_fd_get_offset(fd), qm_fd_get_length(fd), fq->fqid);
++		percpu_stats->rx_errors++;
++		return qman_cb_dqrr_consume;
++	}
++
+ 	dma_unmap_page(dpaa_bp->priv->rx_dma_dev, addr, DPAA_BP_RAW_SIZE,
+ 		       DMA_FROM_DEVICE);
+ 
+@@ -2765,18 +4426,45 @@ static enum qman_cb_dqrr_result rx_default_dqrr(struct qman_portal *portal,
+ 			WARN_ONCE(1, "fman_port_get_tstamp failed!\n");
+ 	}
+ 
+-	/* Extract the hash stored in the headroom before running XDP */
++	/* Extract the hash stored in the headroom before running XDP.
++	 * F-216(rxhash-normalized): the obsolete F-072/F-170 be64 frame-data
++	 * diagnostic was removed after it amplified a zero-address FD into a
++	 * kernel panic. Valid descriptors retain the original mainline be32
++	 * RX-hash extraction only. */
+ 	if (net_dev->features & NETIF_F_RXHASH && priv->keygen_in_use &&
+ 	    !fman_port_get_hash_result_offset(priv->mac_dev->port[RX],
+ 					      &hash_offset)) {
+ 		hash = be32_to_cpu(*(__be32 *)(vaddr + hash_offset));
+ 		hash_valid = true;
++
++		/* T-M6-8 VLAN-v6 CC-comparator-input dig (F-239): synchronous,
++		 * bounded capture only, right here in the RX callback while
++		 * vaddr is known-valid (just dereferenced successfully above)
++		 * -- NOT a save-a-pointer-for-later like the diagnostic F-216
++		 * removed after it panicked on a zero-address FD. Scoped to
++		 * eth1 only (sacrificial test port). hash_offset >= 0x28
++		 * guards the window start against underflow (0x28 is the
++		 * established parse-result-base back-offset, see
++		 * fman_pcd_cc.c CC_IC_KG_KEY_OFFSET's own comment for the
++		 * provenance). */
++		/* F-258: also any port's contiguous PPPoE session frame
++		 * (T-M6-SP4 hard-parser probe). */
++		if (vaddr && hash_offset >= 0x28 &&
++		    (!strcmp(net_dev->name, "eth1") ||
++		     (fd_format == qm_fd_contig &&
++		      qm_fd_get_length(fd) >= ETH_HLEN &&
++		      *(__be16 *)(vaddr + qm_fd_get_offset(fd) + 12) ==
++		      htons(ETH_P_PPP_SES)))) {
++			memcpy(fman_pcd_probe2_buf,
++			       vaddr + hash_offset - 0x28,
++			       FMAN_PCD_PROBE2_LEN);
++			fman_pcd_probe2_valid = true;
++		}
+ 	}
+ 
+ 	if (likely(fd_format == qm_fd_contig)) {
+ 		xdp_act = dpaa_run_xdp(priv, (struct qm_fd *)fd, vaddr,
+ 				       dpaa_fq, &xdp_meta_len);
+-		np->xdp_act |= xdp_act;
+ 		if (xdp_act != XDP_PASS) {
+ 			percpu_stats->rx_packets++;
+ 			percpu_stats->rx_bytes += qm_fd_get_length(fd);
+@@ -2791,7 +4479,7 @@ static enum qman_cb_dqrr_result rx_default_dqrr(struct qman_portal *portal,
+ 			WARN_ONCE(1, "S/G frames not supported under XDP\n");
+ 			sgt = vaddr + qm_fd_get_offset(fd);
+ 			dpaa_release_sgt_members(sgt);
+-			free_pages((unsigned long)vaddr, 0);
++			free_pages((unsigned long)vaddr, DPAA_BP_ORDER);
+ 			return qman_cb_dqrr_consume;
+ 		}
+ 		skb = sg_fd_to_skb(priv, fd);
+@@ -2823,14 +4511,15 @@ static enum qman_cb_dqrr_result rx_default_dqrr(struct qman_portal *portal,
+ 
+ 	skb_len = skb->len;
+ 
+-	if (unlikely(netif_receive_skb(skb) == NET_RX_DROP)) {
+-		percpu_stats->rx_dropped++;
+-		return qman_cb_dqrr_consume;
+-	}
+-
++	/* NET_RX_DROP is also returned for a frame consumed by an ingress
++	 * hook (the software flowtable forwards this way), so it is not a
++	 * drop report: account the frame before handing it to the stack.
++	 */
+ 	percpu_stats->rx_packets++;
+ 	percpu_stats->rx_bytes += skb_len;
+ 
++	netif_receive_skb(skb);
++
+ 	return qman_cb_dqrr_consume;
+ }
+ 
+@@ -2899,6 +4588,13 @@ static void egress_ern(struct qman_portal *portal,
+ 	percpu_priv->stats.tx_fifo_errors++;
+ 	count_ern(percpu_priv, msg);
+ 
++	if (dpaa_tx_zc_fail(priv, fd))
++		return;
++
++	/* F-322: claim WGFP-owned bpid=0xff ERN FD before skb cleanup. */
++	if (unlikely(dpaa_wgfp_has_tx_slots() && dpaa_wgfp_tx_error_claim(fd)))
++		return;
++
+ 	skb = dpaa_cleanup_tx_fd(priv, fd, false);
+ 	dev_kfree_skb_any(skb);
+ }
+@@ -2911,30 +4607,22 @@ static const struct dpaa_fq_cbs dpaa_fq_cbs = {
+ 	.egress_ern = { .cb = { .ern = egress_ern } }
+ };
+ 
+-static void dpaa_eth_napi_enable(struct dpaa_priv *priv)
+-{
+-	struct dpaa_percpu_priv *percpu_priv;
+-	int i;
+-
+-	for_each_online_cpu(i) {
+-		percpu_priv = per_cpu_ptr(priv->percpu_priv, i);
+-
+-		percpu_priv->np.down = false;
+-		napi_enable(&percpu_priv->np.napi);
+-	}
+-}
+-
+-static void dpaa_eth_napi_disable(struct dpaa_priv *priv)
++/* Bound what the MAC admits by the MTU (two VLAN tags of slack, 1500 floor for
++ * PPPoE/VLAN ingress). Frames longer than one RX buffer arrive as multi-buffer
++ * scatter-gather FDs (sg_fd_to_skb()), so the buffer size is not a bound; the
++ * boot-time 9600 default would admit frames above the configured MTU.
++ */
++static int dpaa_apply_max_frame(struct dpaa_priv *priv, int mtu)
+ {
+-	struct dpaa_percpu_priv *percpu_priv;
+-	int i;
++	struct mac_device *mac_dev = priv->mac_dev;
++	u32 mfl;
+ 
+-	for_each_online_cpu(i) {
+-		percpu_priv = per_cpu_ptr(priv->percpu_priv, i);
++	if (!mac_dev->set_max_frame)
++		return 0;
+ 
+-		percpu_priv->np.down = true;
+-		napi_disable(&percpu_priv->np.napi);
+-	}
++	mfl = max(mtu, ETH_DATA_LEN) + ETH_HLEN + ETH_FCS_LEN + 2 * VLAN_HLEN;
++	mfl = min_t(u32, mfl, fman_get_max_frm());
++	return mac_dev->set_max_frame(mac_dev->fman_mac, mfl);
+ }
+ 
+ static int dpaa_open(struct net_device *net_dev)
+@@ -2945,13 +4633,37 @@ static int dpaa_open(struct net_device *net_dev)
+ 
+ 	priv = netdev_priv(net_dev);
+ 	mac_dev = priv->mac_dev;
+-	dpaa_eth_napi_enable(priv);
++
++	err = dpaa_apply_max_frame(priv, net_dev->mtu);
++	if (err)
++		goto phy_init_failed;
+ 
+ 	err = phylink_of_phy_connect(mac_dev->phylink,
+ 				     mac_dev->dev->of_node, 0);
+ 	if (err)
+ 		goto phy_init_failed;
+ 
++	/* F-229(force-sgmii-pause): issue #45 -- the GPY115C 1G RJ45
++	 * links resolved with flow control off and lost carrier under sustained
++	 * ingress forwarding load. Select manual symmetric 802.3x pause after
++	 * PHY attach, before enabling traffic. The 10G XGMII ports are untouched.
++	 */
++	if (mac_dev->phy_if == PHY_INTERFACE_MODE_SGMII) {
++		struct ethtool_pauseparam pause = {
++			.autoneg = 0,
++			.rx_pause = 1,
++			.tx_pause = 1,
++		};
++
++		err = phylink_ethtool_set_pauseparam(mac_dev->phylink, &pause);
++		if (err) {
++			netif_err(priv, ifup, net_dev,
++				  "failed to enable symmetric pause: %d\n", err);
++			phylink_disconnect_phy(mac_dev->phylink);
++			goto phy_init_failed;
++		}
++	}
++
+ 	for (i = 0; i < ARRAY_SIZE(mac_dev->port); i++) {
+ 		err = fman_port_enable(mac_dev->port[i]);
+ 		if (err)
+@@ -2975,21 +4687,6 @@ static int dpaa_open(struct net_device *net_dev)
+ 	phylink_disconnect_phy(mac_dev->phylink);
+ 
+ phy_init_failed:
+-	dpaa_eth_napi_disable(priv);
+-
+-	return err;
+-}
+-
+-static int dpaa_eth_stop(struct net_device *net_dev)
+-{
+-	struct dpaa_priv *priv;
+-	int err;
+-
+-	err = dpaa_stop(net_dev);
+-
+-	priv = netdev_priv(net_dev);
+-	dpaa_eth_napi_disable(priv);
+-
+ 	return err;
+ }
+ 
+@@ -3014,10 +4711,26 @@ static int dpaa_change_mtu(struct net_device *net_dev, int new_mtu)
+ {
+ 	struct dpaa_priv *priv = netdev_priv(net_dev);
+ 
++	int err;
++
+ 	if (priv->xdp_prog && !xdp_validate_mtu(priv, new_mtu))
+ 		return -EINVAL;
+ 
++	/* An attached AF_XDP pool bounds the frames the MAC may admit. */
++	if (priv->xsk_max_frm &&
++	    max(new_mtu, ETH_DATA_LEN) + ETH_HLEN + ETH_FCS_LEN + 2 * VLAN_HLEN >
++	    priv->xsk_max_frm) {
++		netdev_warn(net_dev, "MTU %d exceeds the AF_XDP buffer (max frame %u)\n",
++			    new_mtu, priv->xsk_max_frm);
++		return -EINVAL;
++	}
++	err = dpaa_apply_max_frame(priv, new_mtu);
++	if (err)
++		return err;
++
+ 	WRITE_ONCE(net_dev->mtu, new_mtu);
++	dpaa_offload_cgr_update(priv, SPEED_UNKNOWN, new_mtu);
++	dpaa_ceetm_update_mtu(priv, new_mtu);
+ 	return 0;
+ }
+ 
+@@ -3025,8 +4738,6 @@ static int dpaa_setup_xdp(struct net_device *net_dev, struct netdev_bpf *bpf)
+ {
+ 	struct dpaa_priv *priv = netdev_priv(net_dev);
+ 	struct bpf_prog *old_prog;
+-	int err;
+-	bool up;
+ 
+ 	/* S/G fragments are not supported in XDP-mode */
+ 	if (bpf->prog && !xdp_validate_mtu(priv, net_dev->mtu)) {
+@@ -3034,31 +4745,86 @@ static int dpaa_setup_xdp(struct net_device *net_dev, struct netdev_bpf *bpf)
+ 		return -EINVAL;
+ 	}
+ 
+-	up = netif_running(net_dev);
+-
+-	if (up)
+-		dpaa_eth_stop(net_dev);
+-
++	/* No port restart: the poll runs the program with BHs off, and the final
++	 * put frees it after an RCU grace period.
++	 */
+ 	old_prog = xchg(&priv->xdp_prog, bpf->prog);
+ 	if (old_prog)
+ 		bpf_prog_put(old_prog);
+ 
+-	if (up) {
+-		err = dpaa_open(net_dev);
+-		if (err) {
+-			NL_SET_ERR_MSG_MOD(bpf->extack, "dpaa_open() failed");
+-			return err;
+-		}
+-	}
+-
+ 	return 0;
+ }
+ 
++/* M2 (Phase 2): AF_XDP zerocopy pool setup/teardown dispatch.
++ *
++ * XDP_SETUP_XSK_POOL is delivered by the kernel XSK core when userspace
++ * calls bind() on an XDP socket with XDP_USE_NEED_WAKEUP (or any time
++ * an XSK is created/destroyed against this netdev,queue_id pair).
++ * xdp->xsk.pool != NULL is "attach"; xdp->xsk.pool == NULL is "detach".
++ *
++ * The core driver does not own the BMan-pool / PAMU / dma-map plumbing —
++ * the optional flavor module does. We dispatch under RCU to
++ * qmgmt_ops->xsk_pool_attach / xsk_pool_detach. With no flavor module
++ * loaded the dereferences are NULL and we return -EOPNOTSUPP, which the
++ * kernel XSK core translates into copy-mode fallback.
++ *
++ * Spec: specs/dpaa1-afxdp-modernization-spec.md sec 5.3 (Phase 2).
++ */
++static int dpaa_setup_xsk_pool(struct net_device *net_dev,
++       struct netdev_bpf *xdp)
++{
++struct dpaa_priv *priv = netdev_priv(net_dev);
++const struct dpaa_qmgmt_ops *ops;
++struct module *owner;
++u16 queue_id = xdp->xsk.queue_id;
++int (*attach_fn)(struct dpaa_priv *, struct xsk_buff_pool *, u16);
++int (*detach_fn)(struct dpaa_priv *, u16);
++struct xsk_buff_pool *pool = xdp->xsk.pool;
++int err = -EOPNOTSUPP;
++
++/*
++ * Capture the callback function pointers under RCU then drop the
++ * read lock BEFORE invoking the (potentially sleeping) flavor
++ * callback.  ops->xsk_pool_attach() calls bman_new_pool() and
++ * xsk_pool_dma_map() under GFP_KERNEL; ops->xsk_pool_detach()
++ * calls synchronize_net().  Both schedule, and a voluntary
++ * schedule inside rcu_read_lock() trips PREEMPT_RCU's
++ * tree_plugin.h:332 WARN ("Voluntary context switch within RCU
++ * read-side critical section!") followed by an indefinite RCU
++ * stall in the xp_release_deferred kworker (the grace period
++ * waits for the very kworker that is blocked on it) - then the
++ * watchdog reboots.  Reproduced on the DUT 2026-05-27.
++ *
++ * Neither RCU nor RTNL keeps the flavor module loaded once the read
++ * lock is dropped: its exit path clears the slot and waits for RCU
++ * readers only.  Hold a module reference across the callback.
++ */
++rcu_read_lock();
++ops = rcu_dereference(priv->qmgmt_ops);
++if (!ops || !try_module_get(ops->owner)) {
++rcu_read_unlock();
++return -EOPNOTSUPP;
++}
++owner = ops->owner;
++attach_fn = ops->xsk_pool_attach;
++detach_fn = ops->xsk_pool_detach;
++rcu_read_unlock();
++
++if (pool && attach_fn)
++err = attach_fn(priv, pool, queue_id);
++else if (!pool && detach_fn)
++err = detach_fn(priv, queue_id);
++module_put(owner);
++return err;
++}
++
+ static int dpaa_xdp(struct net_device *net_dev, struct netdev_bpf *xdp)
+ {
+ 	switch (xdp->command) {
+ 	case XDP_SETUP_PROG:
+ 		return dpaa_setup_xdp(net_dev, xdp);
++	case XDP_SETUP_XSK_POOL:
++		return dpaa_setup_xsk_pool(net_dev, xdp);
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -3141,10 +4907,111 @@ static int dpaa_ioctl(struct net_device *net_dev, struct ifreq *rq, int cmd)
+ 	return phylink_mii_ioctl(priv->mac_dev->phylink, rq, cmd);
+ }
+ 
++/* M1 (Phase 1): ndo_xsk_wakeup trampoline.
++ *
++ * Mainline DPAA1 has no AF_XDP wakeup path. Without it, a userspace XSK
++ * application must busy-poll the rings (VPP af_xdp plugin in copy mode
++ * pegs the worker thread at 100% even when idle, blocking thermal
++ * recovery on the LS1046A's passively/lightly-cooled 4xA72 cluster).
++ *
++ * The trampoline dereferences priv->qmgmt_ops under RCU and dispatches
++ * to the flavor module's wakeup callback. With no flavor module loaded
++ * (FLAVOR=default), qmgmt_ops is NULL and the syscall returns
++ * -EOPNOTSUPP, which userspace treats as "no wakeup support, fall back
++ * to busy-poll" — identical to mainline behaviour.
++ *
++ * Phase 1 only advertises NETDEV_XDP_ACT_XSK_ZEROCOPY and wires the
++ * trampoline. The NAPI-side xsk_set_rx_need_wakeup() / TX completion
++ * kick is harmless without a bound xsk_pool[] (introduced in Phase 2)
++ * and is wired in patch 0072 (Phase 3) when the ZC datapath lands.
++ *
++ * Spec: specs/dpaa1-afxdp-modernization-spec.md sec 5.2.
++ */
++static int dpaa_xsk_wakeup(struct net_device *ndev, u32 queue_id, u32 flags)
++{
++	struct dpaa_priv *priv = netdev_priv(ndev);
++	const struct dpaa_qmgmt_ops *ops;
++	int ret;
++
++	if (unlikely(!netif_running(ndev)))
++		return -ENETDOWN;
++
++	rcu_read_lock();
++	ops = rcu_dereference(priv->qmgmt_ops);
++	if (!ops || !ops->xsk_wakeup) {
++		rcu_read_unlock();
++		return -EOPNOTSUPP;
++	}
++	ret = ops->xsk_wakeup(priv, queue_id, flags);
++	rcu_read_unlock();
++	return ret;
++}
++
++/* HM VLAN-strip offload bridge (spec sec 5.5, board patch 0101).
++ *
++ * .ndo_set_features handler: when the stack flips NETIF_F_HW_VLAN_CTAG_RX
++ * (e.g. 'ethtool -K ethX rxvlan on/off', driven by the VyOS
++ * 'set interfaces ethernet ethX hw-offload vlan-strip' CLI), install or
++ * destroy a single-op FMan HM node that strips one VLAN tag at L2
++ * offset 12.  The struct fman * and FMan port id are resolved with
++ * existing in-tree APIs: fman_bind(priv->mac_dev->fman_dev) and
++ * fman_port_get_qman_channel_id(priv->mac_dev->port[RX]).  The returned
++ * HMTD MURAM offset is
++ * stashed in priv->hm_vlan_strip_handle (0 = not installed).
++ *
++ * Fail-soft: on a board without FMAN_CAP_HM_NODES the feature was never
++ * advertised (see dpaa_netdev_init()), so the enable branch is
++ * unreachable; should it ever run, fman_hm_node_install() returns
++ * -ENOTSUPP and we propagate it so the ethtool set fails cleanly.
++ */
++static int dpaa_set_features(struct net_device *net_dev,
++    netdev_features_t features)
++{
++struct dpaa_priv *priv = netdev_priv(net_dev);
++bool want_strip = !!(features & NETIF_F_HW_VLAN_CTAG_RX);
++bool have_strip = priv->hm_vlan_strip_handle != 0;
++struct fman *fm;
++u8 port_id;
++int err;
++
++if (want_strip == have_strip)
++return 0;
++
++if (!priv->mac_dev)
++return -ENODEV;
++
++fm = fman_bind(priv->mac_dev->fman_dev);
++if (!fm)
++return -ENODEV;
++port_id = (u8)fman_port_get_qman_channel_id(priv->mac_dev->port[RX]);
++
++if (want_strip) {
++struct fman_hm_spec spec = {
++.num_ops = 1,
++.ops[0] = { .type = FMAN_HM_OP_VLAN_STRIP },
++};
++u32 handle = 0;
++
++err = fman_hm_node_install(fm, port_id, &spec, &handle);
++if (err) {
++netif_err(priv, drv, net_dev,
++  "hw vlan-strip install failed: %d\n", err);
++return err;
++}
++priv->hm_vlan_strip_handle = handle;
++} else {
++fman_hm_node_destroy(fm, port_id,
++     priv->hm_vlan_strip_handle);
++priv->hm_vlan_strip_handle = 0;
++}
++
++return 0;
++}
++
+ static const struct net_device_ops dpaa_ops = {
+ 	.ndo_open = dpaa_open,
+ 	.ndo_start_xmit = dpaa_start_xmit,
+-	.ndo_stop = dpaa_eth_stop,
++	.ndo_stop = dpaa_stop,
+ 	.ndo_tx_timeout = dpaa_tx_timeout,
+ 	.ndo_get_stats64 = dpaa_get_stats64,
+ 	.ndo_set_mac_address = dpaa_set_mac_address,
+@@ -3155,10 +5022,19 @@ static const struct net_device_ops dpaa_ops = {
+ 	.ndo_change_mtu = dpaa_change_mtu,
+ 	.ndo_bpf = dpaa_xdp,
+ 	.ndo_xdp_xmit = dpaa_xdp_xmit,
++	.ndo_xsk_wakeup = dpaa_xsk_wakeup,
++.ndo_set_features = dpaa_set_features,
+ 	.ndo_hwtstamp_get = dpaa_hwtstamp_get,
+ 	.ndo_hwtstamp_set = dpaa_hwtstamp_set,
++#if IS_ENABLED(CONFIG_DPAA_HW_CEETM)
++	.ndo_select_queue = dpaa_ceetm_select_queue,
++#endif
+ };
+ 
++/* Enabled for the life of the netdev, not from open to stop. The QMan portal
++ * is shared: a late frame for a port whose NAPI is disabled would stay at the
++ * head of the DQRR with the portal masked and stall every port on that CPU.
++ */
+ static int dpaa_napi_add(struct net_device *net_dev)
+ {
+ 	struct dpaa_priv *priv = netdev_priv(net_dev);
+@@ -3169,6 +5045,7 @@ static int dpaa_napi_add(struct net_device *net_dev)
+ 		percpu_priv = per_cpu_ptr(priv->percpu_priv, cpu);
+ 
+ 		netif_napi_add(net_dev, &percpu_priv->np.napi, dpaa_eth_poll);
++		napi_enable(&percpu_priv->np.napi);
+ 	}
+ 
+ 	return 0;
+@@ -3183,6 +5060,7 @@ static void dpaa_napi_del(struct net_device *net_dev)
+ 	for_each_possible_cpu(cpu) {
+ 		percpu_priv = per_cpu_ptr(priv->percpu_priv, cpu);
+ 
++		napi_disable(&percpu_priv->np.napi);
+ 		__netif_napi_del(&percpu_priv->np.napi);
+ 	}
+ 	synchronize_net();
+@@ -3204,14 +5082,16 @@ static struct dpaa_bp *dpaa_bp_alloc(struct device *dev)
+ {
+ 	struct dpaa_bp *dpaa_bp;
+ 
+-	dpaa_bp = devm_kzalloc_obj(dev, *dpaa_bp);
++	dpaa_bp = kzalloc(sizeof(*dpaa_bp), GFP_KERNEL);
+ 	if (!dpaa_bp)
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	dpaa_bp->bpid = FSL_DPAA_BPID_INV;
+-	dpaa_bp->percpu_count = devm_alloc_percpu(dev, *dpaa_bp->percpu_count);
+-	if (!dpaa_bp->percpu_count)
++	dpaa_bp->percpu_count = alloc_percpu(*dpaa_bp->percpu_count);
++	if (!dpaa_bp->percpu_count) {
++		kfree(dpaa_bp);
+ 		return ERR_PTR(-ENOMEM);
++	}
+ 
+ 	dpaa_bp->config_count = FSL_DPAA_ETH_MAX_BUF_COUNT;
+ 
+@@ -3225,6 +5105,13 @@ static struct dpaa_bp *dpaa_bp_alloc(struct device *dev)
+  * We won't be sending congestion notifications to FMan; for now, we just use
+  * this CGR to generate enqueue rejections to FMan in order to drop the frames
+  * before they reach our ingress queues and eat up memory.
++ *
++ * A frame waiting on these queues for the CPU holds a buffer of the port's
++ * pool, and only the CPU taking it puts one back. The group used to count
++ * bytes up to 256 MB, which a flood the CPU cannot keep up with never reaches
++ * before the pool is empty, so FMan then discards everything the port
++ * receives, hardware-forwarded frames included. Count frames instead, at
++ * ingress_quarters/4 of what the port seeds its pool with.
+  */
+ static int dpaa_ingress_cgr_init(struct dpaa_priv *priv)
+ {
+@@ -3232,8 +5119,14 @@ static int dpaa_ingress_cgr_init(struct dpaa_priv *priv)
+ 	u32 cs_th;
+ 	int err;
+ 
+-	err = qman_alloc_cgrid(&priv->ingress_cgr.cgrid);
++	priv->ingress_cgr = dpaa_cgr_alloc(priv);
++	if (!priv->ingress_cgr)
++		return -ENOMEM;
++
++	err = qman_alloc_cgrid(&priv->ingress_cgr->cgr.cgrid);
+ 	if (err < 0) {
++		kfree(priv->ingress_cgr);
++		priv->ingress_cgr = NULL;
+ 		if (netif_msg_drv(priv))
+ 			pr_err("Error %d allocating CGR ID\n", err);
+ 		goto out_error;
+@@ -3241,9 +5134,12 @@ static int dpaa_ingress_cgr_init(struct dpaa_priv *priv)
+ 
+ 	/* Enable CS TD, but disable Congestion State Change Notifications. */
+ 	memset(&initcgr, 0, sizeof(initcgr));
+-	initcgr.we_mask = cpu_to_be16(QM_CGR_WE_CS_THRES);
+-	initcgr.cgr.cscn_en = QM_CGR_EN;
+-	cs_th = DPAA_INGRESS_CS_THRESHOLD;
++	initcgr.we_mask = cpu_to_be16(QM_CGR_WE_MODE | QM_CGR_WE_CS_THRES |
++				     QM_CGR_WE_CSCN_EN);
++	initcgr.cgr.mode = QMAN_CGR_MODE_FRAME;
++	initcgr.cgr.cscn_en = 0;
++	cs_th = max_t(u32, priv->dpaa_bp->config_count * num_possible_cpus() *
++			   clamp_t(uint, dpaa_ingress_quarters, 1, 4) / 4, 1);
+ 	qm_cgr_cs_thres_set64(&initcgr.cgr.cs_thres, cs_th, 1);
+ 
+ 	initcgr.we_mask |= cpu_to_be16(QM_CGR_WE_CSTD_EN);
+@@ -3252,18 +5148,19 @@ static int dpaa_ingress_cgr_init(struct dpaa_priv *priv)
+ 	/* This CGR will be associated with the SWP affined to the current CPU.
+ 	 * However, we'll place all our ingress FQs in it.
+ 	 */
+-	err = qman_create_cgr(&priv->ingress_cgr, QMAN_CGR_FLAG_USE_INIT,
++	err = qman_create_cgr(&priv->ingress_cgr->cgr, QMAN_CGR_FLAG_USE_INIT,
+ 			      &initcgr);
+ 	if (err < 0) {
+ 		if (netif_msg_drv(priv))
+ 			pr_err("Error %d creating ingress CGR with ID %d\n",
+-			       err, priv->ingress_cgr.cgrid);
+-		qman_release_cgrid(priv->ingress_cgr.cgrid);
++			       err, priv->ingress_cgr->cgr.cgrid);
++		dpaa_cgr_create_failed(priv->net_dev->dev.parent,
++				    &priv->ingress_cgr, err);
+ 		goto out_error;
+ 	}
+ 	if (netif_msg_drv(priv))
+ 		pr_debug("Created ingress CGR %d for netdev with hwaddr %pM\n",
+-			 priv->ingress_cgr.cgrid, priv->mac_dev->addr);
++			 priv->ingress_cgr->cgr.cgrid, priv->mac_dev->addr);
+ 
+ 	priv->use_ingress_cgr = true;
+ 
+@@ -3308,7 +5205,9 @@ static int dpaa_eth_probe(struct platform_device *pdev)
+ 	struct dpaa_priv *priv = NULL;
+ 	struct fm_port_fqs port_fqs;
+ 	struct mac_device *mac_dev;
+-	int err = 0, channel;
++	bool retain_failed_fq = false, napi_added = false;
++	bool flavor_attached = false, flavor_installed = false;
++	int err = 0, fq_err = 0, channel;
+ 	struct device *dev;
+ 
+ 	dev = &pdev->dev;
+@@ -3347,7 +5246,8 @@ static int dpaa_eth_probe(struct platform_device *pdev)
+ 	/* Allocate this early, so we can store relevant information in
+ 	 * the private area
+ 	 */
+-	net_dev = alloc_etherdev_mq(sizeof(*priv), dpaa_max_num_txqs());
++	net_dev = alloc_etherdev_mq(sizeof(*priv),
++				    dpaa_max_num_txqs() + DPAA_CEETM_MAX_TXQS);
+ 	if (!net_dev) {
+ 		dev_err(dev, "alloc_etherdev_mq() failed\n");
+ 		return -ENOMEM;
+@@ -3355,6 +5255,8 @@ static int dpaa_eth_probe(struct platform_device *pdev)
+ 
+ 	/* Do this here, so we can be verbose early */
+ 	SET_NETDEV_DEV(net_dev, dev->parent);
++	/* Egress FQ caches use ifindex identity; physical ports stay in init_net. */
++	net_dev->netns_immutable = true;
+ 	dev_set_drvdata(dev, net_dev);
+ 
+ 	priv = netdev_priv(net_dev);
+@@ -3362,15 +5264,30 @@ static int dpaa_eth_probe(struct platform_device *pdev)
+ 
+ 	priv->msg_enable = netif_msg_init(debug, DPAA_MSG_DEFAULT);
+ 
+-	priv->egress_fqs = devm_kzalloc_objs(dev, *priv->egress_fqs,
+-					     dpaa_max_num_txqs());
++	/* Default to spec-max qbands so M2 (qmgmt-only) bind() can pass the
++	 * queue_id validator before any pcd_ops->install runs. A flavor
++	 * module's pcd_ops->install may later refine this downward.
++	 */
++	priv->xsk_max_qbands = DPAA1_XSK_MAX_QBANDS;
++
++	/* M3-3b (patch 0086): snapshot the FMan PCD capability bitmask
++	 * once per netdev so subsequent fman_cc_/fman_hm_/fman_pol_
++	 * helpers can short-circuit to -ENOTSUPP without re-probing.
++	 */
++	priv->fman_caps = dpaa_fman_get_caps();
++	dpaa_fman_caps_log(dev, priv->fman_caps);
++
++	priv->egress_fqs = kcalloc(dpaa_max_num_txqs(),
++				   sizeof(*priv->egress_fqs),
++				   GFP_KERNEL);
+ 	if (!priv->egress_fqs) {
+ 		err = -ENOMEM;
+ 		goto free_netdev;
+ 	}
+ 
+-	priv->conf_fqs = devm_kzalloc_objs(dev, *priv->conf_fqs,
+-					   dpaa_max_num_txqs());
++	priv->conf_fqs = kcalloc(dpaa_max_num_txqs(),
++				 sizeof(*priv->conf_fqs),
++				 GFP_KERNEL);
+ 	if (!priv->conf_fqs) {
+ 		err = -ENOMEM;
+ 		goto free_netdev;
+@@ -3422,16 +5339,17 @@ static int dpaa_eth_probe(struct platform_device *pdev)
+ 	dpaa_bp->size = dpaa_bp_size(dpaa_bp->raw_size);
+ 	dpaa_bp->priv = priv;
+ 
++	priv->dpaa_bp = dpaa_bp;
+ 	err = dpaa_bp_alloc_pool(dpaa_bp);
+ 	if (err < 0)
+ 		goto free_dpaa_bps;
+-	priv->dpaa_bp = dpaa_bp;
+ 
+ 	INIT_LIST_HEAD(&priv->dpaa_fq_list);
++	INIT_LIST_HEAD(&priv->cls_rules);
+ 
+ 	memset(&port_fqs, 0, sizeof(port_fqs));
+ 
+-	err = dpaa_alloc_all_fqs(dev, &priv->dpaa_fq_list, &port_fqs);
++	err = dpaa_alloc_all_fqs(dev, priv, &priv->dpaa_fq_list, &port_fqs);
+ 	if (err < 0) {
+ 		dev_err(dev, "dpaa_alloc_all_fqs() failed\n");
+ 		goto free_dpaa_bps;
+@@ -3476,7 +5394,7 @@ static int dpaa_eth_probe(struct platform_device *pdev)
+ 
+ 	/* Add the FQs to the interface, and make them active */
+ 	list_for_each_entry_safe(dpaa_fq, tmp, &priv->dpaa_fq_list, list) {
+-		err = dpaa_fq_init(dpaa_fq, false);
++		err = dpaa_fq_init(dpaa_fq, false, &retain_failed_fq);
+ 		if (err < 0)
+ 			goto free_dpaa_fqs;
+ 	}
+@@ -3484,6 +5402,13 @@ static int dpaa_eth_probe(struct platform_device *pdev)
+ 	priv->tx_headroom = dpaa_get_headroom(priv->buf_layout, TX);
+ 	priv->rx_headroom = dpaa_get_headroom(priv->buf_layout, RX);
+ 
++	mutex_init(&priv->offload_cgr_lock);
++	err = dpaa_offload_cgr_init(priv);
++	if (err < 0) {
++		dev_err(dev, "Error initializing offload CGR\n");
++		goto free_dpaa_fqs;
++	}
++
+ 	/* All real interfaces need their ports initialized */
+ 	err = dpaa_eth_init_ports(mac_dev, dpaa_bp, &port_fqs,
+ 				  &priv->buf_layout[0], dev);
+@@ -3493,9 +5418,9 @@ static int dpaa_eth_probe(struct platform_device *pdev)
+ 	/* Rx traffic distribution based on keygen hashing defaults to on */
+ 	priv->keygen_in_use = true;
+ 
+-	priv->percpu_priv = devm_alloc_percpu(dev, *priv->percpu_priv);
++	priv->percpu_priv = alloc_percpu(*priv->percpu_priv);
+ 	if (!priv->percpu_priv) {
+-		dev_err(dev, "devm_alloc_percpu() failed\n");
++		dev_err(dev, "alloc_percpu() failed\n");
+ 		err = -ENOMEM;
+ 		goto free_dpaa_fqs;
+ 	}
+@@ -3504,10 +5429,31 @@ static int dpaa_eth_probe(struct platform_device *pdev)
+ 	netif_set_real_num_tx_queues(net_dev,
+ 				     priv->num_tc * dpaa_num_txqs_per_tc());
+ 
++	/* M0: attach flavor ops, then run pcd_ops->install before
++	 * register_netdev() makes the netdev visible to userspace.
++	 */
++	dpaa_priv_attach_flavor_ops(priv);
++	flavor_attached = true;
++	{
++		const struct dpaa_pcd_ops *pops =
++			rcu_dereference_protected(priv->pcd_ops,
++				lockdep_is_held(&dev->mutex));
++		if (pops && pops->install) {
++			err = pops->install(priv);
++			if (err) {
++				dev_err(dev, "flavor pcd_ops->install() = %d\n",
++					err);
++				goto delete_dpaa_napi;
++			}
++			flavor_installed = true;
++		}
++	}
++
+ 	/* Initialize NAPI */
+ 	err = dpaa_napi_add(net_dev);
+ 	if (err < 0)
+ 		goto delete_dpaa_napi;
++	napi_added = true;
+ 
+ 	err = dpaa_netdev_init(net_dev, &dpaa_ops, tx_timeout);
+ 	if (err < 0)
+@@ -3521,17 +5467,39 @@ static int dpaa_eth_probe(struct platform_device *pdev)
+ 	return 0;
+ 
+ delete_dpaa_napi:
+-	dpaa_napi_del(net_dev);
++	if (flavor_installed) {
++		const struct dpaa_pcd_ops *pops =
++			rcu_dereference_protected(priv->pcd_ops,
++				lockdep_is_held(&dev->mutex));
++		if (pops && pops->teardown)
++			pops->teardown(priv);
++	}
+ free_dpaa_fqs:
+-	dpaa_fq_free(dev, &priv->dpaa_fq_list);
+-	qman_delete_cgr_safe(&priv->ingress_cgr);
+-	qman_release_cgrid(priv->ingress_cgr.cgrid);
++	fq_err = dpaa_fq_free(dev, &priv->dpaa_fq_list);
++	if (fq_err || retain_failed_fq) {
++		/* F-320: unsettled FQs remain owned by QMan; retain parent
++		 * resources and coerce -EPROBE_DEFER so driver core does not
++		 * re-probe on top of retained hardware state. */
++		struct dpaa_cgr_context *egress_ctx = priv->cgr_data.ctx;
++
++		dpaa_cgr_deactivate(egress_ctx);
++		dev_err(dev, "Failed to free FQs on probe unwind (%d); retaining device resources until reboot\n",
++			fq_err ? fq_err : err);
++		dev_set_drvdata(dev, NULL);
++		return err == -EPROBE_DEFER ? (fq_err ? fq_err : -EIO) : err;
++	}
++	dpaa_cgr_release(dev, &priv->offload_cgr);
++	dpaa_cgr_release(dev, &priv->ingress_cgr);
+ delete_egress_cgr:
+-	qman_delete_cgr_safe(&priv->cgr_data.cgr);
+-	qman_release_cgrid(priv->cgr_data.cgr.cgrid);
++	dpaa_cgr_release(dev, &priv->cgr_data.ctx);
++	if (napi_added)
++		dpaa_napi_del(net_dev);
++	if (flavor_attached)
++		dpaa_priv_detach_flavor_ops(priv);
+ free_dpaa_bps:
+ 	dpaa_bps_free(priv);
+ free_netdev:
++	dpaa_free_parent_resources(priv);
+ 	dev_set_drvdata(dev, NULL);
+ 	free_netdev(net_dev);
+ 
+@@ -3552,23 +5520,48 @@ static void dpaa_remove(struct platform_device *pdev)
+ 
+ 	dpaa_eth_sysfs_remove(dev);
+ 
++	/* M0: tear down flavor PCD configuration before the netdev becomes
++	 * invisible to userspace.
++	 */
++	{
++		const struct dpaa_pcd_ops *pops =
++			rcu_dereference_protected(priv->pcd_ops,
++				lockdep_is_held(&dev->mutex));
++		if (pops && pops->teardown)
++			pops->teardown(priv);
++	}
++
+ 	dev_set_drvdata(dev, NULL);
++	dpaa_cgr_deactivate(priv->cgr_data.ctx);
+ 	unregister_netdev(net_dev);
++	/* F-328: never leave dpaa_ceetm_dscp_owner pointing at a freed netdev. */
++	rtnl_lock();
++	dpaa_ceetm_dscp_netdev_unregister(net_dev);
++	rtnl_unlock();
+ 	phylink_destroy(priv->mac_dev->phylink);
+ 
++	/* 0109: tear down the ethtool-ntuple CC steering tree (detaches the
++	 * KGSE_CCBS graft first) before the FQs it steers to are freed.
++	 */
++	dpaa_cls_flush(net_dev);
++
+ 	err = dpaa_fq_free(dev, &priv->dpaa_fq_list);
+-	if (err)
+-		dev_err(dev, "Failed to free FQs on remove (%pE)\n",
++	if (err) {
++		dev_err(dev, "Failed to free FQs on remove (%pE); retaining device resources until reboot\n",
+ 			ERR_PTR(err));
++		return;
++	}
+ 
+-	qman_delete_cgr_safe(&priv->ingress_cgr);
+-	qman_release_cgrid(priv->ingress_cgr.cgrid);
+-	qman_delete_cgr_safe(&priv->cgr_data.cgr);
+-	qman_release_cgrid(priv->cgr_data.cgr.cgrid);
++	dpaa_cgr_release(dev, &priv->offload_cgr);
++	dpaa_cgr_release(dev, &priv->ingress_cgr);
++	dpaa_cgr_release(dev, &priv->cgr_data.ctx);
+ 
+ 	dpaa_napi_del(net_dev);
+ 
++	dpaa_priv_detach_flavor_ops(priv);
++
+ 	dpaa_bps_free(priv);
++	dpaa_free_parent_resources(priv);
+ 
+ 	free_netdev(net_dev);
+ }
+@@ -3585,12 +5578,226 @@ MODULE_DEVICE_TABLE(platform, dpaa_devtype);
+ static struct platform_driver dpaa_driver = {
+ 	.driver = {
+ 		.name = KBUILD_MODNAME,
++		/* F-279: no sysfs unbind; dpaa_remove() cannot keep ehash
++		 * owners whose delete failed once the netdev is freed. */
++		.suppress_bind_attrs = true,
+ 	},
+ 	.id_table = dpaa_devtype,
+ 	.probe = dpaa_eth_probe,
+ 	.remove = dpaa_remove
+ };
+ 
++/*
++ * dpaa_get_rx_fman_port() / dpaa_get_tx_fqid() (board patch 0121)
++ *
++ * OOT CC-target resolvers for the single-image ASK2 PCD consumer (ask.ko).
++ * They turn a kernel net_device into the DPAA1 hardware identifiers a
++ * static CC tree needs: the ingress RX struct fman_port (feed to
++ * fman_port_get_id() for the fman_cc_tree_* port key) and an egress TX
++ * frame-queue id (the target_fqid a CC FORWARD_FQ[_WITH_MANIP] action
++ * enqueues to).  Both validate the device is dpaa-owned before touching
++ * private state.  Bodies mirror the dead ask-flavor exports 0039/0031 but
++ * are reparented onto the common dpaa_fman_caps.h substrate.  Callers hold
++ * RTNL (or equivalent) so the dpaa_priv cannot be freed underneath them.
++ */
++struct fman_port *dpaa_get_rx_fman_port(struct net_device *dev)
++{
++	struct dpaa_priv *priv;
++
++	if (!dev)
++		return NULL;
++	if (dev->netdev_ops != &dpaa_ops)
++		return NULL;
++	priv = netdev_priv(dev);
++	if (!priv->mac_dev)
++		return NULL;
++	return priv->mac_dev->port[RX];
++}
++EXPORT_SYMBOL_GPL(dpaa_get_rx_fman_port);
++
++int dpaa_get_tx_fqid(struct net_device *dev, u32 queue, u32 *fqid)
++{
++	struct dpaa_priv *priv;
++
++	if (!dev || !fqid)
++		return -EINVAL;
++
++	if (dev->netdev_ops != &dpaa_ops)
++		return -ENODEV;
++
++	if (queue >= dpaa_max_num_txqs())
++		return -ERANGE;
++
++	priv = netdev_priv(dev);
++	if (!priv->egress_fqs || !priv->egress_fqs[queue])
++		return -ENOENT;
++
++	*fqid = qman_fq_fqid(priv->egress_fqs[queue]);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(dpaa_get_tx_fqid);
++
++/* F-199 (T-M7-2 S4): allocate a dedicated no-confirm TX FQ on @dev's QMan
++ * channel for the ASK2 FE hardware offload terminal. The FQ is spliced
++ * into priv->dpaa_fq_list so it is torn down with the netdev. The nft
++ * flow-offload REPLACE callback runs on a workqueue WITHOUT RTNL (S4
++ * board proof, 2026-08-16), so this helper acquires RTNL internally to
++ * serialize list mutation against netdev teardown. Returns 0 and the
++ * dynamic FQID in *fqid, or a negative errno. */
++int dpaa_alloc_offload_tx_fq_ics(struct net_device *dev, u16 ics_cred,
++				 u32 *fqid)
++{
++	static bool offload_fq_faulted;
++	static netdevice_tracker offload_fq_tracker;
++	struct dpaa_priv *priv;
++	struct dpaa_fq *dpaa_fq;
++	bool retain_failed_fq = false;
++	int ret;
++
++	/* F-316: QMan FQD ics_cred is a 15-bit field (0..0x7fff) */
++	if (!dev || !fqid || ics_cred > 0x7fff)
++		return -EINVAL;
++
++	/* Serialize priv->dpaa_fq_list mutation + FQ init against netdev
++	 * teardown. The caller (nft flow-offload workqueue) does NOT hold
++	 * RTNL, so take it here; no ASK caller holds it, so no deadlock. */
++	rtnl_lock();
++
++	if (READ_ONCE(dev->reg_state) != NETREG_REGISTERED ||
++	    dev->netdev_ops != &dpaa_ops) {
++		ret = -ENODEV;
++		goto out_unlock;
++	}
++	if (offload_fq_faulted) {
++		ret = -ESHUTDOWN;
++		goto out_unlock;
++	}
++	priv = netdev_priv(dev);
++	if (!priv->offload_cgr) {
++		ret = -ENODEV;
++		goto out_unlock;
++	}
++
++	dpaa_fq = devm_kzalloc(dev->dev.parent, sizeof(*dpaa_fq), GFP_KERNEL);
++	if (!dpaa_fq) {
++		ret = -ENOMEM;
++		goto out_unlock;
++	}
++
++	dpaa_fq->fq_type = FQ_TYPE_TX_NO_CONFIRM;
++	dpaa_fq->ics_cred = ics_cred;	/* F-316 */
++	dpaa_fq->fqid = 0;		/* dynamic */
++	/* Reuse the driver's egress setup so the FQ lands on the FMan TX
++	 * DC-portal channel with the ERN callback and TO_DCPORTAL flag,
++	 * exactly like FQ_TYPE_TX; dpaa_fq_init() then applies the
++	 * no-confirm context_a for FQ_TYPE_TX_NO_CONFIRM. */
++	dpaa_setup_egress(priv, dpaa_fq, priv->mac_dev->port[TX],
++			  &dpaa_fq_cbs.egress_ern);
++	/* Share best-effort WQ6 with kernel TX; WQ0 starves it. */
++	dpaa_fq->wq = 6;
++	list_add_tail(&dpaa_fq->list, &priv->dpaa_fq_list);
++
++	/* F-316: dpaa_fq_init() ignores td_enable for FQ_TYPE_TX_NO_CONFIRM and
++	 * attaches the FQ to priv->offload_cgr (shared frame-mode CGR, CSTD
++	 * enabled, PREFERINCACHE preserved, no per-FQ TDE or byte-mode OAC). */
++	ret = dpaa_fq_init(dpaa_fq, true, &retain_failed_fq);
++	if (ret < 0) {
++		if (retain_failed_fq) {
++			/*
++			 * F-295: retain an uncertain offload FQ and its netdev.
++			 * RTNL serializes the boot-lifetime fence and reference.
++			 */
++			netdev_hold(dev, &offload_fq_tracker, GFP_KERNEL);
++			offload_fq_faulted = true;
++			netdev_err(dev,
++				   "offload FQ init failed (%d); retaining FQ and netdev, "
++				   "further allocations disabled for this kernel boot\n", ret);
++		} else {
++			list_del(&dpaa_fq->list);
++			devm_kfree(dev->dev.parent, dpaa_fq);
++		}
++		goto out_unlock;
++	}
++
++	*fqid = dpaa_fq->fqid;
++	netdev_info(dev, "F-199: offload no-confirm TX FQ 0x%x on channel %u (cgrid %u, ics 0x%x)\n",
++		    dpaa_fq->fqid, dpaa_fq->channel,
++		    priv->offload_cgr->cgr.cgrid, dpaa_fq->ics_cred);
++	ret = 0;
++out_unlock:
++	rtnl_unlock();
++	return ret;
++}
++EXPORT_SYMBOL_GPL(dpaa_alloc_offload_tx_fq_ics);
++
++/* F-316: single per-port FQ on priv->offload_cgr with default DRR credit. */
++int dpaa_alloc_offload_tx_fq(struct net_device *dev, u32 *fqid)
++{
++	return dpaa_alloc_offload_tx_fq_ics(dev, 0, fqid);
++}
++EXPORT_SYMBOL_GPL(dpaa_alloc_offload_tx_fq);
++
++/* F-322: allocate a dedicated confirmed TX FQ on priv->offload_cgr for WGFP.
++ * Caller MUST hold RTNL (avoids AB-BA lock inversion with wgfp_netdev_event).
++ * Replicates F-295 fault retention on uncertain qman_init_fq() failure and
++ * refuses ports with active CEETM (which bypasses conventional WQ FQs). */
++int dpaa_alloc_wgfp_tx_fq(struct net_device *dev, u32 *fqid,
++			  struct device **tx_dma_dev)
++{
++	static bool wgfp_fq_faulted;
++	static netdevice_tracker wgfp_fq_tracker;
++	struct dpaa_priv *priv;
++	struct dpaa_fq *dpaa_fq;
++	bool retain_failed_fq = false;
++	int ret;
++
++	ASSERT_RTNL();
++	if (!dev || !fqid || !tx_dma_dev)
++		return -EINVAL;
++	if (READ_ONCE(dev->reg_state) != NETREG_REGISTERED ||
++	    dev->netdev_ops != &dpaa_ops)
++		return -ENODEV;
++	if (wgfp_fq_faulted)
++		return -ESHUTDOWN;
++	priv = netdev_priv(dev);
++	if (!priv->offload_cgr)
++		return -ENODEV;
++#if IS_ENABLED(CONFIG_DPAA_HW_CEETM)
++	if (smp_load_acquire(&priv->ceetm))
++		return -EBUSY;
++#endif
++	dpaa_fq = devm_kzalloc(dev->dev.parent, sizeof(*dpaa_fq), GFP_KERNEL);
++	if (!dpaa_fq)
++		return -ENOMEM;
++	dpaa_fq->fq_type = FQ_TYPE_TX_WGFP;
++	dpaa_fq->fqid = 0;
++	dpaa_setup_egress(priv, dpaa_fq, priv->mac_dev->port[TX],
++			  &dpaa_fq_cbs.egress_ern);
++	dpaa_fq->wq = 6;
++	list_add_tail(&dpaa_fq->list, &priv->dpaa_fq_list);
++	ret = dpaa_fq_init(dpaa_fq, false, &retain_failed_fq);
++	if (ret < 0) {
++		if (retain_failed_fq) {
++			netdev_hold(dev, &wgfp_fq_tracker, GFP_KERNEL);
++			wgfp_fq_faulted = true;
++			netdev_err(dev,
++				   "F-322: WGFP TX FQ init failed (%d); retaining FQ and netdev\n",
++				   ret);
++		} else {
++			list_del(&dpaa_fq->list);
++			devm_kfree(dev->dev.parent, dpaa_fq);
++		}
++		return ret;
++	}
++	*fqid = dpaa_fq->fqid;
++	*tx_dma_dev = priv->tx_dma_dev;
++	netdev_info(dev,
++		    "F-322: WGFP confirmed TX FQ 0x%x on channel %u (cgrid %u)\n",
++		    dpaa_fq->fqid, dpaa_fq->channel,
++		    priv->offload_cgr->cgr.cgrid);
++	return 0;
++}
++
+ static int __init dpaa_load(void)
+ {
+ 	int err;
+diff --git a/drivers/net/ethernet/freescale/dpaa/dpaa_eth.h b/drivers/net/ethernet/freescale/dpaa/dpaa_eth.h
+index 7ed659eb0..70eeb5e0c 100644
+--- a/drivers/net/ethernet/freescale/dpaa/dpaa_eth.h
++++ b/drivers/net/ethernet/freescale/dpaa/dpaa_eth.h
+@@ -8,6 +8,7 @@
+ 
+ #include <linux/netdevice.h>
+ #include <linux/refcount.h>
++#include <linux/atomic.h>
+ #include <net/xdp.h>
+ #include <soc/fsl/qman.h>
+ #include <soc/fsl/bman.h>
+@@ -19,6 +20,14 @@
+ /* Number of prioritised traffic classes */
+ #define DPAA_TC_NUM		4
+ 
++/* FMan port direction; indexes mac_device->port[] */
++enum port_type {RX, TX};
++
++/* Opaque KeyGen scheme handle (full type in <linux/fsl/fman_pcd.h>); held by
++ * struct dpaa_priv for the ingress-policer catch-all scheme.
++ */
++struct fman_pcd_kg_scheme;
++
+ /* More detailed FQ types - used for fine-grained WQ assignments */
+ enum dpaa_fq_type {
+ 	FQ_TYPE_RX_DEFAULT = 1, /* Rx Default FQs */
+@@ -28,6 +37,8 @@ enum dpaa_fq_type {
+ 	FQ_TYPE_TX_CONFIRM,	/* Tx default Conf FQ (actually an Rx FQ) */
+ 	FQ_TYPE_TX_CONF_MQ,	/* Tx conf FQs (one for each Tx FQ) */
+ 	FQ_TYPE_TX_ERROR,	/* Tx Error FQs (these are actually Rx FQs) */
++	FQ_TYPE_TX_NO_CONFIRM,	/* F-199: offload TX FQ, no TX-confirm FD */
++	FQ_TYPE_TX_WGFP,	/* F-322: WGFP confirmed TX FQ on offload_cgr */
+ };
+ 
+ struct dpaa_fq {
+@@ -39,6 +50,7 @@ struct dpaa_fq {
+ 	u32 flags;
+ 	u16 channel;
+ 	u8 wq;
++	u16 ics_cred;	/* F-316: intra-WQ DRR credit for offload TX FQs */
+ 	enum dpaa_fq_type fq_type;
+ 	struct xdp_rxq_info xdp_rxq;
+ };
+@@ -53,6 +65,17 @@ struct dpaa_fq_cbs {
+ 
+ struct dpaa_priv;
+ 
++struct dpaa_cgr_context {
++	struct qman_cgr cgr;
++	struct dpaa_priv *priv;
++};
++
++struct dpaa_ceetm;
++/* F-322: WGFP confirmed TX FQ allocator & BMan batch release (built-in fsl_dpa). */
++int dpaa_alloc_wgfp_tx_fq(struct net_device *dev, u32 *fqid,
++			  struct device **tx_dma_dev);
++void dpaa_wgfp_bman_release_batch(u8 bpid, const dma_addr_t *addrs, int n);
++
+ struct dpaa_bp {
+ 	/* used in the DMA mapping operations */
+ 	struct dpaa_priv *priv;
+@@ -98,8 +121,6 @@ struct dpaa_ern_cnt {
+ struct dpaa_napi_portal {
+ 	struct napi_struct napi;
+ 	struct qman_portal *p;
+-	bool down;
+-	int xdp_act;
+ };
+ 
+ struct dpaa_percpu_priv {
+@@ -127,6 +148,47 @@ struct dpaa_eth_swbp {
+ 	struct xdp_frame *xdpf;
+ };
+ 
++struct dpaa_pcd_ops;
++struct dpaa_qmgmt_ops;
++
++/* AF_XDP zerocopy constants (Phase 2). See spec sec 5.3. */
++#define DPAA1_XSK_MAX_QBANDS        4
++
++/* PCD RX FQ count per netdev (shared with dpaa_eth.c).
++ * FMan KeyGen distributes ingress across this many FQs via
++ * 5-tuple hash mod DPAA_ETH_PCD_RXQ_NUM. Used by dpaa_fq_to_qband()
++ * (below) and by dpaa_fq_setup() FQ allocation in dpaa_eth.c.
++ */
++#define DPAA_ETH_PCD_RXQ_NUM        128
++#define DPAA1_XSK_INITIAL_SEED      8192
++#define DPAA1_XSK_REFILL_THRESHOLD  256
++#define DPAA1_XSK_MIN_DEPTH         64
++#define DPAA1_MIN_UMEM_CHUNK        1792
++/* Phase 3a TX backpressure thresholds (spec sec 5.4 "Strict Tx
++ * backpressure"). At 7 Gbps / 1500 B = 583 Kpps; 1024 in-flight FDs =
++ * ~1.75 ms of buffering at line rate. LOW_WATER at half gives hysteresis
++ * to prevent oscillation under sustained backpressure.
++ */
++#define DPAA1_XSK_TX_MAX_INFLIGHT   1024
++#define DPAA1_XSK_TX_LOW_WATER      512
++
++/**
++ * struct dpaa_qmap_entry - per-qband resource map (Phase 3a)
++ * @fqid_base: First PCD FQID in this qband (qband_size FQs follow).
++ * @swp_id:    QMan software portal id servicing this qband.
++ * @cpu:       CPU pinned to the matching SWP (target of irq affinity).
++ * @napi:      NAPI context driving this qband's poll.
++ *
++ * Populated by the flavor module's pcd_ops->install when it knows the
++ * qband layout. Core driver only zero-initialises the array at probe.
++ */
++struct dpaa_qmap_entry {
++	u32                  fqid_base;
++	u16                  swp_id;
++	int                  cpu;
++	struct napi_struct  *napi;
++};
++
+ struct dpaa_priv {
+ 	struct dpaa_percpu_priv __percpu *percpu_priv;
+ 	struct dpaa_bp *dpaa_bp;
+@@ -143,16 +205,66 @@ struct dpaa_priv {
+ 
+ 	u16 channel;
+ 	struct list_head dpaa_fq_list;
++	/* F-320: non-devm FQ chunk pointers retained if teardown fails. */
++	struct dpaa_fq *fq_chunks[8];
++	unsigned int fq_chunk_cnt;
+ 
+ 	u8 num_tc;
+ 	bool keygen_in_use;
++/* HM VLAN-strip node handle (0 = not installed). Bridges
++ * NETIF_F_HW_VLAN_CTAG_RX -> fman_hm_node_install(VLAN_STRIP).
++ * Spec sec 5.5; board patch 0101.
++ */
++u32 hm_vlan_strip_handle;
++	/* Ingress rate-limit policer installed via tc matchall+police
++	 * (.ndo_setup_tc TC_SETUP_BLOCK). True between a successful
++	 * TC_CLSMATCHALL_REPLACE and its TC_CLSMATCHALL_DESTROY. Bridges
++	 * the FMan PCD Policer (fman_policer_install(), profile slot 0).
++	 * Spec sec 5.6; board patch 0104.
++	 */
++	bool ingress_police_installed;
++	/* F-329 (G10 Phase 4): cookie + seeded HW counter baselines. */
++	unsigned long ingress_police_cookie;
++	u32 ingress_police_last_green;
++	u32 ingress_police_last_yellow;
++	u32 ingress_police_last_red;
++	bool ingress_police_stats_valid;
++	/* 0198: tc-flower static-ACL rule tracking (the DESTROY lookup). */
++	spinlock_t flower_lock;
++	struct list_head cls_flowers;
++	/* F-279: serializes flower REPLACE/DESTROY; cls_flower_orphans holds
++	 * records whose ehash delete failed and may still be linked. */
++	struct mutex flower_mutex;
++	struct list_head cls_flower_orphans;
++	/* M3-3b production consumer (patch 0109): ethtool ntuple -> FMan CC
++	 * static-tree bridge. cls_rules holds the ETHTOOL_SRXCLSRLINS rules
++	 * (struct dpaa_cls_rule, sorted by location); cls_rule_cnt counts
++	 * them; cls_fe_engaged tracks whether the enhanced external-hash
++	 * machine was armed on the RX port (patch 0194, idempotent via
++	 * fman_pcd_fe_engage; never disengaged - an empty table falls
++	 * through to the port default RX FQ). Mutated only under rtnl
++	 * (the rxnfc paths).
++	 */
++	struct list_head cls_rules;
++	unsigned int cls_rule_cnt;
++	bool cls_fe_engaged;
++	/* KeyGen catch-all scheme that routes every RX frame on this port
++	 * through the policer profile (next_engine = PLCR). NULL when no
++	 * ingress policer is installed. Created/bound in
++	 * dpaa_setup_tc_matchall_replace() alongside fman_policer_install()
++	 * and the fman_port_use_kg_hash() parser->KeyGen flip; torn down in
++	 * dpaa_setup_tc_matchall_destroy(). Without it the installed profile
++	 * is armed-but-unbound and never sees a frame. Spec sec 5.6; board
++	 * patch 0104.
++	 */
++	struct fman_pcd_kg_scheme *police_scheme;
+ 	u32 msg_enable;	/* net_device message level */
+ 
+ 	struct {
+ 		/* All egress queues to a given net device belong to one
+ 		 * (and the same) congestion group.
+ 		 */
+-		struct qman_cgr cgr;
++		struct dpaa_cgr_context *ctx;
+ 		/* If congested, when it began. Used for performance stats. */
+ 		u32 congestion_start_jiffies;
+ 		/* Number of jiffies the Tx port was congested. */
+@@ -164,7 +276,11 @@ struct dpaa_priv {
+ 	} cgr_data;
+ 	/* Use a per-port CGR for ingress traffic. */
+ 	bool use_ingress_cgr;
+-	struct qman_cgr ingress_cgr;
++	struct dpaa_cgr_context *ingress_cgr;
++	/* F-316: shared frame-mode CGR for offload no-confirm TX FQs */
++	struct dpaa_cgr_context *offload_cgr;
++	struct mutex offload_cgr_lock;
++	int offload_cgr_speed;
+ 
+ 	struct dpaa_buffer_layout buf_layout[2];
+ 	u16 rx_headroom;
+@@ -173,11 +289,293 @@ struct dpaa_priv {
+ 	bool rx_tstamp; /* Rx timestamping enabled */
+ 
+ 	struct bpf_prog *xdp_prog;
++
++	/* Flavor ops abstraction (M0). NULL on stock mainline behaviour;
++	 * populated by an optional flavor module (FLAVOR=vpp, FLAVOR=ask2).
++	 */
++	const struct dpaa_pcd_ops   __rcu *pcd_ops;
++	const struct dpaa_qmgmt_ops __rcu *qmgmt_ops;
++	void *flavor_priv;
++
++	/* M2 (Phase 2): AF_XDP zerocopy pool state.
++	 *
++	 * Slots are populated by the flavor module's xsk_pool_attach
++	 * callback via XDP_SETUP_XSK_POOL. With no flavor module loaded
++	 * all slots remain NULL / -1 and dpaa_xdp() rejects XDP_SETUP_XSK_POOL
++	 * with -EOPNOTSUPP — identical to mainline behaviour.
++	 *
++	 * Spec: specs/dpaa1-afxdp-modernization-spec.md sec 5.3.
++	 */
++	struct xsk_buff_pool __rcu *xsk_pool[DPAA1_XSK_MAX_QBANDS];
++	int                         xsk_bpid[DPAA1_XSK_MAX_QBANDS];
++	/* 0103g: dedicated per-band rxq for true-ZC Recovered frames.
++	 * Registered MEM_TYPE_XSK_BUFF_POOL at ZC attach; stamped into
++	 * every pool xdp_buff via xsk_pool_set_rxq_info() so the rx_hook
++	 * needs no per-frame xdp->rxq assignment.  Without it the first
++	 * Recovered frame NULL-derefs in __xsk_map_redirect
++	 * (xsk_rcv_check reads xdp->rxq->dev; xsk_buff_alloc leaves
++	 * xdp.rxq NULL -- drivers own that field).
++	 */
++	struct xdp_rxq_info         xsk_zc_rxq[DPAA1_XSK_MAX_QBANDS];
++	struct bman_pool           *xsk_bpool[DPAA1_XSK_MAX_QBANDS];
++	/* F-276: retain the XSK pool owner across BMan drain retries. */
++	struct xsk_buff_pool       *xsk_pool_detach_pending[DPAA1_XSK_MAX_QBANDS];
++	unsigned int                xsk_max_qbands;
++
++	/* AF_XDP zero-copy RX ownership state, private to the flavor module
++	 * (af_xdp_pool).  xsk_port is non-NULL only while a pool is attached;
++	 * it holds the cookie -> xdp_buff map and the port-wide lock.  The
++	 * BMI pool is port-wide, so one pool owns the whole port.
++	 * xsk_max_frm is the largest MAC frame (MTU + L2 + FCS) the attached
++	 * pool can hold in one buffer; 0 when no pool is attached.
++	 */
++	void                       *xsk_port;
++	u32                         xsk_max_frm;
++
++	/* AF_XDP zerocopy ethtool / debugfs counters. Bumped by the
++	 * flavor module's attach/detach/NAPI paths. Phase 2 introduces
++	 * attach/detach/seed/dma/align/headroom/mtu/pamu counters;
++	 * Phase 3 (patch 0072) adds bman_starve and tx_backpressure
++	 * once the NAPI ZC datapath lands.
++	 */
++	u64 xsk_pool_attach_ok;
++	u64 xsk_pool_attach_fail;
++	u64 xsk_pool_detach_ok;
++	u64 xsk_pool_detach_timeout;
++	u64 xsk_bman_seed_short;
++	u64 xsk_bman_starve;          /* Phase 3 */
++	u64 xsk_tx_backpressure;      /* Phase 3 */
++	u64 xsk_dma_map_fail;
++	u64 xsk_align_reject;
++	u64 xsk_headroom_reject;
++	u64 xsk_mtu_reject;
++	u64 xsk_pamu_window_fail;
++
++	/* M3-3 step 3 (patch 0083): per-FD observation that an FD
++	 * arrived on a qband with a bound XSK pool. Bumped from the
++	 * rx_default_dqrr branch-eligibility probe. Currently strictly
++ * observational -- the actual ZC redirect lands in 0084+.
++ */
++u64 xsk_rx_branch;
++
++/* M3-3 step 4 (patch 0084): bumped once per non-empty
++ * xsk_buff_alloc_batch() -> bman_release() round-trip inside
++ * the NAPI-hooked BMan refill callback. Observability for
++ * spec sec 6.1.3 "refill discipline".
++ */
++u64 xsk_bman_refill_batches;
++
++/* M3-3 step 5 (patch 0085): bumped once per non-empty
++ * xsk_tx_peek_release_desc_batch() -> qman_enqueue() round-trip
++ * inside the NAPI-hooked TX ZC submission callback. Pairs with
++ * xsk_tx_backpressure (already exposed since 0079) for spec sec
++ * 6.1.4 "Strict Tx backpressure" observability. Counts FDs
++ * actually submitted to QMan, NOT FDs the XSK ring offered.
++ */
++u64 xsk_tx_zc_submit;
++
++/* M3-3 step 5 (patch 0085): bumped once per XSK-bpid FD claimed
++ * by the flavor module's tx_conf_zc hook in the dpaa_tx_conf()
++ * path. Pairs with xsk_tx_zc_submit; under steady state the two
++ * counters track within the in-flight budget (DPAA1_XSK_TX_MAX_INFLIGHT
++ * = 1024). xsk_tx_zc_submit - xsk_tx_conf_zc == current inflight
++ * across all qbands (summed). Spec sec 6.1.4 round-trip closure.
++ */
++u64 xsk_tx_conf_zc;
++
++/* M3-3 step 7 sub-increment 1 (patch 0093): observational
++ * true-ZC RX eligibility probe. Bumped in rx_default_dqrr()
++ * when an FD's bpid equals priv->xsk_bpid[band] for a band
++ * with a bound XSK pool -- i.e. the FD was DMA'd by FMan into
++ * an XSK-pool BMan chunk rather than a kernel page. Strictly
++ * diagnostic, mirroring xsk_rx_branch (0083): it proves the
++ * FD-recognition arithmetic (fd->bpid vs xsk_bpid[band]) is
++ * correct BEFORE the hardware-risky sub-increment 2 reprograms
++ * the FMan RX port's primary BPID to the XSK pool. With no XSK
++ * pool bound (default flavor) xsk_bpid stays 0 while a live FD
++ * always carries a non-zero kernel BPID, so this never fires
++ * and packet handling is byte-identical to mainline. Spec sec
++ * 6.1.7 true-ZC mechanism 1 + sec 6.1.10.
++ */
++u64 xsk_zc_eligible;
++
++/* M3-3 step 7 sub-increment 2 (patch 0094): true-ZC RX arm
++ * observability -- the read side of mechanism 3 (FMan RX port
++ * BPID reprogram). Bumped once per successful xsk_pool_attach()
++ * when the dedicated XSK BPID (xsk_bpid[band]) differs from the
++ * kernel page-pool BPID the FMan RX port currently DMAs into
++ * (dpaa_bp->bpid) -- i.e. the reprogram that sub-increment 4 will
++ * perform has a distinct, meaningful target. Strictly diagnostic,
++ * mirroring xsk_rx_branch (0083) and xsk_zc_eligible (0093): it
++ * proves the reprogram-target precondition is satisfied BEFORE the
++ * hardware-risky MURAM write (sub-increment 4) touches live FMan.
++ * Unreached on default/vpp (no XDP_ZEROCOPY bind); even under a ZC
++ * consumer FMan keeps DMAing into the kernel page pool, so the RX
++ * datapath is byte-identical to mainline until sub-increment 4.
++ * Spec sec 6.1.7 true-ZC mechanism 3 (read side) + sec 6.1.11.
++ */
++u64 xsk_zc_rx_armed;
++
++/* M3-3 step 7 sub-increment 3 GATE (patch 0095): in-driver
++ * assertion of the XSK FILL-ring single-producer invariant.
++ * Bumped (and the whole refill round dropped) by
++ * af_xdp_pool_napi_refill() when a duplicate DMA cookie is seen
++ * within one xsk_buff_alloc_batch() round -- i.e. the FILL ring
++ * deposited the same UMEM chunk twice (spec sec 6.1.8 root
++ * cause). Strictly diagnostic + crash-defensive: it never fires
++ * under a correct SPSC producer, so the bman_release() path is
++ * byte-identical to 0084 v3 on the shipping copy-mode RX path.
++ * A non-zero value is the audit red-flag that gates true-ZC RX
++ * sub-increment 4 (the FMan-port-BPID MURAM reprogram WRITE +
++ * xsk_buff_recv() recover): a misbehaving FILL producer escalates
++ * from a dropped packet to an FMan DMA overwrite of a live chunk,
++ * so the reprogram must stay disabled until this stays 0 under
++ * load. Unreached on default/vpp (no XDP_ZEROCOPY bind).
++ * Spec sec 6.1.8 item 5 + sec 6.1.12.
++ */
++u64 xsk_fill_guard_block;
++
++/* M3-3 step 7 sub-increment 3 (patch 0096): true-ZC RX Recover
++ * read-side. Bumped in rx_default_dqrr() when an FD is
++ * recognised as XSK-pool-sourced (fd->bpid == xsk_bpid[band],
++ * the 0093 test) AND the band is armed for true-ZC
++ * (xsk_zc_rx_armed, 0094) AND the FILL-ring guard has never
++ * fired (xsk_fill_guard_block == 0, 0095) -- i.e. the Recover
++ * decision would be taken. Strictly diagnostic: the FD still
++ * travels the unchanged mainline skbuf path, so the RX datapath
++ * is byte-identical to mainline. Stays 0 until sub-increment 4
++ * reprograms the FMan RX port's primary BPID (the hardware-risky
++ * MURAM write); once FMan DMAs into XSK chunks this climbs in
++ * lock-step with xsk_zc_eligible, proving the Recover branch is
++ * taken for exactly the recognised FDs before the productive
++ * xsk_buff_recv()/xdp_do_redirect() body is wired. Unreached on
++ * default/vpp (no XDP_ZEROCOPY bind / no reprogram).
++ * Spec sec 6.1.7 true-ZC mechanism 2 (Recover) + sec 6.1.13.
++ */
++u64 xsk_zc_rx_recovered;
++
++/* M3-3 step 7 sub-increment 4a (patch 0103a): Recover sw-ring
++ * reverse-map diagnostic.  Bumped by dpaa_xsk_chunk_lookup() when a
++ * chunk DMA cookie is successfully resolved back to its xdp_buff.
++ * DORMANT: the lookup helper is exercised by a one-shot self-test at
++ * attach time (record N, look the same N back, free), but the RX
++ * hot-path does NOT call it until 0103b.  Increments exactly once
++ * per successful attach (the self-test) -- 0 until the first
++ * XDP_ZEROCOPY bind, then a small fixed number, never growing with
++ * traffic until 0103b.  21st xsk_* line.
++ */
++u64 xsk_zc_recover_lookup;
++
++/* M3-3 step 7 sub-increment 4b (patch 0103b): productive true-ZC RX
++ * redirect success counter.  Bumped by af_xdp_pool_rx_hook() each
++ * time a recognised XSK-pool FD is Recovered to its xdp_buff and
++ * xdp_do_redirect()ed into the XSKMAP (the hook then consumes the
++ * FD and the core RX path never builds an skb for it).  Unlike the
++ * dormant 0096 xsk_zc_rx_recovered (which only OBSERVES that the
++ * Recover decision would be taken while the FD still travels the
++ * skbuf path), this counts ACTUAL zero-copy redirects -- it grows
++ * with traffic once the 0103b reprogram-WRITE points the FMan RX
++ * port at the dedicated XSK BMan pool.  0 on default/vpp (no
++ * XDP_ZEROCOPY bind, no reprogram).  22nd xsk_* line.
++ */
++u64 xsk_zc_rx_redirect;
++
++/* M3-3b (patch 0086): FMan PCD capability bitmask snapshot taken
++ * at probe via dpaa_fman_get_caps(). 0 on mainline ucode 106 ->
++ * all fman_cc_tree_/fman_hm_/fman_pol_ helpers short-circuit
++ * to -ENOTSUPP and bump hw_offload_unavailable. Non-zero only
++ * when ucode 210+ is loaded (or simulated via
++ * dpaa_fman_caps.force=). Spec sec 3.5 capability layer.
++ */
++u32 fman_caps;
++
++/* M3-3b (patch 0086): bumped once per -ENOTSUPP returned by any
++ * HW-offload stub (fman_cc_*, fman_hm_*, fman_pol_*, fman_hc_*).
++ * Surfaces via the dpaa_stats_hwoffload[] ethtool array as
++ * "hw_offload_unavailable". Allows operators to detect "I asked
++ * for HW offload but silicon/ucode doesn't support it" without
++ * scraping dmesg. Spec sec 5.4 observability.
++ */
++u64 hw_offload_unavailable;
++
++/* M3 (Phase 3a): qband -> { FQ base, SWP, CPU, NAPI } resource map.
++	 * Populated by the flavor module's pcd_ops->install. With no flavor
++	 * module loaded the array stays zeroed and the spec's "qmap[]
++	 * empty" branch is taken (single-queue mainline behaviour).
++	 *
++	 * xsk_tx_inflight[] tracks outstanding TX FDs per qband for the
++	 * Phase 3 strict backpressure budget (spec sec 5.4). atomic_inc at
++	 * qman_enqueue, atomic_dec at TxConf, both by the flavor module's
++	 * TX path. Core driver only zero-initialises.
++	 */
++	struct dpaa_qmap_entry qmap[DPAA1_XSK_MAX_QBANDS];
++	atomic_t               xsk_tx_inflight[DPAA1_XSK_MAX_QBANDS];
++#if IS_ENABLED(CONFIG_DPAA_HW_CEETM)
++	/* QMan CEETM HTB-offload state (patch 0112). NULL when no HTB
++	 * offload qdisc is installed; published with smp_store_release()
++	 * before the default channel is built, read with smp_load_acquire()
++	 * on the dpaa_xmit() steering fast path.
++	 */
++	struct dpaa_ceetm *ceetm;
++	bool ceetm_tx_paused;	/* F-330 (A458): block cgscn TX wake during drain */
++	bool ceetm_cgr_congested;	/* F-330 (A458): track CGR state while paused */
++	bool ceetm_wbfs_hash;		/* F-331: opt-in equal-weight WBFS defcls hashing */
++#endif
+ };
+ 
++/**
++ * dpaa_fq_to_qband - map an FQID to its qband index
++ * @priv: per-netdev private data
++ * @fqid: QMan frame queue id (from qm_fd_get_fqid())
++ *
++ * Returns the qband index in [0 .. priv->xsk_max_qbands) for FQIDs
++ * inside the PCD range, or 0 (kernel-domain default) for FQIDs
++ * outside the PCD range. Used by the flavor module's per-FD callback
++ * to look up priv->xsk_pool[qband] under RCU. See spec sec 5.4.
++ */
++static inline u16 dpaa_fq_to_qband(struct dpaa_priv *priv, u32 fqid)
++{
++	/* M3-3 step 3 (patch 0083): real PCD-FQID -> qband mapping using
++	 * the contiguous-banding qmap[].fqid_base populated by dpaa_fq_setup()
++	 * at probe time (patch 0082b). Each band owns DPAA_ETH_PCD_RXQ_NUM /
++	 * priv->xsk_max_qbands contiguous FQIDs starting at qmap[band].fqid_base.
++	 * For LS1046A defaults (DPAA_ETH_PCD_RXQ_NUM=128, xsk_max_qbands=4):
++	 *   band 0 = [base0 .. base0+31]
++	 *   band 1 = [base1 .. base1+31]
++	 *   band 2 = [base2 .. base2+31]
++	 *   band 3 = [base3 .. base3+31]
++	 * FQIDs outside every band's range (kernel-domain default FQs etc.)
++	 * map to band 0 -- the kernel-domain default -- so callers can safely
++	 * use the result as an array index into priv->xsk_pool[].
++	 */
++	unsigned int n = priv->xsk_max_qbands;
++	u32 stride;
++	u16 b;
++
++	if (!n || n > DPAA1_XSK_MAX_QBANDS)
++		return 0;
++	stride = DPAA_ETH_PCD_RXQ_NUM / n;
++	if (!stride)
++		return 0;
++	for (b = 0; b < n; b++) {
++		u32 base = priv->qmap[b].fqid_base;
++
++		if (!base)
++			continue;
++		if (fqid >= base && fqid < base + stride)
++			return b;
++	}
++	return 0;
++}
++
+ /* from dpaa_ethtool.c */
+ extern const struct ethtool_ops dpaa_ethtool_ops;
+ 
++/* 0109: drop all ethtool ntuple classify rules + the grafted CC tree.
++ * Called from dpaa_remove() before the FQs are freed.
++ */
++void dpaa_cls_flush(struct net_device *net_dev);
++
+ /* from dpaa_eth_sysfs.c */
+ void dpaa_eth_sysfs_remove(struct device *dev);
+ void dpaa_eth_sysfs_init(struct device *dev);
+@@ -187,6 +585,12 @@ static inline size_t dpaa_num_txqs_per_tc(void)
+ 	return num_possible_cpus();
+ }
+ 
++/* Shared with dpaa_ceetm.c: software-ERN frame cleanup helpers. */
++void count_ern(struct dpaa_percpu_priv *percpu_priv,
++	       const union qm_mr_entry *msg);
++struct sk_buff *dpaa_cleanup_tx_fd(const struct dpaa_priv *priv,
++				   const struct qm_fd *fd, bool ts);
++
+ /* Total number of Tx queues */
+ static inline size_t dpaa_max_num_txqs(void)
+ {
+diff --git a/drivers/net/ethernet/freescale/dpaa/dpaa_eth_sysfs.c b/drivers/net/ethernet/freescale/dpaa/dpaa_eth_sysfs.c
+index aad470e9c..6c5b24758 100644
+--- a/drivers/net/ethernet/freescale/dpaa/dpaa_eth_sysfs.c
++++ b/drivers/net/ethernet/freescale/dpaa/dpaa_eth_sysfs.c
+@@ -8,6 +8,7 @@
+ #include <linux/io.h>
+ #include <linux/of_net.h>
+ #include "dpaa_eth.h"
++#include "dpaa_ceetm.h"	/* F-331 */
+ #include "mac.h"
+ 
+ static ssize_t dpaa_eth_show_addr(struct device *dev,
+@@ -110,10 +111,111 @@ static ssize_t dpaa_eth_show_bpids(struct device *dev,
+ 	return bytes;
+ }
+ 
++#if IS_ENABLED(CONFIG_DPAA_HW_CEETM)
++static ssize_t dpaa_eth_show_ceetm_wbfs_hash(struct device *dev,
++					     struct device_attribute *attr,
++					     char *buf)
++{
++	return dpaa_ceetm_wbfs_hash_show(to_net_dev(dev), buf);
++}
++
++static ssize_t dpaa_eth_store_ceetm_wbfs_hash(struct device *dev,
++					      struct device_attribute *attr,
++					      const char *buf, size_t count)
++{
++	return dpaa_ceetm_wbfs_hash_store(to_net_dev(dev), buf, count);
++}
++#endif
++
++/* F-353: passive per-cause drop counters, one "name value" line each.
++ * fmbm_* are the raw free-running FMan BMI port registers (RM 5.5.4.5/6:
++ * R/W, never cleared on read, wrap at 0xFFFF_FFFF, count only while
++ * FMBM_RSTC/FMBM_TSTC[EN] is set); rx_err_* and ern_* are u64 sums of the
++ * dpaa per-CPU counters. Reading has no side effect.
++ */
++static ssize_t dpaa_counters_emit(char *buf, ssize_t len, const char *name,
++				  u64 val)
++{
++	return len + sysfs_emit_at(buf, len, "%s %llu\n", name,
++				  (unsigned long long)val);
++}
++
++static ssize_t dpaa_eth_show_counters(struct device *dev,
++				      struct device_attribute *attr, char *buf)
++{
++	struct dpaa_priv *priv = netdev_priv(to_net_dev(dev));
++	struct mac_device *mac_dev = priv->mac_dev;
++	struct fman_port_bmi_stats rx = {}, tx = {};
++	struct dpaa_rx_errors rxe = {};
++	struct dpaa_ern_cnt ern = {};
++	bool have_rx = false, have_tx = false;
++	ssize_t len = 0;
++	int cpu;
++
++	if (mac_dev) {
++		have_rx = !fman_port_get_bmi_stats(mac_dev->port[RX], &rx);
++		have_tx = !fman_port_get_bmi_stats(mac_dev->port[TX], &tx);
++	}
++
++	for_each_possible_cpu(cpu) {
++		const struct dpaa_percpu_priv *pc = per_cpu_ptr(priv->percpu_priv, cpu);
++
++		rxe.dme += pc->rx_errors.dme;
++		rxe.fpe += pc->rx_errors.fpe;
++		rxe.fse += pc->rx_errors.fse;
++		rxe.phe += pc->rx_errors.phe;
++		ern.cg_tdrop += pc->ern_cnt.cg_tdrop;
++		ern.wred += pc->ern_cnt.wred;
++		ern.err_cond += pc->ern_cnt.err_cond;
++		ern.early_window += pc->ern_cnt.early_window;
++		ern.late_window += pc->ern_cnt.late_window;
++		ern.fq_tdrop += pc->ern_cnt.fq_tdrop;
++		ern.fq_retired += pc->ern_cnt.fq_retired;
++		ern.orp_zero += pc->ern_cnt.orp_zero;
++	}
++
++	if (have_rx) {
++		len = dpaa_counters_emit(buf, len, "fmbm_rstc_en", rx.rx_stats_en);
++		len = dpaa_counters_emit(buf, len, "fmbm_rfrc", rx.rx_frames);
++		/* Manual FMBM_RBFC; the kernel register struct calls it fmbm_rfbc. */
++		len = dpaa_counters_emit(buf, len, "fmbm_rbfc", rx.rx_bad);
++		len = dpaa_counters_emit(buf, len, "fmbm_rlfc", rx.rx_large);
++		len = dpaa_counters_emit(buf, len, "fmbm_rffc", rx.rx_filtered);
++		len = dpaa_counters_emit(buf, len, "fmbm_rfdc", rx.rx_discard);
++		len = dpaa_counters_emit(buf, len, "fmbm_rfldec", rx.rx_dma_err);
++		len = dpaa_counters_emit(buf, len, "fmbm_rodc", rx.rx_out_of_buffers);
++	}
++	if (have_tx) {
++		len = dpaa_counters_emit(buf, len, "fmbm_tstc_en", tx.tx_stats_en);
++		len = dpaa_counters_emit(buf, len, "fmbm_tfrc", tx.tx_frames);
++		len = dpaa_counters_emit(buf, len, "fmbm_tfdc", tx.tx_discard);
++		len = dpaa_counters_emit(buf, len, "fmbm_tfledc", tx.tx_len_err);
++		len = dpaa_counters_emit(buf, len, "fmbm_tfufdc", tx.tx_unsupp_fmt);
++	}
++	len = dpaa_counters_emit(buf, len, "rx_err_dme", rxe.dme);
++	len = dpaa_counters_emit(buf, len, "rx_err_fpe", rxe.fpe);
++	len = dpaa_counters_emit(buf, len, "rx_err_fse", rxe.fse);
++	len = dpaa_counters_emit(buf, len, "rx_err_phe", rxe.phe);
++	len = dpaa_counters_emit(buf, len, "ern_cg_tdrop", ern.cg_tdrop);
++	len = dpaa_counters_emit(buf, len, "ern_wred", ern.wred);
++	len = dpaa_counters_emit(buf, len, "ern_err_cond", ern.err_cond);
++	len = dpaa_counters_emit(buf, len, "ern_early_window", ern.early_window);
++	len = dpaa_counters_emit(buf, len, "ern_late_window", ern.late_window);
++	len = dpaa_counters_emit(buf, len, "ern_fq_tdrop", ern.fq_tdrop);
++	len = dpaa_counters_emit(buf, len, "ern_fq_retired", ern.fq_retired);
++	len = dpaa_counters_emit(buf, len, "ern_orp_zero", ern.orp_zero);
++	return len;
++}
++
+ static struct device_attribute dpaa_eth_attrs[] = {
+ 	__ATTR(device_addr, 0444, dpaa_eth_show_addr, NULL),
+ 	__ATTR(fqids, 0444, dpaa_eth_show_fqids, NULL),
+ 	__ATTR(bpids, 0444, dpaa_eth_show_bpids, NULL),
++	__ATTR(dpaa_counters, 0444, dpaa_eth_show_counters, NULL),	/* F-353 */
++#if IS_ENABLED(CONFIG_DPAA_HW_CEETM)
++	__ATTR(ceetm_wbfs_hash, 0644, dpaa_eth_show_ceetm_wbfs_hash,
++	       dpaa_eth_store_ceetm_wbfs_hash),
++#endif
+ };
+ 
+ void dpaa_eth_sysfs_init(struct device *dev)
+diff --git a/drivers/net/ethernet/freescale/dpaa/dpaa_ethtool.c b/drivers/net/ethernet/freescale/dpaa/dpaa_ethtool.c
+index f2c3c5f3b..25218cc39 100644
+--- a/drivers/net/ethernet/freescale/dpaa/dpaa_ethtool.c
++++ b/drivers/net/ethernet/freescale/dpaa/dpaa_ethtool.c
+@@ -11,8 +11,11 @@
+ #include <linux/platform_device.h>
+ #include <linux/net_tstamp.h>
+ #include <linux/fsl/ptp_qoriq.h>
++#include <linux/fsl/fman_pcd.h>
+ 
+ #include "dpaa_eth.h"
++#include "dpaa_fman_caps.h"
++#include "fman.h"
+ #include "mac.h"
+ 
+ static const char dpaa_stats_percpu[][ETH_GSTRING_LEN] = {
+@@ -50,8 +53,65 @@ static char dpaa_stats_global[][ETH_GSTRING_LEN] = {
+ 	"congested (0/1)"
+ };
+ 
+-#define DPAA_STATS_PERCPU_LEN ARRAY_SIZE(dpaa_stats_percpu)
+-#define DPAA_STATS_GLOBAL_LEN ARRAY_SIZE(dpaa_stats_global)
++/* AF_XDP zero-copy counters (Phase 2 + 3). Order MUST match the u64
++ * block at &priv->xsk_pool_attach_ok in struct dpaa_priv (dpaa_eth.h).
++ * Spec: specs/dpaa1-afxdp-modernization-spec.md sec 5.3.
++ */
++static char dpaa_stats_xsk[][ETH_GSTRING_LEN] = {
++	"xsk_pool_attach_ok",
++	"xsk_pool_attach_fail",
++	"xsk_pool_detach_ok",
++	"xsk_pool_detach_timeout",
++	"xsk_bman_seed_short",
++	"xsk_bman_starve",
++	"xsk_tx_backpressure",
++	"xsk_dma_map_fail",
++	"xsk_align_reject",
++	"xsk_headroom_reject",
++	"xsk_mtu_reject",
++	"xsk_pamu_window_fail",
++	"xsk_rx_branch",
++"xsk_bman_refill_batches",
++"xsk_tx_zc_submit",
++"xsk_tx_conf_zc",
++"xsk_zc_eligible",
++"xsk_zc_rx_armed",
++"xsk_fill_guard_block",
++"xsk_zc_rx_recovered",
++"xsk_zc_recover_lookup",
++"xsk_zc_rx_redirect",
++};
++
++/* HW-offload (PCD-cap) counters (M3-3b / patch 0086). Order MUST match
++ * the u64 block at &priv->hw_offload_unavailable in struct dpaa_priv
++ * (dpaa_eth.h). One bumped-on-ENOTSUPP counter today; the productive
++ * implementations of fman_cc_/fman_hm_/fman_pol_/fman_hc_ in
++ * follow-up patches will add per-block success/fail counters keeping
++ * the same contiguous-block-of-u64 layout.
++ * Spec: specs/dpaa1-afxdp-modernization-spec.md sec 3.5 + sec 5.4.
++ */
++static char dpaa_stats_hwoffload[][ETH_GSTRING_LEN] = {
++"hw_offload_unavailable",
++};
++
++/* F-345: FMan BMI per-port hardware RX/TX counters */
++static const char dpaa_stats_bmi[][ETH_GSTRING_LEN] = {
++	"bmi_rx_frames",
++	"bmi_rx_bad",
++	"bmi_rx_large",
++	"bmi_rx_filtered",
++	"bmi_rx_discard",
++	"bmi_rx_dma_err",
++	"bmi_rx_out_of_buffers",
++	"bmi_tx_frames",
++	"bmi_tx_discard",
++};
++
++#define DPAA_STATS_PERCPU_LEN    ARRAY_SIZE(dpaa_stats_percpu)
++#define DPAA_STATS_GLOBAL_LEN    ARRAY_SIZE(dpaa_stats_global)
++#define DPAA_STATS_XSK_LEN       ARRAY_SIZE(dpaa_stats_xsk)
++#define DPAA_STATS_HWOFFLOAD_LEN ARRAY_SIZE(dpaa_stats_hwoffload)
++#define DPAA_STATS_BMI_LEN       ARRAY_SIZE(dpaa_stats_bmi)
+ 
+ static int dpaa_get_link_ksettings(struct net_device *net_dev,
+ 				   struct ethtool_link_ksettings *cmd)
+@@ -117,13 +177,34 @@ static int dpaa_set_pauseparam(struct net_device *net_dev,
+ 	return phylink_ethtool_set_pauseparam(mac_dev->phylink, epause);
+ }
+ 
++static int dpaa_get_eee(struct net_device *net_dev, struct ethtool_keee *eee)
++{
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct mac_device *mac_dev = priv->mac_dev;
++
++	if (!mac_dev || !mac_dev->phylink)
++		return -EOPNOTSUPP;
++	return phylink_ethtool_get_eee(mac_dev->phylink, eee);
++}
++
++static int dpaa_set_eee(struct net_device *net_dev, struct ethtool_keee *eee)
++{
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct mac_device *mac_dev = priv->mac_dev;
++
++	if (!mac_dev || !mac_dev->phylink)
++		return -EOPNOTSUPP;
++	return phylink_ethtool_set_eee(mac_dev->phylink, eee);
++}
++
+ static int dpaa_get_sset_count(struct net_device *net_dev, int type)
+ {
+ 	unsigned int total_stats, num_stats;
+ 
+ 	num_stats   = num_online_cpus() + 1;
+-	total_stats = num_stats * (DPAA_STATS_PERCPU_LEN + 1) +
+-			DPAA_STATS_GLOBAL_LEN;
++total_stats = num_stats * (DPAA_STATS_PERCPU_LEN + 1) +
++DPAA_STATS_GLOBAL_LEN + DPAA_STATS_XSK_LEN +
++DPAA_STATS_HWOFFLOAD_LEN + DPAA_STATS_BMI_LEN;
+ 
+ 	switch (type) {
+ 	case ETH_SS_STATS:
+@@ -226,7 +307,7 @@ static void dpaa_get_ethtool_stats(struct net_device *net_dev,
+ 	cg_num    = 0;
+ 	cg_status = false;
+ 	cg_time   = jiffies_to_msecs(priv->cgr_data.congested_jiffies);
+-	if (qman_query_cgr_congested(&priv->cgr_data.cgr, &cg_status) == 0) {
++	if (qman_query_cgr_congested(&priv->cgr_data.ctx->cgr, &cg_status) == 0) {
+ 		cg_num    = priv->cgr_data.cgr_congested_count;
+ 
+ 		/* reset congestion stats (like QMan API does */
+@@ -238,6 +319,43 @@ static void dpaa_get_ethtool_stats(struct net_device *net_dev,
+ 	data[offset++] = cg_time;
+ 	data[offset++] = cg_num;
+ 	data[offset++] = cg_status;
++
++	/* AF_XDP zero-copy counters - contiguous u64 block in dpaa_priv,
++	 * order matches dpaa_stats_xsk[] above.  Spec sec 5.3.
++	 */
++{
++const u64 *xsk_src = &priv->xsk_pool_attach_ok;
++for (i = 0; i < DPAA_STATS_XSK_LEN; i++)
++data[offset++] = xsk_src[i];
++}
++
++/* HW-offload counters (M3-3b / patch 0086) - contiguous u64
++ * block in dpaa_priv, order matches dpaa_stats_hwoffload[] above.
++ * Spec sec 3.5 + sec 5.4.
++ */
++{
++const u64 *hwoff_src = &priv->hw_offload_unavailable;
++
++for (i = 0; i < DPAA_STATS_HWOFFLOAD_LEN; i++)
++data[offset++] = hwoff_src[i];
++}
++	{
++		struct fman_port_bmi_stats bmi = {};
++
++		if (priv->mac_dev) {
++			fman_port_get_bmi_stats(priv->mac_dev->port[0], &bmi);
++			fman_port_get_bmi_stats(priv->mac_dev->port[1], &bmi);
++		}
++		data[offset++] = bmi.rx_frames;
++		data[offset++] = bmi.rx_bad;
++		data[offset++] = bmi.rx_large;
++		data[offset++] = bmi.rx_filtered;
++		data[offset++] = bmi.rx_discard;
++		data[offset++] = bmi.rx_dma_err;
++		data[offset++] = bmi.rx_out_of_buffers;
++		data[offset++] = bmi.tx_frames;
++		data[offset++] = bmi.tx_discard;
++	}
+ }
+ 
+ static void dpaa_get_strings(struct net_device *net_dev, u32 stringset,
+@@ -261,6 +379,12 @@ static void dpaa_get_strings(struct net_device *net_dev, u32 stringset,
+ 
+ 	for (i = 0; i < DPAA_STATS_GLOBAL_LEN; i++)
+ 		ethtool_puts(&data, dpaa_stats_global[i]);
++for (i = 0; i < DPAA_STATS_XSK_LEN; i++)
++ethtool_puts(&data, dpaa_stats_xsk[i]);
++for (i = 0; i < DPAA_STATS_HWOFFLOAD_LEN; i++)
++ethtool_puts(&data, dpaa_stats_hwoffload[i]);
++	for (i = 0; i < DPAA_STATS_BMI_LEN; i++)
++		ethtool_puts(&data, dpaa_stats_bmi[i]);
+ }
+ 
+ static int dpaa_get_rxfh_fields(struct net_device *dev,
+@@ -508,6 +632,440 @@ static void dpaa_get_eth_mac_stats(struct net_device *net_dev,
+ 		mac_dev->get_eth_mac_stats(mac_dev->fman_mac, s);
+ }
+ 
++/* ------------------------------------------------------------------ *
++ * 0194: ethtool ntuple -> enhanced external-hash bridge (re-architected
++ * from the 0109 CC-tree bridge; the RM-style CC match-table walker does
++ * not exist in the 210.10.1 microcode - decomp/findings.md 2026-09-05).
++ *
++ * Every installed rule becomes an exact-key en_ehash_entry in the
++ * port's own IPv4 ehash table (the same substrate the vendor's
++ * cdx.ko/cmm classifies production traffic through, and ask.ko's flow
++ * acceleration uses): key = PORT_ID(0x00, F-188) | SIP | DIP | PROTO |
++ * SPORT | DPORT (14 bytes, EKFC MSB-first order), record action =
++ * ENQUEUE_PKT to the rule's queue FQID (F-241 rx_fqid). HIT = the
++ * record's FQID; MISS = the port's own default RX FQID (the engaged
++ * scheme's miss leg) - genuine per-flow gating on silicon.
++ *
++ * Semantics and limits (documented, not silent):
++ *  - flow-type tcp4/udp4, EXACT 5-tuple only. The ehash compare is
++ *    full-key equality (keys_equal(ic->key, record+8, ic->ks)) with no
++ *    per-field masks; any non-exact mask fails closed (-EOPNOTSUPP)
++ *    and the kernel keeps enforcing the rule in software.
++ *  - action = RX queue index [0 .. DPAA_ETH_PCD_RXQ_NUM), resolved to
++ *    the Nth FQ_TYPE_RX_PCD frame queue; RX_CLS_FLOW_DISC rejected.
++ *  - at most FMAN_CC_MAX_STATIC_KEYS rules per port; location is the
++ *    insert priority (exact keys collide only on identical tuples, so
++ *    priority degenerates to duplicate-key first-insert-wins).
++ *  - fe_engage is idempotent and shared with ask.ko's arming; an empty
++ *    rule set leaves the armed port miss-falling through to the default
++ *    RX FQ - behaviorally identical to no bridge at all.
++ *
++ * Locking: all rxnfc entry points run under rtnl; cls_rules is only
++ * touched here and in dpaa_cls_flush() (driver remove), so no extra
++ * lock is needed.
++ * ------------------------------------------------------------------ */
++
++#define DPAA_CLS_KEY_MAX FMAN_PCD_FE_ROUTED_KEY_SIZE	/* F-259; L2 ctx 0 */
++
++struct dpaa_cls_rule {
++	struct list_head node;
++	struct ethtool_rx_flow_spec fs;
++	u8 key_size;	/* 0194: the port table's key size (14 or 46) */
++	u8 key[DPAA_CLS_KEY_MAX];
++};
++
++/* Resolve an ethtool action queue index to the Nth RX PCD FQID. */
++static int dpaa_cls_queue_to_fqid(struct dpaa_priv *priv, u64 ring_cookie,
++				  u32 *fqid)
++{
++	struct dpaa_fq *fq;
++	u64 queue;
++	u32 n = 0;
++
++	if (ring_cookie == RX_CLS_FLOW_DISC)
++		return -EOPNOTSUPP;
++	queue = ethtool_get_flow_spec_ring(ring_cookie);
++
++	list_for_each_entry(fq, &priv->dpaa_fq_list, list) {
++		if (fq->fq_type != FQ_TYPE_RX_PCD)
++			continue;
++		if (n == queue) {
++			*fqid = fq->fqid;
++			return 0;
++		}
++		n++;
++	}
++	return -EINVAL;
++}
++
++static struct dpaa_cls_rule *dpaa_cls_find(struct dpaa_priv *priv, u32 loc)
++{
++	struct dpaa_cls_rule *r;
++
++	list_for_each_entry(r, &priv->cls_rules, node)
++		if (r->fs.location == loc)
++			return r;
++	return NULL;
++}
++
++/* Validate one ethtool_rx_flow_spec against the 0194 ehash key shape. */
++static int dpaa_cls_validate(struct dpaa_priv *priv,
++			     const struct ethtool_rx_flow_spec *fs)
++{
++	const struct ethtool_tcpip4_spec *h = &fs->h_u.tcp_ip4_spec;
++	const struct ethtool_tcpip4_spec *m = &fs->m_u.tcp_ip4_spec;
++
++	if (fs->flow_type != TCP_V4_FLOW && fs->flow_type != UDP_V4_FLOW)
++		return -EOPNOTSUPP;
++
++	/* 0194: exact 5-tuple only - the ehash compare is full-key equality
++	 * (no per-field masks). Anything else fails closed to software. */
++	if (!h->ip4src || !h->ip4dst || !h->psrc || !h->pdst)
++		return -EOPNOTSUPP;
++	if (m->ip4src != cpu_to_be32(0xffffffff) ||
++	    m->ip4dst != cpu_to_be32(0xffffffff) ||
++	    m->psrc != cpu_to_be16(0xffff) ||
++	    m->pdst != cpu_to_be16(0xffff))
++		return -EOPNOTSUPP;
++	if (m->tos)
++		return -EINVAL;
++	/*
++	 * F-247 (0196): RX_CLS_FLOW_DISC is a valid drop rule - the record
++	 * uses the EXIT FE terminal and needs no queue FQID. The ring cookie
++	 * check in dpaa_cls_ins handles the queue-vs-drop split below.
++	 */
++
++	if (fs->location >= FMAN_CC_MAX_STATIC_KEYS)
++		return -EINVAL;
++
++	return 0;
++}
++
++/* Build the silicon key for the port table's key size. ks == 14:
++ * PORT_ID|SIP|DIP|PROTO|SPORT|DPORT (F-188). ks == 46: the dual-lane
++ * family format (specs/ask2-ipv6-dual-lane-key-design.md, byte-identical
++ * to ask_fe_build_key_dual()): family(0) at [0], v4 src/dst at [1..8],
++ * zero v6 lanes [9..40], proto [41], sport [42], dport [44]. ethtool
++ * spec fields are network byte order - memcpy verbatim. */
++static int dpaa_cls_build_key(const struct dpaa_cls_rule *r, u8 *key,
++			      u8 key_size)
++{
++	const struct ethtool_tcpip4_spec *h = &r->fs.h_u.tcp_ip4_spec;
++	u8 proto = (r->fs.flow_type == TCP_V4_FLOW) ? 6 : 17;
++
++	if (key_size == 14) {
++		key[0] = 0;
++		memcpy(key + 1, &h->ip4src, 4);
++		memcpy(key + 5, &h->ip4dst, 4);
++		key[9] = proto;
++		memcpy(key + 10, &h->psrc, 2);
++		memcpy(key + 12, &h->pdst, 2);
++	} else if (key_size == DPAA_CLS_KEY_MAX) {
++		memset(key, 0, DPAA_CLS_KEY_MAX);
++		key[0] = 0x40;	/* F-243: silicon v4 family byte (L3 byte 0 & 0xF0) */
++		memcpy(key + 1, &h->ip4src, 4);
++		memcpy(key + 5, &h->ip4dst, 4);
++		key[41] = proto;
++		memcpy(key + 42, &h->psrc, 2);
++		memcpy(key + 44, &h->pdst, 2);
++	} else {
++		return -EOPNOTSUPP;
++	}
++	return 0;
++}
++
++/* Resolve the FMan handle + RX port id (shared by ins/del). */
++static int dpaa_cls_get_fm_port(struct dpaa_priv *priv, struct fman **fm,
++				u8 *port_id)
++{
++	if (!priv->mac_dev)
++		return -ENODEV;
++	*fm = fman_bind(priv->mac_dev->fman_dev);
++	if (!*fm)
++		return -ENODEV;
++	*port_id = fman_port_get_id(priv->mac_dev->port[0]);
++	return 0;
++}
++
++static int dpaa_cls_ins(struct dpaa_priv *priv,
++			const struct ethtool_rx_flow_spec *fs)
++{
++	struct fman_pcd_fe_flow_action action;
++	struct dpaa_cls_rule *r, *pos, *replaced = NULL;
++	bool replaced_removed = false;
++	struct fman *fm;
++	u8 port_id;
++	u32 fqid;
++	int err, key_size;
++
++	err = dpaa_cls_validate(priv, fs);
++	if (err)
++		return err;
++
++	err = dpaa_cls_get_fm_port(priv, &fm, &port_id);
++	if (err)
++		return err;
++
++	if (fs->ring_cookie != RX_CLS_FLOW_DISC) {
++		err = dpaa_cls_queue_to_fqid(priv, fs->ring_cookie, &fqid);
++		if (err)
++			return err;
++	} else {
++		fqid = 0;	/* F-247: the drop record needs no queue */
++	}
++
++	replaced = dpaa_cls_find(priv, fs->location);
++	if (!replaced && priv->cls_rule_cnt >= FMAN_CC_MAX_STATIC_KEYS)
++		return -ENOSPC;
++
++	/* F-321: engage the port's own table before querying its key size. */
++	if (!priv->cls_fe_engaged) {
++		err = fman_pcd_fe_engage(fm, port_id, 0);
++		if (err)
++			return err;
++		priv->cls_fe_engaged = true;
++	}
++
++	/* F-242: record keys must match the port's own ehash-table key size
++	 * (14 single-lane, 46 dual-lane) or the walker never compares them. */
++	err = fman_pcd_fe_ehash_keysize(fm, port_id);
++	if (err < 0)
++		return err;
++	if (err != 14 && err != DPAA_CLS_KEY_MAX)
++		return -EOPNOTSUPP;
++	key_size = err;
++
++	r = kzalloc(sizeof(*r), GFP_KERNEL);
++	if (!r)
++		return -ENOMEM;
++	r->fs = *fs;
++	r->key_size = key_size;
++	err = dpaa_cls_build_key(r, r->key, key_size);
++	if (err) {
++		kfree(r);
++		return err;
++	}
++	/* F-279: one owner per key. F-219 evicts a duplicate on insert, so a
++	 * second location with the same key would alias the first record. */
++	list_for_each_entry(pos, &priv->cls_rules, node) {
++		if (pos != replaced && pos->key_size == key_size &&
++		    !memcmp(pos->key, r->key, key_size)) {
++			kfree(r);
++			return -EEXIST;
++		}
++	}
++
++	memset(&action, 0, sizeof(action));
++	memcpy(action.key, r->key, key_size);
++	action.key_size = key_size;
++	action.table_idx = 0;		/* per-port IPv4 ehash table */
++	action.flags = FMAN_PCD_FE_OWNER_NTUPLE;	/* F-280 */
++	if (fs->ring_cookie == RX_CLS_FLOW_DISC) {
++		action.drop_action = 1;	/* F-247: the EXIT FE terminal */
++	} else {
++		action.rx_fqid = fqid;	/* F-241: plain ENQUEUE_PKT target */
++	}
++
++	/* Replace-in-place: drop the old record first, add the new one, and
++	 * re-add the old on failure so list state matches silicon.
++	 * F-279: -ENOENT means the old record is already gone; any other
++	 * delete error may leave it linked, so fail the insert and keep it. */
++	if (replaced) {
++		err = fman_pcd_fe_flow_del_owner(fm, port_id, replaced->key,
++						 replaced->key_size,
++						 FMAN_PCD_FE_OWNER_NTUPLE);
++		if (err && err != -ENOENT) {
++			kfree(r);
++			return err;
++		}
++		list_del(&replaced->node);
++		priv->cls_rule_cnt--;
++		replaced_removed = true;
++	}
++
++	err = fman_pcd_fe_flow_add(fm, port_id, &action);
++	if (err) {
++		if (replaced_removed) {
++			/* roll the replaced rule back into the list + silicon, with
++			 * ITS OWN queue FQID (not the new rule's) */
++			struct fman_pcd_fe_flow_action ra;
++			u32 rfqid;
++
++			if (!dpaa_cls_queue_to_fqid(priv,
++						    replaced->fs.ring_cookie, &rfqid)) {
++				memset(&ra, 0, sizeof(ra));
++				memcpy(ra.key, replaced->key, replaced->key_size);
++				ra.key_size = replaced->key_size;
++				ra.flags = FMAN_PCD_FE_OWNER_NTUPLE;
++				if (replaced->fs.ring_cookie == RX_CLS_FLOW_DISC)
++					ra.drop_action = 1;
++				else
++					ra.rx_fqid = rfqid;
++				if (fman_pcd_fe_flow_add(fm, port_id, &ra))
++					netif_err(priv, drv, priv->net_dev,
++						  "classify rollback re-add failed\n");
++			}
++			list_for_each_entry(pos, &priv->cls_rules, node)
++				if (pos->fs.location > replaced->fs.location)
++					break;
++			list_add_tail(&replaced->node, &pos->node);
++			priv->cls_rule_cnt++;
++		}
++		kfree(r);
++		return err;
++	}
++
++	if (replaced_removed)
++		kfree(replaced);
++
++	/* Insert sorted by location (= priority, lowest first). */
++	list_for_each_entry(pos, &priv->cls_rules, node)
++		if (pos->fs.location > r->fs.location)
++			break;
++	list_add_tail(&r->node, &pos->node);
++	priv->cls_rule_cnt++;
++
++	return 0;
++}
++
++static int dpaa_cls_del(struct dpaa_priv *priv, u32 loc)
++{
++	struct dpaa_cls_rule *r = dpaa_cls_find(priv, loc);
++	struct fman *fm;
++	u8 port_id;
++	int err;
++
++	if (!r)
++		return -ENOENT;
++
++	err = dpaa_cls_get_fm_port(priv, &fm, &port_id);
++	if (err)
++		return err;
++
++	err = fman_pcd_fe_flow_del_owner(fm, port_id, r->key, r->key_size,
++					 FMAN_PCD_FE_OWNER_NTUPLE);
++	if (err && err != -ENOENT)	/* F-279: -ENOENT = already gone */
++		return err;
++
++	list_del(&r->node);
++	priv->cls_rule_cnt--;
++	kfree(r);
++	return 0;
++}
++
++void dpaa_cls_flush(struct net_device *net_dev)
++{
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct dpaa_cls_rule *r, *tmp;
++
++	struct fman *fm;
++	u8 port_id;
++	int err;
++
++	if (dpaa_cls_get_fm_port(priv, &fm, &port_id) == 0) {
++		list_for_each_entry_safe(r, tmp, &priv->cls_rules, node) {
++			err = fman_pcd_fe_flow_del_owner(fm, port_id, r->key,
++							 r->key_size,
++							 FMAN_PCD_FE_OWNER_NTUPLE);
++			/* F-279: unreachable after probe (unbind suppressed);
++			 * the netdev is going away, so report what stays linked. */
++			if (err && err != -ENOENT)
++				netdev_err(net_dev,
++					   "F-279: ntuple loc %u delete failed (%d) at remove\n",
++					   r->fs.location, err);
++			list_del(&r->node);
++			kfree(r);
++		}
++	} else {
++		list_for_each_entry_safe(r, tmp, &priv->cls_rules, node) {
++			list_del(&r->node);
++			kfree(r);
++		}
++	}
++	priv->cls_rule_cnt = 0;
++	/* 0194: the armed port with an empty table miss-falls through to the
++	 * default RX FQ - behaviorally neutral, so no disengage here. */
++}
++
++static int dpaa_get_rxnfc(struct net_device *net_dev,
++			  struct ethtool_rxnfc *cmd, u32 *rule_locs)
++{
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct dpaa_cls_rule *r;
++	u32 n = 0;
++
++	switch (cmd->cmd) {
++	case ETHTOOL_GRXRINGS:
++		cmd->data = DPAA_ETH_PCD_RXQ_NUM;
++		return 0;
++	case ETHTOOL_GRXCLSRLCNT:
++		cmd->rule_cnt = priv->cls_rule_cnt;
++		cmd->data = FMAN_CC_MAX_STATIC_KEYS;
++		cmd->data |= RX_CLS_LOC_SPECIAL;
++		return 0;
++	case ETHTOOL_GRXCLSRULE:
++		r = dpaa_cls_find(priv, cmd->fs.location);
++		if (!r)
++			return -ENOENT;
++		cmd->fs = r->fs;
++		return 0;
++	case ETHTOOL_GRXCLSRLALL:
++		list_for_each_entry(r, &priv->cls_rules, node) {
++			if (n >= cmd->rule_cnt)
++				return -EMSGSIZE;
++			rule_locs[n++] = r->fs.location;
++		}
++		cmd->rule_cnt = n;
++		cmd->data = FMAN_CC_MAX_STATIC_KEYS;
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static int dpaa_set_rxnfc(struct net_device *net_dev,
++			  struct ethtool_rxnfc *cmd)
++{
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct ethtool_rx_flow_spec fs;
++
++	if (!(dpaa_fman_get_caps() & FMAN_CAP_CC_EXACT_MATCH))
++		return -EOPNOTSUPP;
++
++	switch (cmd->cmd) {
++	case ETHTOOL_SRXCLSRLINS:
++		fs = cmd->fs;
++		/* `ethtool -N` without `loc` passes RX_CLS_LOC_ANY: pick the
++		 * lowest free location.
++		 */
++		if (fs.location & RX_CLS_LOC_SPECIAL) {
++			u32 loc;
++
++			for (loc = 0; loc < FMAN_CC_MAX_STATIC_KEYS; loc++)
++				if (!dpaa_cls_find(priv, loc))
++					break;
++			if (loc == FMAN_CC_MAX_STATIC_KEYS)
++				return -ENOSPC;
++			fs.location = loc;
++		}
++		return dpaa_cls_ins(priv, &fs);
++	case ETHTOOL_SRXCLSRLDEL:
++		return dpaa_cls_del(priv, cmd->fs.location);
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++
++/* F_104: report 4 combined channels (one per qband) for multi-queue XSK */
++static void dpaa_get_channels(struct net_device *dev,
++			      struct ethtool_channels *ch)
++{
++	ch->max_combined	= DPAA1_XSK_MAX_QBANDS;
++	ch->combined_count	= DPAA1_XSK_MAX_QBANDS;
++}
++
++
+ const struct ethtool_ops dpaa_ethtool_ops = {
+ 	.supported_coalesce_params = ETHTOOL_COALESCE_RX_USECS |
+ 				     ETHTOOL_COALESCE_RX_MAX_FRAMES,
+@@ -517,6 +1075,8 @@ const struct ethtool_ops dpaa_ethtool_ops = {
+ 	.nway_reset = dpaa_nway_reset,
+ 	.get_pauseparam = dpaa_get_pauseparam,
+ 	.set_pauseparam = dpaa_set_pauseparam,
++	.get_eee = dpaa_get_eee,
++	.set_eee = dpaa_set_eee,
+ 	.get_link = ethtool_op_get_link,
+ 	.get_sset_count = dpaa_get_sset_count,
+ 	.get_ethtool_stats = dpaa_get_ethtool_stats,
+@@ -524,7 +1084,10 @@ const struct ethtool_ops dpaa_ethtool_ops = {
+ 	.get_link_ksettings = dpaa_get_link_ksettings,
+ 	.set_link_ksettings = dpaa_set_link_ksettings,
+ 	.get_rxfh_fields = dpaa_get_rxfh_fields,
++	.get_channels = dpaa_get_channels,
+ 	.set_rxfh_fields = dpaa_set_rxfh_fields,
++	.get_rxnfc = dpaa_get_rxnfc,
++	.set_rxnfc = dpaa_set_rxnfc,
+ 	.get_ts_info = dpaa_get_ts_info,
+ 	.get_coalesce = dpaa_get_coalesce,
+ 	.set_coalesce = dpaa_set_coalesce,

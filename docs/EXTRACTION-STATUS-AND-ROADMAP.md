@@ -137,7 +137,9 @@ flowchart LR
 
 ### W2 — Add `linux/substrate/7.4/` (VyOS Frontier `trixie`)
 
-- [ ] Generate and verify `linux/substrate/7.4/` against `origin/trixie`'s Linux `7.4.x` kernel (clean `git apply --3way`, `fdo_get_substrate_info()` ABI handshake, `fsl_dpaa_fman.ucode_override`, zero missing symbols for `fdo.ko`).
+- [x] Generated and verified `linux/substrate/7.4/` (`0001`–`0009` + `series` + `README.md`) against pristine `kernel.org` Linux `7.4` (zero-fuzz `git apply`, `fdo_get_substrate_info()` ABI handshake, CCSR/MURAM HAL exports, `fsl_dpaa_fman.ucode_override`, `<linux/hex.h>`, `4034`+`4036` XFRM, `181` 7.x VLAN PCP, `4100` XFRM interface).
+- [x] Merged `trixie` Linux `7.4` compatibility layer (`linux/kmod/include/fdo_neigh_compat.h` + `LINUX_VERSION_CODE`-guarded `dev_fill_forward_path` / `out.ifidx` / `arp_table` / `nd_table` helpers) into single-source `linux/kmod/`.
+- [x] Verified single-source `linux/kmod/fdo.o` compiles with zero warnings and **0 missing symbols** (84/84 imports, 0 `fman_pcd_plcr_*` imports) on **both** pristine Linux `7.4` (`trixie`) and Linux `6.18.68` (`rolling`).
 
 ### W3 — Wire Zero-Disruption Seams into `vyos-ls1046a-build` (Both `rolling` & `trixie`)
 

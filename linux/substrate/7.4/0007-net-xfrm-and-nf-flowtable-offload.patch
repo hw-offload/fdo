@@ -1,0 +1,2573 @@
+diff --git a/include/linux/netdevice.h b/include/linux/netdevice.h
+index 6c0c38d88..f4d28406a 100644
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -898,6 +898,7 @@ enum net_device_path_type {
+ 	DEV_PATH_MTK_WDMA,
+ 	DEV_PATH_TUN,
+ 	DEV_PATH_IEEE80211,
++	DEV_PATH_TUNNEL,
+ };
+ 
+ struct net_device_path {
+@@ -944,6 +945,27 @@ struct net_device_path {
+ 			u8 bss;
+ 			u8 amsdu;
+ 		} mtk_wdma;
++		/* The fixed outer header of a point-to-point IP-in-IP device
++		 * and the MAC of the outer packet's next hop. Reported only
++		 * when ctx->tunnel is set; the walk continues on the device
++		 * the outer route leaves by.
++		 */
++		struct {
++			u8		family;		/* outer: AF_INET or AF_INET6 */
++			u8		ttl;
++			u8		tos;
++			bool		df;
++			u8		h_dest[ETH_ALEN];
++			__be32		flowlabel;
++			union {
++				struct in_addr	src_v4;
++				struct in6_addr	src_v6;
++			};
++			union {
++				struct in_addr	dst_v4;
++				struct in6_addr	dst_v6;
++			};
++		} tunnel;
+ 	};
+ };
+ 
+@@ -967,6 +989,10 @@ struct net_device_path_ctx {
+ 	} vlan[NET_DEVICE_PATH_VLAN_MAX];
+ 
+ 	bool			ieee80211;
++	/* The caller can describe a DEV_PATH_TUNNEL hop. For any other caller
++	 * the path ends at the tunnel device, which adds the outer header.
++	 */
++	bool			tunnel;
+ };
+ 
+ enum tc_setup_type {
+@@ -1071,6 +1097,11 @@ struct xfrmdev_ops {
+ 	int	(*xdo_dev_policy_add) (struct xfrm_policy *x, struct netlink_ext_ack *extack);
+ 	void	(*xdo_dev_policy_delete) (struct xfrm_policy *x);
+ 	void	(*xdo_dev_policy_free) (struct xfrm_policy *x);
++	/* Packet offload with XFRM_DEV_OFFLOAD_FLAG_CPU: in place of the type's
++	 * functions, with the same contract.
++	 */
++	int	(*xdo_dev_packet_output)(struct xfrm_state *x, struct sk_buff *skb);
++	int	(*xdo_dev_packet_input)(struct xfrm_state *x, struct sk_buff *skb);
+ };
+ #endif
+ 
+diff --git a/include/net/ip_tunnels.h b/include/net/ip_tunnels.h
+index 5cccf4c0e..9abc8e96d 100644
+--- a/include/net/ip_tunnels.h
++++ b/include/net/ip_tunnels.h
+@@ -358,6 +358,32 @@ static inline __be32 tunnel_id_to_key32(__be64 tun_id)
+ 
+ #ifdef CONFIG_INET
+ 
++/* MAC of the next hop of a tunnel's outer route. An unresolved neighbour is
++ * asked for and reported as -EAGAIN, so that the caller retries.
++ */
++static inline int ip_tunnel_path_neigh(const struct dst_entry *dst,
++				       const void *daddr, u8 *ha)
++{
++	struct neighbour *n = dst_neigh_lookup(dst, daddr);
++	int ret = 0;
++
++	if (IS_ERR_OR_NULL(n))
++		return -EAGAIN;
++
++	read_lock_bh(&n->lock);
++	if (n->nud_state & NUD_VALID)
++		memcpy(ha, n->ha, ETH_ALEN);
++	else
++		ret = -EAGAIN;
++	read_unlock_bh(&n->lock);
++
++	if (ret)
++		neigh_event_send(n, NULL);
++	neigh_release(n);
++
++	return ret;
++}
++
+ static inline void ip_tunnel_init_flow(struct flowi4 *fl4,
+ 				       int proto,
+ 				       __be32 daddr, __be32 saddr,
+diff --git a/include/net/netfilter/nf_flow_table.h b/include/net/netfilter/nf_flow_table.h
+index 5b22d31cb..61436c885 100644
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -4,12 +4,14 @@
+ #include <linux/in.h>
+ #include <linux/in6.h>
+ #include <linux/netdevice.h>
++#include <linux/version.h>
+ #include <linux/rhashtable-types.h>
+ #include <linux/rcupdate.h>
+ #include <linux/netfilter.h>
+ #include <linux/netfilter/nf_conntrack_tuple_common.h>
+ #include <net/flow_offload.h>
+ #include <net/dst.h>
++#include <net/inet_dscp.h>
+ #include <linux/if_pppox.h>
+ #include <linux/ppp_defs.h>
+ 
+@@ -44,9 +46,13 @@ struct nf_flow_match {
+ 	struct nf_flow_key	mask;
+ };
+ 
++struct nf_flow_rule_tunnel;
++
+ struct nf_flow_rule {
+ 	struct nf_flow_match	match;
+ 	struct flow_rule	*rule;
++	/* The IP-in-IP hop the rule transmits through, or NULL. */
++	struct nf_flow_rule_tunnel *tunnel;
+ };
+ 
+ struct nf_flowtable_type {
+@@ -158,6 +164,8 @@ struct flow_offload_tuple {
+ 	u16				mtu;
+ 	u32				dst_cookie;
+ 	struct dst_entry		*dst_cache;
++	/* IPv4 route generation at which dst_cache was last confirmed. */
++	int				dst_gen_ok;
+ 
+ 	union {
+ 		struct {
+@@ -174,6 +182,27 @@ struct flow_offload_tuple {
+ 	};
+ };
+ 
++bool nf_flow_snat_policy_free(struct net *net, const struct nf_conn *ct,
++			      enum ip_conntrack_dir dir, struct dst_entry *dst,
++			      u32 mark, u8 family);
++bool nf_flow_dst_revalidate(struct flow_offload_tuple *tuple,
++			    struct dst_entry *dst);
++
++#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 4, 0)
++static inline bool nf_flow_dst_check(struct flow_offload_tuple *tuple)
++{
++	struct dst_entry *dst = READ_ONCE(tuple->dst_cache);
++
++	if (!dst)
++		return true;
++
++	if (dst_check(dst, tuple->dst_cookie))
++		return true;
++
++	return nf_flow_dst_revalidate(tuple, dst);
++}
++#endif
++
+ struct flow_offload_tuple_rhash {
+ 	struct rhash_head		node;
+ 	struct flow_offload_tuple	tuple;
+@@ -190,6 +219,7 @@ enum nf_flow_flags {
+ 	NF_FLOW_HW_DEAD,
+ 	NF_FLOW_HW_BIDIRECTIONAL,
+ 	NF_FLOW_HW_ESTABLISHED,
++	NF_FLOW_HW_DEL_WARNED,
+ };
+ 
+ enum flow_offload_type {
+@@ -203,6 +233,9 @@ struct flow_offload {
+ 	unsigned long				flags;
+ 	u16					type;
+ 	u32					timeout;
++	/* Routing keys of the creating packet, for route revalidation. */
++	u32					route_mark;
++	dscp_t					route_dscp;
+ 	struct rcu_head				rcu_head;
+ };
+ 
+@@ -313,10 +346,15 @@ void flow_offload_refresh(struct nf_flowtable *flow_table,
+ 
+ static inline bool nf_flow_dst_check(struct flow_offload_tuple *tuple)
+ {
+-	if (!tuple->dst_cache)
++	struct dst_entry *dst = READ_ONCE(tuple->dst_cache);
++
++	if (!dst)
++		return true;
++
++	if (dst_check(dst, tuple->dst_cookie))
+ 		return true;
+ 
+-	return dst_check(tuple->dst_cache, tuple->dst_cookie);
++	return nf_flow_dst_revalidate(tuple, dst);
+ }
+ 
+ struct flow_offload_tuple_rhash *flow_offload_lookup(struct nf_flowtable *flow_table,
+@@ -325,6 +363,16 @@ void nf_flow_table_gc_run(struct nf_flowtable *flow_table);
+ void nf_flow_table_gc_cleanup(struct nf_flowtable *flowtable,
+ 			      struct net_device *dev);
+ void nf_flow_table_cleanup(struct net_device *dev);
++bool nf_flow_admission_fenced(void);
++void nf_flow_table_fence_begin(void);
++void nf_flow_table_fence_end(void);
++int nf_flow_table_revoke_match(struct net *net,
++			       bool (*match)(const struct flow_offload *flow,
++					     void *data),
++			       void *data, bool wait_hw,
++			       unsigned int *unresolved_out);
++int nf_flow_table_revoke_all(struct net *net, bool wait_hw,
++			     unsigned int *unresolved_out);
+ 
+ int nf_flow_table_init(struct nf_flowtable *flow_table);
+ void nf_flow_table_free(struct nf_flowtable *flow_table);
+@@ -375,6 +423,7 @@ void nf_flow_offload_stats(struct nf_flowtable *flowtable,
+ 			   struct flow_offload *flow);
+ 
+ void nf_flow_table_offload_flush(struct nf_flowtable *flowtable);
++void nf_flow_table_offload_flush_del(struct nf_flowtable *flowtable);
+ void nf_flow_table_offload_flush_cleanup(struct nf_flowtable *flowtable);
+ 
+ int nf_flow_table_offload_setup(struct nf_flowtable *flowtable,
+diff --git a/include/net/xfrm.h b/include/net/xfrm.h
+index 47aae21ea..019352917 100644
+--- a/include/net/xfrm.h
++++ b/include/net/xfrm.h
+@@ -151,6 +151,13 @@ enum {
+ 
+ enum {
+ 	XFRM_DEV_OFFLOAD_FLAG_ACQ = 1,
++	/* Set by a driver whose device does the crypto, the sequence numbers
++	 * and the replay window, and nothing else. Packets that reach a CPU
++	 * take the normal XFRM path around it, and XFRM checks the policies.
++	 * Never cleared, unlike the type and the device: software crypto would
++	 * repeat sequence numbers that the device has used.
++	 */
++	XFRM_DEV_OFFLOAD_FLAG_CPU = 2,
+ };
+ 
+ struct xfrm_dev_offload {
+@@ -176,6 +183,13 @@ struct xfrm_dev_offload {
+ 	u8			flags : 2;
+ };
+ 
++/* Packet offload that takes packets out of the XFRM path */
++static inline bool xfrm_dev_offload_bypass(const struct xfrm_dev_offload *xso)
++{
++	return xso->type == XFRM_DEV_OFFLOAD_PACKET &&
++	       !(xso->flags & XFRM_DEV_OFFLOAD_FLAG_CPU);
++}
++
+ struct xfrm_mode {
+ 	u8 encap;
+ 	u8 family;
+@@ -2162,9 +2176,26 @@ int xfrm_dev_policy_add(struct net *net, struct xfrm_policy *xp,
+ 			struct xfrm_user_offload *xuo, u8 dir,
+ 			struct netlink_ext_ack *extack);
+ bool xfrm_dev_offload_ok(struct sk_buff *skb, struct xfrm_state *x);
++int xfrm_dev_packet_output(struct xfrm_state *x, struct sk_buff *skb);
++int xfrm_dev_packet_input(struct xfrm_state *x, struct sk_buff *skb);
+ void xfrm_dev_state_delete(struct xfrm_state *x);
+ void xfrm_dev_state_free(struct xfrm_state *x);
+ 
++enum xfrm_ft_fwd_result {
++	XFRM_FT_FWD_NONE = 0,
++	XFRM_FT_FWD_ALLOW_SA,
++	XFRM_FT_FWD_DENY,
++};
++
++enum xfrm_ft_fwd_result xfrm_flowtable_fwd_check(struct net *net,
++						 const struct flowi *fl,
++						 u16 family,
++						 struct xfrm_state *x);
++u64 xfrm_fwd_policy_epoch(void);
++void xfrm_fwd_policy_changed(void);
++void xfrm_fwd_policy_notify_register(void (*cb)(void));
++void xfrm_fwd_policy_notify_unregister(void (*cb)(void));
++
+ static inline void xfrm_dev_state_advance_esn(struct xfrm_state *x)
+ {
+ 	struct xfrm_dev_offload *xso = &x->xso;
+@@ -2262,6 +2293,20 @@ static inline bool xfrm_dev_offload_ok(struct sk_buff *skb, struct xfrm_state *x
+ 	return false;
+ }
+ 
++static inline int xfrm_dev_packet_output(struct xfrm_state *x, struct sk_buff *skb)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int xfrm_dev_packet_input(struct xfrm_state *x, struct sk_buff *skb)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline void xfrm_fwd_policy_changed(void)
++{
++}
++
+ static inline void xfrm_dev_state_advance_esn(struct xfrm_state *x)
+ {
+ }
+diff --git a/net/core/dev.c b/net/core/dev.c
+index fc8b79d60..7a499667c 100644
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -90,6 +90,9 @@
+ #include <linux/interrupt.h>
+ #include <linux/if_ether.h>
+ #include <linux/netdevice.h>
++#if IS_BUILTIN(CONFIG_FSL_DPAA_ETH)
++#include <linux/fsl/dpaa_flow_offload.h>
++#endif
+ #include <linux/etherdevice.h>
+ #include <linux/ethtool.h>
+ #include <linux/ethtool_netlink.h>
+@@ -12252,6 +12255,10 @@ struct rtnl_link_stats64 *dev_get_stats(struct net_device *dev,
+ 			storage->rx_otherhost_dropped += READ_ONCE(core_stats->rx_otherhost_dropped);
+ 		}
+ 	}
++#if IS_BUILTIN(CONFIG_FSL_DPAA_ETH)
++	/* F-348: fold FDO hardware-offloaded stats into logical interfaces */
++	dpaa_accumulate_offload_stats(dev, storage);
++#endif
+ 	return storage;
+ }
+ EXPORT_SYMBOL(dev_get_stats);
+diff --git a/net/ipv6/ip6_tunnel.c b/net/ipv6/ip6_tunnel.c
+index 64a184bca..f997a177e 100644
+--- a/net/ipv6/ip6_tunnel.c
++++ b/net/ipv6/ip6_tunnel.c
+@@ -1836,6 +1836,74 @@ int ip6_tnl_encap_setup(struct ip6_tnl *t,
+ }
+ EXPORT_SYMBOL_GPL(ip6_tnl_encap_setup);
+ 
++/* The outer IPv6 header that ip6_tnl_xmit() builds for an IPv4 packet, and where
++ * the result leaves. As for sit, only a header that is the same for every packet
++ * qualifies: nothing inherited, no encapsulation limit option, no FOU/GUE, no
++ * external metadata and no mark. Called under rcu_read_lock().
++ */
++static int ip6_tnl_fill_tunnel_path(struct net_device_path_ctx *ctx,
++				    struct net_device_path *path)
++{
++	const struct net_device *dev = ctx->dev;
++	struct ip6_tnl *t = netdev_priv(dev);
++	const struct __ip6_tnl_parm *p = &t->parms;
++	const struct rt6_info *rt;
++	struct net_device *lower;
++	struct dst_entry *dst;
++	struct flowi6 fl6;
++	int ret;
++
++	if ((p->proto && p->proto != IPPROTO_IPIP) || p->collect_md ||
++	    ipv6_addr_any(&p->laddr) || ipv6_addr_any(&p->raddr) ||
++	    !p->hop_limit || p->fwmark || !(p->flags & IP6_TNL_F_CAP_XMIT) ||
++	    !(p->flags & IP6_TNL_F_IGN_ENCAP_LIMIT) ||
++	    (p->flags & (IP6_TNL_F_USE_ORIG_TCLASS |
++			 IP6_TNL_F_USE_ORIG_FLOWLABEL |
++			 IP6_TNL_F_USE_ORIG_FWMARK)) ||
++	    t->encap.type != TUNNEL_ENCAP_NONE || !net_eq(t->net, dev_net(dev)))
++		return -EOPNOTSUPP;
++
++	memcpy(&fl6, &t->fl.u.ip6, sizeof(fl6));
++	fl6.flowi6_proto = IPPROTO_IPIP;
++	fl6.flowi6_uid = sock_net_uid(t->net, NULL);
++
++	dst = ip6_route_output(t->net, NULL, &fl6);
++	if (dst->error) {
++		dst_release(dst);
++		return -EAGAIN;
++	}
++	dst = xfrm_lookup(t->net, dst, flowi6_to_flowi(&fl6), NULL, 0);
++	if (IS_ERR(dst))
++		return -EAGAIN;
++
++	ret = -EOPNOTSUPP;
++	if (dst_xfrm(dst) || dst->lwtstate)
++		goto out;
++	rt = dst_rt6_info(dst);
++	lower = dst_dev_rcu(dst);
++	if (lower == dev ||
++	    (rt->rt6i_flags & (RTF_LOCAL | RTF_ANYCAST | RTF_REJECT)))
++		goto out;
++
++	ret = ip_tunnel_path_neigh(dst, &fl6.daddr, path->tunnel.h_dest);
++	if (ret)
++		goto out;
++
++	path->type = DEV_PATH_TUNNEL;
++	path->dev = dev;
++	path->tunnel.family = AF_INET6;
++	path->tunnel.ttl = p->hop_limit;
++	path->tunnel.tos = ip6_tclass(p->flowinfo);
++	path->tunnel.flowlabel = p->flowinfo & IPV6_FLOWLABEL_MASK;
++	path->tunnel.src_v6 = p->laddr;
++	path->tunnel.dst_v6 = p->raddr;
++	ether_addr_copy(ctx->daddr, path->tunnel.h_dest);
++	ctx->dev = lower;
++out:
++	dst_release(dst);
++	return ret;
++}
++
+ static int ip6_tnl_fill_forward_path(struct net_device_path_ctx *ctx,
+ 				     struct net_device_path *path)
+ {
+@@ -1844,6 +1912,20 @@ static int ip6_tnl_fill_forward_path(struct net_device_path_ctx *ctx,
+ 	struct flowi6 fl6;
+ 	int err;
+ 
++	if (ctx->tunnel)
++		return ip6_tnl_fill_tunnel_path(ctx, path);
++
++	/* An IPv4 packet has no DEV_PATH_TUN form here. End the path at this
++	 * device, whose transmit path adds the outer header, rather than
++	 * refuse the flow.
++	 */
++	if (ctx->ether_type == cpu_to_be16(ETH_P_IP) && !t->parms.collect_md) {
++		path->type = DEV_PATH_ETHERNET;
++		path->dev = ctx->dev;
++		ctx->dev = NULL;
++		return 0;
++	}
++
+ 	if (ctx->ether_type != cpu_to_be16(ETH_P_IPV6))
+ 		return -EOPNOTSUPP;
+ 
+diff --git a/net/ipv6/sit.c b/net/ipv6/sit.c
+index a7ec80021..3181d8ecc 100644
+--- a/net/ipv6/sit.c
++++ b/net/ipv6/sit.c
+@@ -26,6 +26,7 @@
+ #include <linux/in6.h>
+ #include <linux/netdevice.h>
+ #include <linux/if_arp.h>
++#include <linux/etherdevice.h>
+ #include <linux/icmp.h>
+ #include <linux/slab.h>
+ #include <linux/uaccess.h>
+@@ -1526,6 +1527,72 @@ static int ipip6_get_iflink(const struct net_device *dev)
+ 	return link;
+ }
+ 
++/* The outer IPv4 header that ipip6_tunnel_xmit() builds for an IPv6 packet, and
++ * where the result leaves, for a caller that can describe it. Only a header that
++ * is the same for every packet qualifies: no 6rd, ISATAP or NBMA destination, no
++ * inherited TTL or TOS, no FOU/GUE and no mark, which could select a route the
++ * caller cannot follow. Called under rcu_read_lock().
++ */
++static int ipip6_fill_forward_path(struct net_device_path_ctx *ctx,
++				   struct net_device_path *path)
++{
++	const struct net_device *dev = ctx->dev;
++	struct ip_tunnel *t = netdev_priv(dev);
++	const struct ip_tunnel_parm_kern *parms;
++	const struct iphdr *tiph;
++	struct net_device *lower;
++	struct flowi4 fl4;
++	struct rtable *rt;
++	int ret;
++
++	if (!ctx->tunnel) {
++		path->type = DEV_PATH_ETHERNET;
++		path->dev = dev;
++		ctx->dev = NULL;
++		return 0;
++	}
++
++	parms = rcu_dereference(t->sit_parms);
++	tiph = &parms->iph;
++
++	if (!tiph->daddr || !tiph->saddr || !tiph->ttl || tiph->tos == 1 ||
++	    (tiph->protocol && tiph->protocol != IPPROTO_IPV6) ||
++	    (dev->priv_flags & IFF_ISATAP) || READ_ONCE(t->fwmark) ||
++	    t->encap.type != TUNNEL_ENCAP_NONE || !net_eq(t->net, dev_net(dev)))
++		return -EOPNOTSUPP;
++
++	flowi4_init_output(&fl4, parms->link, 0, tiph->tos & INET_DSCP_MASK,
++			   RT_SCOPE_UNIVERSE, IPPROTO_IPV6, 0, tiph->daddr,
++			   tiph->saddr, 0, 0, sock_net_uid(t->net, NULL));
++	rt = ip_route_output_flow(t->net, &fl4, NULL);
++	if (IS_ERR(rt))
++		return -EAGAIN;
++
++	ret = -EOPNOTSUPP;
++	lower = dst_dev_rcu(&rt->dst);
++	if (rt->rt_type != RTN_UNICAST || rt->rt_gw_family == AF_INET6 ||
++	    dst_xfrm(&rt->dst) || rt->dst.lwtstate || lower == dev)
++		goto out;
++
++	ret = ip_tunnel_path_neigh(&rt->dst, &fl4.daddr, path->tunnel.h_dest);
++	if (ret)
++		goto out;
++
++	path->type = DEV_PATH_TUNNEL;
++	path->dev = dev;
++	path->tunnel.family = AF_INET;
++	path->tunnel.ttl = tiph->ttl;
++	path->tunnel.tos = tiph->tos;
++	path->tunnel.df = !!(tiph->frag_off & htons(IP_DF));
++	path->tunnel.src_v4.s_addr = tiph->saddr;
++	path->tunnel.dst_v4.s_addr = tiph->daddr;
++	ether_addr_copy(ctx->daddr, path->tunnel.h_dest);
++	ctx->dev = lower;
++out:
++	ip_rt_put(rt);
++	return ret;
++}
++
+ static const struct net_device_ops ipip6_netdev_ops = {
+ 	.ndo_init	= ipip6_tunnel_init,
+ 	.ndo_uninit	= ipip6_tunnel_uninit,
+@@ -1533,6 +1600,7 @@ static const struct net_device_ops ipip6_netdev_ops = {
+ 	.ndo_siocdevprivate = ipip6_tunnel_siocdevprivate,
+ 	.ndo_get_iflink = ipip6_get_iflink,
+ 	.ndo_tunnel_ctl = ipip6_tunnel_ctl,
++	.ndo_fill_forward_path = ipip6_fill_forward_path,
+ };
+ 
+ static void ipip6_dev_free(struct net_device *dev)
+diff --git a/net/netfilter/nf_flow_table_core.c b/net/netfilter/nf_flow_table_core.c
+index 2aa2647ed..8146a4d71 100644
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -7,6 +7,10 @@
+ #include <linux/netdevice.h>
+ #include <net/ip.h>
+ #include <net/ip6_route.h>
++#include <net/xfrm.h>
++#include <net/fib_rules.h>
++#include <net/l3mdev.h>
++#include <linux/inetdevice.h>
+ #include <net/netfilter/nf_tables.h>
+ #include <net/netfilter/nf_flow_table.h>
+ #include <net/netfilter/nf_conntrack.h>
+@@ -17,6 +21,7 @@
+ static DEFINE_MUTEX(flowtable_lock);
+ static LIST_HEAD(flowtables);
+ static __read_mostly struct kmem_cache *flow_offload_cachep;
++static atomic_t nf_flow_admission_fence = ATOMIC_INIT(0);
+ 
+ static void
+ flow_offload_fill_dir(struct flow_offload *flow,
+@@ -105,6 +110,8 @@ static int flow_offload_fill_route(struct flow_offload *flow,
+ 	switch (flow_tuple->l3proto) {
+ 	case NFPROTO_IPV4:
+ 		flow_tuple->mtu = ip_dst_mtu_maybe_forward(dst, true);
++		if (dst)
++			flow_tuple->dst_gen_ok = dst_rtable(dst)->rt_genid;
+ 		break;
+ 	case NFPROTO_IPV6:
+ 		flow_tuple->mtu = ip6_dst_mtu_maybe_forward(dst, true);
+@@ -127,13 +134,11 @@ static int flow_offload_fill_route(struct flow_offload *flow,
+ 
+ 	switch (route->tuple[dir].xmit_type) {
+ 	case FLOW_OFFLOAD_XMIT_DIRECT:
+-		if (route->tuple[!dir].in.num_tuns) {
+-			flow_tuple->dst_cache = dst;
+-			flow_tuple->dst_cookie =
+-				flow_offload_dst_cookie(flow_tuple);
+-		} else {
+-			dst_release(dst);
+-		}
++		/* Keep the route for every direct flow so dst revocation can
++		 * tear down offloaded flows when the route goes stale.
++		 */
++		flow_tuple->dst_cache = dst;
++		flow_tuple->dst_cookie = dst ? flow_offload_dst_cookie(flow_tuple) : 0;
+ 		memcpy(flow_tuple->out.h_dest, route->tuple[dir].out.h_dest,
+ 		       ETH_ALEN);
+ 		memcpy(flow_tuple->out.h_source, route->tuple[dir].out.h_source,
+@@ -147,6 +152,7 @@ static int flow_offload_fill_route(struct flow_offload *flow,
+ 		flow_tuple->dst_cookie = flow_offload_dst_cookie(flow_tuple);
+ 		break;
+ 	default:
++		dst_release(dst);
+ 		WARN_ON_ONCE(1);
+ 		break;
+ 	}
+@@ -158,7 +164,10 @@ static int flow_offload_fill_route(struct flow_offload *flow,
+ static void nft_flow_dst_release(struct flow_offload *flow,
+ 				 enum flow_offload_tuple_dir dir)
+ {
+-	dst_release(flow->tuplehash[dir].tuple.dst_cache);
++	struct dst_entry *dst;
++
++	dst = xchg(&flow->tuplehash[dir].tuple.dst_cache, NULL);
++	dst_release(dst);
+ }
+ 
+ void flow_offload_route_init(struct flow_offload *flow,
+@@ -262,19 +271,14 @@ static void flow_offload_free_rcu(struct rcu_head *rcu_head)
+ {
+ 	struct flow_offload *flow = container_of(rcu_head, struct flow_offload, rcu_head);
+ 
++	if (flow->type == NF_FLOW_OFFLOAD_ROUTE)
++		flow_offload_route_release(flow);
+ 	nf_ct_put(flow->ct);
+ 	kfree(flow);
+ }
+ 
+ void flow_offload_free(struct flow_offload *flow)
+ {
+-	switch (flow->type) {
+-	case NF_FLOW_OFFLOAD_ROUTE:
+-		flow_offload_route_release(flow);
+-		break;
+-	default:
+-		break;
+-	}
+ 	call_rcu(&flow->rcu_head, flow_offload_free_rcu);
+ }
+ EXPORT_SYMBOL_GPL(flow_offload_free);
+@@ -336,6 +340,9 @@ int flow_offload_add(struct nf_flowtable *flow_table, struct flow_offload *flow)
+ {
+ 	int err;
+ 
++	if (unlikely(nf_flow_admission_fenced()))
++		return -EBUSY;
++
+ 	flow->timeout = nf_flowtable_time_stamp + flow_offload_get_timeout(flow);
+ 
+ 	err = rhashtable_insert_fast(&flow_table->rhashtable,
+@@ -376,7 +383,10 @@ void flow_offload_refresh(struct nf_flowtable *flow_table,
+ 		return;
+ 
+ 	if (likely(!nf_flowtable_hw_offload(flow_table)) ||
+-	    test_bit(NF_FLOW_CLOSING, &flow->flags))
++	    test_bit(NF_FLOW_CLOSING, &flow->flags) ||
++	    test_bit(NF_FLOW_TEARDOWN, &flow->flags) ||
++	    test_bit(NF_FLOW_HW_DYING, &flow->flags) ||
++	    nf_flow_admission_fenced())
+ 		return;
+ 
+ 	if (test_bit(NF_FLOW_HW, &flow->flags))
+@@ -387,9 +397,10 @@ EXPORT_SYMBOL_GPL(flow_offload_refresh);
+ static void flow_offload_del(struct nf_flowtable *flow_table,
+ 			     struct flow_offload *flow)
+ {
+-	rhashtable_remove_fast(&flow_table->rhashtable,
+-			       &flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].node,
+-			       nf_flow_offload_rhash_params);
++	if (rhashtable_remove_fast(&flow_table->rhashtable,
++				   &flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].node,
++				   nf_flow_offload_rhash_params))
++		return;
+ 	rhashtable_remove_fast(&flow_table->rhashtable,
+ 			       &flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].node,
+ 			       nf_flow_offload_rhash_params);
+@@ -429,19 +440,40 @@ flow_offload_lookup(struct nf_flowtable *flow_table,
+ }
+ EXPORT_SYMBOL_GPL(flow_offload_lookup);
+ 
+-static int
+-nf_flow_table_iterate(struct nf_flowtable *flow_table,
+-		      void (*iter)(struct nf_flowtable *flowtable,
+-				   struct flow_offload *flow, void *data),
+-		      void *data)
++/* Flows a walk handles with softirqs held off. */
++#define NF_FLOW_TABLE_WALK_BATCH	64
++
++/* A walk is one RCU read-side section, which a kernel without preemptible RCU
++ * cannot preempt: it keeps its CPU, and holds up every grace period, until it
++ * is through the table. Softirqs raised meanwhile ran inside it, at each
++ * interrupt's exit and at every TCP flow retired (flow_offload_fixup_tcp()
++ * takes the conntrack lock with softirqs disabled), so under a receive load
++ * the CPU could not keep up with, a change that retired thousands of flows
++ * held the CPU for seconds. Softirqs are held off across a batch of flows
++ * instead and run between batches; the callbacks already run under RCU, and
++ * the packet path calls the same helpers with softirqs disabled.
++ *
++ * @resched also lets the walk sleep between batches. It stops before an
++ * original direction it has not handled, finds it again on waking and
++ * resumes there; an entry removed meanwhile only makes the walk skip flows,
++ * which the next GC pass sees. Only the GC and the table's release use it;
++ * the release and a revoke that removes flows both cancel the GC first.
++ * Based on we-are-mono/ASK patch 186 (A448).
++ */
++static int nf_flow_table_walk(struct nf_flowtable *flow_table,
++			      void (*iter)(struct nf_flowtable *flowtable,
++					   struct flow_offload *flow, void *data),
++			      void *data, bool resched)
+ {
+ 	struct flow_offload_tuple_rhash *tuplehash;
+ 	struct rhashtable_iter hti;
+ 	struct flow_offload *flow;
++	unsigned int batch = 0;
+ 	int err = 0;
+ 
+ 	rhashtable_walk_enter(&flow_table->rhashtable, &hti);
+ 	rhashtable_walk_start(&hti);
++	local_bh_disable();
+ 
+ 	while ((tuplehash = rhashtable_walk_next(&hti))) {
+ 		if (IS_ERR(tuplehash)) {
+@@ -454,16 +486,42 @@ nf_flow_table_iterate(struct nf_flowtable *flow_table,
+ 		if (tuplehash->tuple.dir)
+ 			continue;
+ 
++		if (++batch == NF_FLOW_TABLE_WALK_BATCH) {
++			batch = 0;
++			local_bh_enable();
++			if (resched && need_resched()) {
++				rhashtable_walk_stop(&hti);
++				cond_resched();
++				rhashtable_walk_start(&hti);
++				tuplehash = rhashtable_walk_peek(&hti);
++			}
++			local_bh_disable();
++			if (!tuplehash)
++				break;
++			if (IS_ERR(tuplehash) || tuplehash->tuple.dir)
++				continue;
++		}
++
+ 		flow = container_of(tuplehash, struct flow_offload, tuplehash[0]);
+ 
+ 		iter(flow_table, flow, data);
+ 	}
++	local_bh_enable();
+ 	rhashtable_walk_stop(&hti);
+ 	rhashtable_walk_exit(&hti);
+ 
+ 	return err;
+ }
+ 
++static int
++nf_flow_table_iterate(struct nf_flowtable *flow_table,
++		      void (*iter)(struct nf_flowtable *flowtable,
++				   struct flow_offload *flow, void *data),
++		      void *data)
++{
++	return nf_flow_table_walk(flow_table, iter, data, false);
++}
++
+ static bool nf_flow_custom_gc(struct nf_flowtable *flow_table,
+ 			      const struct flow_offload *flow)
+ {
+@@ -573,6 +631,200 @@ static void nf_flow_table_extend_ct_timeout(struct nf_conn *ct)
+ 	nf_ct_put(ct);
+ }
+ 
++/*
++ * Revalidation uses an output lookup without an output device, which sees
++ * neither interface: a policy rule that matches one could change this flow's
++ * route unseen. The VRF rule (l3mdev) names no interface and is fine.
++ */
++static bool nf_flow_fib4_iif_rules(struct net *net)
++{
++	bool found = false;
++#ifdef CONFIG_IP_MULTIPLE_TABLES
++	struct fib_rule *rule;
++
++	if (!READ_ONCE(net->ipv4.fib_has_custom_rules))
++		return false;
++
++	rcu_read_lock();
++	list_for_each_entry_rcu(rule, &net->ipv4.rules_ops->rules_list, list) {
++		if (rule->iifname[0] || rule->oifname[0]) {
++			found = true;
++			break;
++		}
++	}
++	rcu_read_unlock();
++#endif
++	return found;
++}
++
++/*
++ * A stale IPv4 dst usually means a route-cache flush, not a new path for
++ * this flow: a carrier, MTU or address change on any device, an IPsec
++ * policy insert and a next-hop change each bump the namespace's route
++ * generation and invalidate every cached route at once. Look the route up
++ * again with the keys that created the flow (as nft_flow_route() does). If
++ * it still leaves through the same device to the same next hop with the
++ * same MTU, and no IPsec policy applies, the flow keeps its dst and is valid
++ * for this generation; anything else is a real change and the caller tears
++ * the flow down. The dst is not replaced: offload workers and drivers read
++ * dst_cache outside RCU. IPv6 dsts are validated per route (fib6 node
++ * sernum), so a change elsewhere does not invalidate them; they keep the
++ * plain check.
++ */
++bool nf_flow_dst_revalidate(struct flow_offload_tuple *tuple,
++			    struct dst_entry *dst)
++{
++	enum flow_offload_tuple_dir dir = tuple->dir;
++	struct flow_offload *flow;
++	struct rtable *old, *rt;
++	struct dst_entry *xdst, *other;
++	struct in_device *in_dev;
++	struct flowi4 fl4 = {};
++	struct net *net;
++	int gen, vrf;
++	bool same;
++
++	/* Only a generation bump on a live dst can be a false alarm. */
++	if (tuple->l3proto != NFPROTO_IPV4 || tuple->tun_num ||
++	    tuple->xmit_type == FLOW_OFFLOAD_XMIT_XFRM ||
++	    READ_ONCE(dst->obsolete) != DST_OBSOLETE_FORCE_CHK)
++		return false;
++
++	flow = container_of(tuple, struct flow_offload, tuplehash[dir].tuple);
++	if (flow->type != NF_FLOW_OFFLOAD_ROUTE)
++		return false;
++
++	net = nf_ct_net(flow->ct);
++	if (nf_flow_fib4_iif_rules(net))
++		return false;
++
++	gen = rt_genid_ipv4(net);
++	if (READ_ONCE(tuple->dst_gen_ok) == gen)
++		return true;
++
++	old = dst_rtable(dst);
++	fl4.daddr = flow->ct->tuplehash[!dir].tuple.src.u3.ip;
++	fl4.saddr = flow->ct->tuplehash[dir].tuple.src.u3.ip;
++	fl4.flowi4_dscp = flow->route_dscp;
++	fl4.flowi4_mark = flow->route_mark;
++	fl4.flowi4_flags = FLOWI_FLAG_ANYSRC;
++	/* IPsec selectors and policy rules can match protocol and ports. */
++	fl4.flowi4_proto = flow->ct->tuplehash[dir].tuple.dst.protonum;
++	fl4.fl4_sport = flow->ct->tuplehash[dir].tuple.src.u.all;
++	fl4.fl4_dport = flow->ct->tuplehash[!dir].tuple.src.u.all;
++
++	/* Forwarding turned off on the ingress device only flushes the cache. */
++	rcu_read_lock();
++	other = READ_ONCE(flow->tuplehash[!dir].tuple.dst_cache);
++	in_dev = other ? __in_dev_get_rcu(dst_dev_rcu(other)) : NULL;
++	if (!in_dev || !IN_DEV_FORWARD(in_dev)) {
++		rcu_read_unlock();
++		return false;
++	}
++	/*
++	 * VRF: both devices in one table, or none. A leaked route is decided
++	 * by two tables, so do not guess from one of them.
++	 */
++	vrf = l3mdev_master_ifindex_rcu(in_dev->dev);
++	if (vrf != l3mdev_master_ifindex_rcu(dst_dev_rcu(dst))) {
++		rcu_read_unlock();
++		return false;
++	}
++	fl4.flowi4_l3mdev = vrf;
++	rcu_read_unlock();
++
++	rt = ip_route_output_key(net, &fl4);
++	if (IS_ERR(rt))
++		return false;
++
++	/*
++	 * The MTU is compared with the one the flow was programmed with: both
++	 * dsts read the device's live MTU when the route sets none.
++	 */
++	rcu_read_lock();
++	same = dst_dev_rcu(&rt->dst) == dst_dev_rcu(dst) &&
++	       rt->rt_type == old->rt_type &&
++	       rt->rt_gw_family == old->rt_gw_family &&
++	       rt_nexthop(rt, fl4.daddr) == rt_nexthop(old, fl4.daddr) &&
++	       (rt->rt_gw_family != AF_INET6 ||
++		ipv6_addr_equal(&rt->rt_gw6, &old->rt_gw6)) &&
++	       ip_dst_mtu_maybe_forward(&rt->dst, true) == tuple->mtu;
++	rcu_read_unlock();
++
++	same = same && nf_flow_snat_policy_free(net, flow->ct,
++						 (enum ip_conntrack_dir)dir, &rt->dst,
++						 flow->route_mark, NFPROTO_IPV4);
++
++	/* An IPsec policy now covering the flow returns a bundle, not rt. */
++	xdst = xfrm_lookup(net, &rt->dst, flowi4_to_flowi(&fl4), NULL, 0);
++	if (IS_ERR(xdst)) {
++		same = false;
++	} else {
++		same = same && xdst == &rt->dst;
++		dst_release(xdst);
++	}
++
++	if (same)
++		WRITE_ONCE(tuple->dst_gen_ok, gen);
++	return same;
++}
++EXPORT_SYMBOL_GPL(nf_flow_dst_revalidate);
++
++/* A source-NATed direction is matched against IPsec policy again after NAT,
++ * with the translated keys (nf_nat_ipv4_out() -> nf_xfrm_me_harder()); in the
++ * slow path that lookup decides. A flow must not bypass it: true when the
++ * direction is not source-NATed, or when its translated keys match no policy
++ * for @dst. NAT combined with IPsec stays in the slow path, so @dst must also
++ * be a plain route. Takes its own reference on @dst.
++ */
++bool nf_flow_snat_policy_free(struct net *net, const struct nf_conn *ct,
++			      enum ip_conntrack_dir dir, struct dst_entry *dst,
++			      u32 mark, u8 family)
++{
++	const struct nf_conntrack_tuple *t = &ct->tuplehash[dir].tuple;
++	const struct nf_conntrack_tuple *r = &ct->tuplehash[!dir].tuple;
++	struct dst_entry *xdst;
++	struct flowi fl = {};
++	bool free;
++
++	if (nf_inet_addr_cmp(&t->src.u3, &r->dst.u3) &&
++	    t->src.u.all == r->dst.u.all)
++		return true;
++	if (dst_xfrm(dst))
++		return false;
++
++	switch (family) {
++	case NFPROTO_IPV4:
++		fl.u.ip4.saddr = r->dst.u3.ip;
++		fl.u.ip4.daddr = r->src.u3.ip;
++		fl.u.ip4.flowi4_oif = dst->dev->ifindex;
++		fl.u.ip4.flowi4_mark = mark;
++		fl.u.ip4.flowi4_proto = t->dst.protonum;
++		fl.u.ip4.fl4_sport = r->dst.u.all;
++		fl.u.ip4.fl4_dport = r->src.u.all;
++		break;
++	case NFPROTO_IPV6:
++		fl.u.ip6.saddr = r->dst.u3.in6;
++		fl.u.ip6.daddr = r->src.u3.in6;
++		fl.u.ip6.flowi6_oif = dst->dev->ifindex;
++		fl.u.ip6.flowi6_mark = mark;
++		fl.u.ip6.flowi6_proto = t->dst.protonum;
++		fl.u.ip6.fl6_sport = r->dst.u.all;
++		fl.u.ip6.fl6_dport = r->src.u.all;
++		break;
++	default:
++		return false;
++	}
++
++	dst_hold(dst);
++	xdst = xfrm_lookup(net, dst, &fl, NULL, 0);
++	if (IS_ERR(xdst))
++		return false;
++	free = xdst == dst;
++	dst_release(xdst);
++	return free;
++}
++
+ static void nf_flow_offload_gc_step(struct nf_flowtable *flow_table,
+ 				    struct flow_offload *flow, void *data)
+ {
+@@ -585,9 +837,10 @@ static void nf_flow_offload_gc_step(struct nf_flowtable *flow_table,
+ 
+ 	if (nf_flow_has_expired(flow) ||
+ 	    nf_ct_is_dying(flow->ct) ||
+-	    !nf_flow_dst_check(&flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple) ||
+-	    !nf_flow_dst_check(&flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple) ||
+-	    nf_flow_custom_gc(flow_table, flow)) {
++	    nf_flow_custom_gc(flow_table, flow) ||
++	    (!teardown &&
++	     (!nf_flow_dst_check(&flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple) ||
++	      !nf_flow_dst_check(&flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple)))) {
+ 		flow_offload_teardown(flow);
+ 		teardown = true;
+ 	} else if (!teardown) {
+@@ -614,7 +867,7 @@ static void nf_flow_offload_gc_step(struct nf_flowtable *flow_table,
+ 
+ void nf_flow_table_gc_run(struct nf_flowtable *flow_table)
+ {
+-	nf_flow_table_iterate(flow_table, nf_flow_offload_gc_step, NULL);
++	nf_flow_table_walk(flow_table, nf_flow_offload_gc_step, NULL, true);
+ }
+ 
+ static void nf_flow_offload_work_gc(struct work_struct *work)
+@@ -738,14 +991,43 @@ int nf_flow_table_init(struct nf_flowtable *flowtable)
+ }
+ EXPORT_SYMBOL_GPL(nf_flow_table_init);
+ 
++static bool nf_flow_tuple_uses_dev(struct flow_offload_tuple *t,
++				   const struct net_device *dev)
++{
++	struct dst_entry *dst;
++	u32 ifindex;
++
++	if (t->iifidx == dev->ifindex)
++		return true;
++	if (dev->ifindex > 0) {
++		ifindex = (u32)dev->ifindex;
++		if (t->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT &&
++		    t->out.ifidx == ifindex)
++			return true;
++		if ((t->xmit_type == FLOW_OFFLOAD_XMIT_NEIGH ||
++		     t->xmit_type == FLOW_OFFLOAD_XMIT_XFRM) &&
++		    t->ifidx == ifindex)
++			return true;
++	}
++	dst = READ_ONCE(t->dst_cache);
++	if (dst && (dst_dev_rcu(dst) == dev || !nf_flow_dst_check(t)))
++		return true;
++	return false;
++}
++
+ static void nf_flow_table_do_cleanup(struct nf_flowtable *flow_table,
+ 				     struct flow_offload *flow, void *data)
+ {
+ 	struct net_device *dev = data;
+ 
+-	if (!dev ||
+-	    flow->tuplehash[0].tuple.iifidx == dev->ifindex ||
+-	    flow->tuplehash[1].tuple.iifidx == dev->ifindex)
++	if (!dev) {
++		flow_offload_teardown(flow);
++		return;
++	}
++
++	if (net_eq(nf_ct_net(flow->ct), dev_net(dev)) &&
++	    (nf_flow_tuple_uses_dev(&flow->tuplehash[0].tuple, dev) ||
++	     nf_flow_tuple_uses_dev(&flow->tuplehash[1].tuple, dev)))
+ 		flow_offload_teardown(flow);
+ }
+ 
+@@ -770,8 +1052,232 @@ void nf_flow_table_cleanup(struct net_device *dev)
+ }
+ EXPORT_SYMBOL_GPL(nf_flow_table_cleanup);
+ 
++bool nf_flow_admission_fenced(void)
++{
++	return atomic_read(&nf_flow_admission_fence) > 0;
++}
++EXPORT_SYMBOL_GPL(nf_flow_admission_fenced);
++
++void nf_flow_table_fence_begin(void)
++{
++	atomic_inc_return(&nf_flow_admission_fence);
++	smp_mb__after_atomic();
++}
++EXPORT_SYMBOL_GPL(nf_flow_table_fence_begin);
++
++void nf_flow_table_fence_end(void)
++{
++	smp_mb__before_atomic();
++	WARN_ON_ONCE(atomic_dec_return(&nf_flow_admission_fence) < 0);
++}
++EXPORT_SYMBOL_GPL(nf_flow_table_fence_end);
++
++struct nf_flow_revoke_ctx {
++	bool (*match)(const struct flow_offload *flow, void *data);
++	void *data;
++	unsigned int remaining;
++	bool need_rcu_sync;
++};
++
++static void nf_flow_table_revoke_step(struct nf_flowtable *flow_table,
++				      struct flow_offload *flow, void *data)
++{
++	struct nf_flow_revoke_ctx *ctx = data;
++
++	if (ctx->match && !ctx->match(flow, ctx->data))
++		return;
++
++	flow_offload_teardown(flow);
++	if (test_bit(NF_FLOW_HW, &flow->flags) &&
++	    !test_bit(NF_FLOW_HW_DYING, &flow->flags) &&
++	    !test_bit(NF_FLOW_HW_DEAD, &flow->flags))
++		nf_flow_offload_del(flow_table, flow);
++}
++
++static void nf_flow_table_revoke_settle_step(struct nf_flowtable *flow_table,
++					     struct flow_offload *flow,
++					     void *data)
++{
++	struct nf_flow_revoke_ctx *ctx = data;
++
++	if (ctx->match && !ctx->match(flow, ctx->data))
++		return;
++
++	/* Never unlink a flow that was not already torn down before the last
++	 * RCU grace period; softirq readers may still hold a lookup reference.
++	 */
++	if (!test_bit(NF_FLOW_TEARDOWN, &flow->flags)) {
++		flow_offload_teardown(flow);
++		if (test_bit(NF_FLOW_HW, &flow->flags) &&
++		    !test_bit(NF_FLOW_HW_DYING, &flow->flags) &&
++		    !test_bit(NF_FLOW_HW_DEAD, &flow->flags))
++			nf_flow_offload_del(flow_table, flow);
++		ctx->need_rcu_sync = true;
++		ctx->remaining++;
++		return;
++	}
++
++	if (!test_bit(NF_FLOW_HW, &flow->flags)) {
++		flow_offload_del(flow_table, flow);
++		return;
++	}
++	if (test_bit(NF_FLOW_PENDING, &flow->flags)) {
++		ctx->remaining++;
++		return;
++	}
++	if (test_bit(NF_FLOW_HW_DEAD, &flow->flags)) {
++		flow_offload_del(flow_table, flow);
++		return;
++	}
++	ctx->remaining++;
++	if (!test_bit(NF_FLOW_HW_DYING, &flow->flags))
++		nf_flow_offload_del(flow_table, flow);
++}
++
++static void nf_flow_table_revoke_count_step(struct nf_flowtable *flow_table,
++					    struct flow_offload *flow,
++					    void *data)
++{
++	struct nf_flow_revoke_ctx *ctx = data;
++
++	if (ctx->match && !ctx->match(flow, ctx->data))
++		return;
++
++	if (!test_bit(NF_FLOW_TEARDOWN, &flow->flags)) {
++		ctx->remaining++;
++		return;
++	}
++	if (!test_bit(NF_FLOW_HW, &flow->flags)) {
++		flow_offload_del(flow_table, flow);
++		return;
++	}
++	if (test_bit(NF_FLOW_HW_DEAD, &flow->flags) &&
++	    !test_bit(NF_FLOW_PENDING, &flow->flags)) {
++		flow_offload_del(flow_table, flow);
++		return;
++	}
++	ctx->remaining++;
++}
++
++#define NF_FLOW_TABLE_REVOKE_SETTLE_PASSES	8
++
++int nf_flow_table_revoke_match(struct net *net,
++			       bool (*match)(const struct flow_offload *flow,
++					     void *data),
++			       void *data, bool wait_hw,
++			       unsigned int *unresolved_out)
++{
++	struct nf_flow_revoke_ctx ctx = {
++		.match = match,
++		.data = data,
++	};
++	struct nf_flowtable *flowtable;
++	unsigned int unresolved = 0;
++
++	mutex_lock(&flowtable_lock);
++	list_for_each_entry(flowtable, &flowtables, list) {
++		unsigned int pass;
++
++		if (net && !net_eq(read_pnet(&flowtable->net), net))
++			continue;
++
++		if (!wait_hw) {
++			nf_flow_table_iterate(flowtable,
++					      nf_flow_table_revoke_step, &ctx);
++			continue;
++		}
++
++		/* Exclude gc_work during synchronous settle so no concurrent
++		 * gc step can queue STATS/DEL work or race flow_offload_del().
++		 */
++		cancel_delayed_work_sync(&flowtable->gc_work);
++		nf_flow_table_iterate(flowtable, nf_flow_table_revoke_step,
++				      &ctx);
++		/* Drain softirq readers that looked up a matching flow before
++		 * NF_FLOW_TEARDOWN was set, before any flow_offload_del().
++		 */
++		synchronize_rcu();
++		nf_flow_table_offload_flush(flowtable);
++		for (pass = 0; pass < NF_FLOW_TABLE_REVOKE_SETTLE_PASSES; pass++) {
++			ctx.remaining = 0;
++			ctx.need_rcu_sync = false;
++			nf_flow_table_iterate(flowtable,
++					      nf_flow_table_revoke_settle_step,
++					      &ctx);
++			if (!ctx.remaining)
++				break;
++			if (ctx.need_rcu_sync) {
++				synchronize_rcu();
++				nf_flow_table_offload_flush(flowtable);
++			} else {
++				nf_flow_table_offload_flush_del(flowtable);
++			}
++		}
++		ctx.remaining = 0;
++		nf_flow_table_iterate(flowtable,
++				      nf_flow_table_revoke_count_step, &ctx);
++		unresolved += ctx.remaining;
++		queue_delayed_work(system_power_efficient_wq,
++				   &flowtable->gc_work, HZ);
++	}
++	mutex_unlock(&flowtable_lock);
++
++	if (unresolved_out)
++		*unresolved_out = unresolved;
++	return unresolved ? -EBUSY : 0;
++}
++EXPORT_SYMBOL_GPL(nf_flow_table_revoke_match);
++
++int nf_flow_table_revoke_all(struct net *net, bool wait_hw,
++			     unsigned int *unresolved_out)
++{
++	return nf_flow_table_revoke_match(net, NULL, NULL, wait_hw,
++					  unresolved_out);
++}
++EXPORT_SYMBOL_GPL(nf_flow_table_revoke_all);
++
++/* Called once all offload work for the table has been flushed. A flow whose
++ * hardware delete never settled may still be named by a live record through
++ * its tuple address (the offload cookie). Drop its table, route and conntrack
++ * references so device and namespace teardown can finish, but never free the
++ * object: reusing the address as a new cookie could match the old record.
++ */
++static void flow_offload_quarantine_rcu(struct rcu_head *rcu_head)
++{
++	struct flow_offload *flow = container_of(rcu_head, struct flow_offload, rcu_head);
++
++	if (flow->type == NF_FLOW_OFFLOAD_ROUTE)
++		flow_offload_route_release(flow);
++	nf_ct_put(flow->ct);
++	flow->ct = NULL;
++}
++
++static void nf_flow_table_free_step(struct nf_flowtable *flow_table,
++				    struct flow_offload *flow, void *data)
++{
++	unsigned int *quarantined = data;
++
++	if (test_bit(NF_FLOW_HW, &flow->flags) &&
++	    !test_bit(NF_FLOW_HW_DEAD, &flow->flags)) {
++		rhashtable_remove_fast(&flow_table->rhashtable,
++				       &flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].node,
++				       nf_flow_offload_rhash_params);
++		rhashtable_remove_fast(&flow_table->rhashtable,
++				       &flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].node,
++				       nf_flow_offload_rhash_params);
++		call_rcu(&flow->rcu_head, flow_offload_quarantine_rcu);
++		(*quarantined)++;
++		return;
++	}
++	flow_offload_del(flow_table, flow);
++}
++
++#define NF_FLOW_TABLE_FREE_SETTLE_PASSES	8
++
+ void nf_flow_table_free(struct nf_flowtable *flow_table)
+ {
++	unsigned int pass, quarantined = 0;
++
+ 	mutex_lock(&flowtable_lock);
+ 	list_del(&flow_table->list);
+ 	mutex_unlock(&flowtable_lock);
+@@ -779,9 +1285,20 @@ void nf_flow_table_free(struct nf_flowtable *flow_table)
+ 	cancel_delayed_work_sync(&flow_table->gc_work);
+ 	nf_flow_table_offload_flush(flow_table);
+ 	/* ... no more pending work after this stage ... */
+-	nf_flow_table_iterate(flow_table, nf_flow_table_do_cleanup, NULL);
++	nf_flow_table_walk(flow_table, nf_flow_table_do_cleanup, NULL, true);
+ 	nf_flow_table_gc_run(flow_table);
+-	nf_flow_table_offload_flush_cleanup(flow_table);
++	/* An unsettled delete re-arms itself on the next gc pass, so retry a
++	 * bounded number of times. The final flush leaves no work that could
++	 * reach the table after it is freed.
++	 */
++	for (pass = 0; pass < NF_FLOW_TABLE_FREE_SETTLE_PASSES; pass++)
++		nf_flow_table_offload_flush_cleanup(flow_table);
++	nf_flow_table_offload_flush(flow_table);
++	nf_flow_table_walk(flow_table, nf_flow_table_free_step,
++			   &quarantined, true);
++	if (quarantined)
++		pr_warn("nf_flow_table: %u flow(s) with unsettled hardware delete quarantined at table free\n",
++			quarantined);
+ 	rhashtable_destroy(&flow_table->rhashtable);
+ }
+ EXPORT_SYMBOL_GPL(nf_flow_table_free);
+diff --git a/net/netfilter/nf_flow_table_ip.c b/net/netfilter/nf_flow_table_ip.c
+index 19cafae74..e64867d78 100644
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -18,11 +18,28 @@
+ #include <net/neighbour.h>
+ #include <net/netfilter/nf_flow_table.h>
+ #include <net/netfilter/nf_conntrack_acct.h>
++#include <net/xfrm.h>
+ /* For layer 4 checksum field offset. */
+ #include <linux/tcp.h>
+ #include <linux/udp.h>
+ 
+-static int nf_flow_state_check(struct flow_offload *flow, int proto,
++/* Is a hardware record possibly still installed for @flow? An add that the
++ * driver declined never sets IPS_HW_OFFLOAD; an add or delete job in flight
++ * holds NF_FLOW_PENDING.
++ */
++static bool nf_flow_hw_record_live(const struct flow_offload *flow)
++{
++	return test_bit(NF_FLOW_HW, &flow->flags) &&
++	       !test_bit(NF_FLOW_HW_DEAD, &flow->flags) &&
++	       (test_bit(IPS_HW_OFFLOAD_BIT, &flow->ct->status) ||
++		test_bit(NF_FLOW_PENDING, &flow->flags));
++}
++
++/* Returns 0 to continue the fast path, 1 to hand the packet to the slow
++ * path, -1 to drop it.
++ */
++static int nf_flow_state_check(struct nf_flowtable *flow_table,
++			       struct flow_offload *flow, int proto,
+ 			       struct sk_buff *skb, unsigned int thoff)
+ {
+ 	struct tcphdr *tcph;
+@@ -32,13 +49,34 @@ static int nf_flow_state_check(struct flow_offload *flow, int proto,
+ 
+ 	tcph = (void *)(skb_network_header(skb) + thoff);
+ 	if (tcph->syn && test_bit(NF_FLOW_CLOSING, &flow->flags)) {
++		/* A SYN reusing the tuple of a closing flow must not reach
++		 * conntrack while a hardware record is still installed: the
++		 * handshake ACK and data would be forwarded by the stale
++		 * record and the new connection never reaches ESTABLISHED.
++		 * Keep the flow in the flowtable and drop the SYN until the
++		 * delete has completed, so every retransmit is checked again;
++		 * a flow without a hardware record goes straight to the slow
++		 * path.
++		 */
++		if (nf_flow_hw_record_live(flow)) {
++			if (!test_bit(NF_FLOW_HW_DYING, &flow->flags))
++				nf_flow_offload_del(flow_table, flow);
++			return -1;
++		}
+ 		flow_offload_teardown(flow);
+-		return -1;
++		return 1;
+ 	}
+ 
+ 	if ((tcph->fin || tcph->rst) &&
+-	    !test_bit(NF_FLOW_CLOSING, &flow->flags))
++	    !test_bit(NF_FLOW_CLOSING, &flow->flags)) {
+ 		set_bit(NF_FLOW_CLOSING, &flow->flags);
++		/* Remove the hardware record at the first FIN/RST rather
++		 * than at the next gc pass (up to 1 s later).
++		 */
++		if (test_bit(NF_FLOW_HW, &flow->flags) &&
++		    !test_bit(NF_FLOW_HW_DYING, &flow->flags))
++			nf_flow_offload_del(flow_table, flow);
++	}
+ 
+ 	return 0;
+ }
+@@ -428,21 +466,46 @@ static bool nf_flow_skb_encap_protocol(struct nf_flowtable_ctx *ctx,
+ 	return ret;
+ }
+ 
++static void nf_flow_vlan_set_ingress_priority(struct sk_buff *skb,
++					      __be16 proto, u16 vlan_tci)
++{
++#if IS_ENABLED(CONFIG_VLAN_8021Q)
++	struct net_device *vlan_dev;
++	u8 pcp = (vlan_tci & VLAN_PRIO_MASK) >> VLAN_PRIO_SHIFT;
++
++	rcu_read_lock();
++	vlan_dev = __vlan_find_dev_deep_rcu(skb->dev, proto,
++					    vlan_tci & VLAN_VID_MASK);
++	if (vlan_dev)
++		skb->priority =
++			READ_ONCE(vlan_dev_priv(vlan_dev)->ingress_priority_map[pcp]);
++	rcu_read_unlock();
++#endif
++}
++
+ static void nf_flow_encap_pop(struct nf_flowtable_ctx *ctx,
+ 			      struct sk_buff *skb,
+ 			      struct flow_offload_tuple_rhash *tuplehash)
+ {
+ 	struct vlan_hdr *vlan_hdr;
++	bool set_priority = tuplehash->tuple.l3proto != AF_INET ||
++		!READ_ONCE(dev_net(skb->dev)->ipv4.sysctl_ip_fwd_update_priority);
+ 	int i;
+ 
+ 	for (i = 0; i < tuplehash->tuple.encap_num; i++) {
+ 		if (skb_vlan_tag_present(skb)) {
++			if (set_priority)
++				nf_flow_vlan_set_ingress_priority(skb, skb->vlan_proto,
++								  skb_vlan_tag_get(skb));
+ 			__vlan_hwaccel_clear_tag(skb);
+ 			continue;
+ 		}
+ 		switch (skb->protocol) {
+ 		case htons(ETH_P_8021Q):
+ 			vlan_hdr = (struct vlan_hdr *)skb->data;
++			if (set_priority)
++				nf_flow_vlan_set_ingress_priority(skb, skb->protocol,
++								  ntohs(vlan_hdr->h_vlan_TCI));
+ 			skb_pull_rcsum(skb, VLAN_HLEN);
+ 			vlan_set_encap_proto(skb, vlan_hdr);
+ 			skb_reset_network_header(skb);
+@@ -479,6 +542,7 @@ static int nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
+ {
+ 	enum flow_offload_tuple_dir dir;
+ 	struct flow_offload *flow;
++	int sc;
+ 	unsigned int thoff, mtu;
+ 	struct iphdr *iph;
+ 
+@@ -494,8 +558,9 @@ static int nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
+ 
+ 	iph = (struct iphdr *)(skb_network_header(skb) + ctx->offset);
+ 	thoff = (iph->ihl * 4) + ctx->offset;
+-	if (nf_flow_state_check(flow, iph->protocol, skb, thoff))
+-		return 0;
++	sc = nf_flow_state_check(flow_table, flow, iph->protocol, skb, thoff);
++	if (sc)
++		return sc < 0 ? -1 : 0;
+ 
+ 	if (!nf_flow_dst_check(&tuplehash->tuple)) {
+ 		flow_offload_teardown(flow);
+@@ -524,8 +589,8 @@ static int nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
+ }
+ 
+ /* Similar to skb_vlan_push. */
+-static int nf_flow_vlan_push(struct sk_buff *skb, __be16 proto, u16 id,
+-			     u32 needed_headroom)
++static int nf_flow_vlan_push(struct sk_buff *skb, struct net_device *outdev,
++			     __be16 proto, u16 id, u32 needed_headroom)
+ {
+ 	if (skb_vlan_tag_present(skb)) {
+ 		struct vlan_hdr *vhdr;
+@@ -544,6 +609,23 @@ static int nf_flow_vlan_push(struct sk_buff *skb, __be16 proto, u16 id,
+ 		skb->protocol = skb->vlan_proto;
+ 		skb_postpush_rcsum(skb, skb->data, VLAN_HLEN);
+ 	}
++#if IS_ENABLED(CONFIG_VLAN_8021Q)
++	rcu_read_lock();
++	if (is_vlan_dev(outdev) &&
++	    vlan_dev_priv(outdev)->vlan_proto == proto &&
++	    vlan_dev_priv(outdev)->vlan_id == (id & VLAN_VID_MASK)) {
++		id |= vlan_dev_get_egress_qos_mask(outdev, skb->priority);
++	} else {
++		struct net_device *vlan_dev;
++
++		vlan_dev = __vlan_find_dev_deep_rcu(outdev, proto,
++						    id & VLAN_VID_MASK);
++		if (vlan_dev)
++			id |= vlan_dev_get_egress_qos_mask(vlan_dev,
++							   skb->priority);
++	}
++	rcu_read_unlock();
++#endif
+ 	__vlan_hwaccel_put_tag(skb, proto, id);
+ 
+ 	return 0;
+@@ -749,7 +831,7 @@ static int nf_flow_encap_push(struct sk_buff *skb,
+ 		switch (tuple->encap[i].proto) {
+ 		case htons(ETH_P_8021Q):
+ 		case htons(ETH_P_8021AD):
+-			if (nf_flow_vlan_push(skb, tuple->encap[i].proto,
++			if (nf_flow_vlan_push(skb, outdev, tuple->encap[i].proto,
+ 					      tuple->encap[i].id,
+ 					      needed_headroom) < 0)
+ 				return -1;
+@@ -848,6 +930,14 @@ static int nf_flow_queue_xmit4(struct sk_buff *skb,
+ 	struct rtable *rt;
+ 
+ 	if (unlikely(tuplehash->tuple.xmit_type == FLOW_OFFLOAD_XMIT_XFRM)) {
++		if (!skb_is_gso(skb)) {
++			unsigned int ip_len = ntohs(ip_hdr(skb)->tot_len);
++
++			if (unlikely(ip_len < ip_hdrlen(skb) || ip_len > skb->len))
++				return NF_DROP;
++			if (ip_len < skb->len && pskb_trim_rcsum(skb, ip_len))
++				return NF_DROP;
++		}
+ 		rt = dst_rtable(tuplehash->tuple.dst_cache);
+ 		memset(skb->cb, 0, sizeof(struct inet_skb_parm));
+ 		IPCB(skb)->iif = skb->dev->ifindex;
+@@ -917,10 +1007,20 @@ nf_flow_offload_ip_hook(void *priv, struct sk_buff *skb,
+ 	if (unlikely(ctx.ether_type != htons(ETH_P_IP)))
+ 		return NF_ACCEPT;
+ 
++	if (unlikely(secpath_exists(skb)))
++		return NF_ACCEPT;
++
+ 	tuplehash = nf_flow_offload_lookup(&ctx, flow_table, skb);
+ 	if (!tuplehash)
+ 		return NF_ACCEPT;
+ 
++#ifdef CONFIG_XFRM
++	if (unlikely(READ_ONCE(state->net->xfrm.policy_count[XFRM_POLICY_FWD]) ||
++		     READ_ONCE(state->net->xfrm.policy_default[XFRM_POLICY_FWD]) ==
++		     XFRM_USERPOLICY_BLOCK))
++		return NF_ACCEPT;
++#endif
++
+ 	ret = nf_flow_offload_forward(&ctx, flow_table, tuplehash, skb);
+ 	if (ret < 0)
+ 		return NF_DROP;
+@@ -1108,6 +1208,7 @@ static int nf_flow_offload_ipv6_forward(struct nf_flowtable_ctx *ctx,
+ {
+ 	enum flow_offload_tuple_dir dir;
+ 	struct flow_offload *flow;
++	int sc;
+ 	unsigned int thoff, mtu;
+ 	struct ipv6hdr *ip6h;
+ 
+@@ -1123,8 +1224,9 @@ static int nf_flow_offload_ipv6_forward(struct nf_flowtable_ctx *ctx,
+ 
+ 	ip6h = (struct ipv6hdr *)(skb_network_header(skb) + ctx->offset);
+ 	thoff = sizeof(*ip6h) + ctx->offset;
+-	if (nf_flow_state_check(flow, ip6h->nexthdr, skb, thoff))
+-		return 0;
++	sc = nf_flow_state_check(flow_table, flow, ip6h->nexthdr, skb, thoff);
++	if (sc)
++		return sc < 0 ? -1 : 0;
+ 
+ 	if (!nf_flow_dst_check(&tuplehash->tuple)) {
+ 		flow_offload_teardown(flow);
+@@ -1177,6 +1279,15 @@ static int nf_flow_queue_xmit6(struct sk_buff *skb,
+ 	struct rt6_info *rt;
+ 
+ 	if (unlikely(tuplehash->tuple.xmit_type == FLOW_OFFLOAD_XMIT_XFRM)) {
++		if (!skb_is_gso(skb)) {
++			unsigned int ip_len = sizeof(struct ipv6hdr) +
++					      ntohs(ipv6_hdr(skb)->payload_len);
++
++			if (unlikely(ip_len > skb->len))
++				return NF_DROP;
++			if (ip_len < skb->len && pskb_trim_rcsum(skb, ip_len))
++				return NF_DROP;
++		}
+ 		rt = dst_rt6_info(tuplehash->tuple.dst_cache);
+ 		memset(skb->cb, 0, sizeof(struct inet6_skb_parm));
+ 		IP6CB(skb)->iif = skb->dev->ifindex;
+@@ -1246,10 +1357,20 @@ nf_flow_offload_ipv6_hook(void *priv, struct sk_buff *skb,
+ 	if (unlikely(ctx.ether_type != htons(ETH_P_IPV6)))
+ 		return NF_ACCEPT;
+ 
++	if (unlikely(secpath_exists(skb)))
++		return NF_ACCEPT;
++
+ 	tuplehash = nf_flow_offload_ipv6_lookup(&ctx, flow_table, skb);
+ 	if (!tuplehash)
+ 		return NF_ACCEPT;
+ 
++#ifdef CONFIG_XFRM
++	if (unlikely(READ_ONCE(state->net->xfrm.policy_count[XFRM_POLICY_FWD]) ||
++		     READ_ONCE(state->net->xfrm.policy_default[XFRM_POLICY_FWD]) ==
++		     XFRM_USERPOLICY_BLOCK))
++		return NF_ACCEPT;
++#endif
++
+ 	ret = nf_flow_offload_ipv6_forward(&ctx, flow_table, tuplehash, skb);
+ 	if (ret < 0)
+ 		return NF_DROP;
+diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
+index 436585922..5acee54d1 100644
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -5,6 +5,8 @@
+ #include <linux/netfilter.h>
+ #include <linux/rhashtable.h>
+ #include <linux/netdevice.h>
++#include <linux/etherdevice.h>
++#include <linux/if_arp.h>
+ #include <linux/tc_act/tc_csum.h>
+ #include <net/flow_offload.h>
+ #include <net/ip_tunnels.h>
+@@ -14,6 +16,7 @@
+ #include <net/netfilter/nf_conntrack_acct.h>
+ #include <net/netfilter/nf_conntrack_core.h>
+ #include <net/netfilter/nf_conntrack_tuple.h>
++#include <net/xfrm.h>
+ 
+ #define NF_FLOW_RULE_ACTION_MAX	24
+ 
+@@ -229,6 +232,129 @@ flow_action_entry_next(struct nf_flow_rule *flow_rule)
+ 	return &flow_rule->rule->action.entries[i];
+ }
+ 
++/*
++ * A rule for an IPsec route looks like one for a plain route. Offer it only for an
++ * SA of a driver that knows the difference: others would send cleartext.
++ */
++static bool flow_offload_xfrm_ok(const struct flow_offload_tuple *tuple)
++{
++#ifdef CONFIG_XFRM_OFFLOAD
++	const struct xfrm_state *x = dst_xfrm(tuple->dst_cache);
++
++	return x && x->xso.type == XFRM_DEV_OFFLOAD_PACKET &&
++	       x->xso.flags & XFRM_DEV_OFFLOAD_FLAG_CPU;
++#else
++	return false;
++#endif
++}
++
++/* The hop of a flow that leaves by a sit (6in4) or ip6_tnl (4in6) device. The
++ * software tuple names the tunnel device, which adds the outer header itself; a
++ * driver needs that header, the port below and the outer next hop's MAC.
++ */
++struct nf_flow_rule_tunnel {
++	struct ip_tunnel_info	info;
++	struct net_device	*dev;
++	u8			h_dest[ETH_ALEN];
++};
++
++static void flow_offload_tunnel_put(struct nf_flow_rule *flow_rule)
++{
++	if (!flow_rule->tunnel)
++		return;
++
++	dev_put(flow_rule->tunnel->dev);
++	kfree(flow_rule->tunnel);
++}
++
++static struct net_device *
++flow_offload_tunnel_resolve(struct net *net,
++			    const struct flow_offload_tuple *tuple,
++			    const struct dst_entry *dst,
++			    struct net_device_path *path)
++{
++	struct net_device_path_ctx ctx = { .tunnel = true };
++	struct net_device *dev, *lower = NULL;
++
++	rcu_read_lock();
++	dev = dst_dev_rcu(dst);
++	if (!(dev->type == ARPHRD_SIT && tuple->l3proto == NFPROTO_IPV6) &&
++	    !(dev->type == ARPHRD_TUNNEL6 && tuple->l3proto == NFPROTO_IPV4))
++		goto out;
++	if (!dev->netdev_ops->ndo_fill_forward_path)
++		goto out;
++
++	ctx.dev = dev;
++	ctx.ether_type = tuple->l3proto == NFPROTO_IPV4 ? htons(ETH_P_IP) :
++							  htons(ETH_P_IPV6);
++	if (dev->netdev_ops->ndo_fill_forward_path(&ctx, path) < 0 ||
++	    path->type != DEV_PATH_TUNNEL)
++		goto out;
++
++	/* Only a port: a VLAN, bridge, bond or PPPoE underlay has a path of its
++	 * own, which this rule could not describe.
++	 */
++	lower = (struct net_device *)ctx.dev;
++	if (lower->type != ARPHRD_ETHER || !net_eq(dev_net(lower), net) ||
++	    lower->netdev_ops->ndo_fill_forward_path ||
++	    !is_valid_ether_addr(path->tunnel.h_dest)) {
++		lower = NULL;
++		goto out;
++	}
++	dev_hold(lower);
++out:
++	rcu_read_unlock();
++	return lower;
++}
++
++/* Resolved for every rule instead of once per flow: the underlay route or next
++ * hop can change while the software tuple stays valid. Without a hop the rule
++ * keeps naming the tunnel device, as it does for any device a driver does not
++ * know, and the flow stays in software until the next refresh.
++ */
++static struct nf_flow_rule_tunnel *
++flow_offload_tunnel_get(struct net *net, const struct flow_offload_tuple *tuple)
++{
++	const struct dst_entry *dst = READ_ONCE(tuple->dst_cache);
++	struct nf_flow_rule_tunnel *tun;
++	struct net_device_path path = {};
++	struct net_device *lower;
++	struct ip_tunnel_key *key;
++
++	if (tuple->xmit_type != FLOW_OFFLOAD_XMIT_NEIGH || !dst)
++		return NULL;
++
++	lower = flow_offload_tunnel_resolve(net, tuple, dst, &path);
++	if (!lower)
++		return NULL;
++
++	tun = kzalloc_obj(*tun);
++	if (!tun) {
++		dev_put(lower);
++		return NULL;
++	}
++
++	tun->dev = lower;
++	ether_addr_copy(tun->h_dest, path.tunnel.h_dest);
++	tun->info.mode = IP_TUNNEL_INFO_TX;
++	key = &tun->info.key;
++	key->ttl = path.tunnel.ttl;
++	key->tos = path.tunnel.tos;
++	key->label = path.tunnel.flowlabel;
++	if (path.tunnel.df)
++		__set_bit(IP_TUNNEL_DONT_FRAGMENT_BIT, key->tun_flags);
++	if (path.tunnel.family == AF_INET6) {
++		tun->info.mode |= IP_TUNNEL_INFO_IPV6;
++		key->u.ipv6.src = path.tunnel.src_v6;
++		key->u.ipv6.dst = path.tunnel.dst_v6;
++	} else {
++		key->u.ipv4.src = path.tunnel.src_v4.s_addr;
++		key->u.ipv4.dst = path.tunnel.dst_v4.s_addr;
++	}
++
++	return tun;
++}
++
+ static int flow_offload_eth_src(struct net *net,
+ 				const struct flow_offload *flow,
+ 				enum flow_offload_tuple_dir dir,
+@@ -251,7 +377,15 @@ static int flow_offload_eth_src(struct net *net,
+ 	case FLOW_OFFLOAD_XMIT_DIRECT:
+ 		addr = this_tuple->out.h_source;
+ 		break;
++	case FLOW_OFFLOAD_XMIT_XFRM:
++		if (!flow_offload_xfrm_ok(this_tuple))
++			return -EOPNOTSUPP;
++		fallthrough;
+ 	case FLOW_OFFLOAD_XMIT_NEIGH:
++		if (flow_rule->tunnel) {
++			addr = flow_rule->tunnel->dev->dev_addr;
++			break;
++		}
+ 		other_tuple = &flow->tuplehash[!dir].tuple;
+ 		dev = dev_get_by_index(net, other_tuple->iifidx);
+ 		if (!dev)
+@@ -304,10 +438,33 @@ static int flow_offload_eth_dst(struct net *net,
+ 	case FLOW_OFFLOAD_XMIT_DIRECT:
+ 		ether_addr_copy(ha, this_tuple->out.h_dest);
+ 		break;
++	case FLOW_OFFLOAD_XMIT_XFRM:
++#ifdef CONFIG_XFRM_OFFLOAD
++	{
++		const struct xfrm_state *x = this_tuple->dst_cache ?
++					     dst_xfrm(this_tuple->dst_cache) :
++					     NULL;
++
++		dst_cache = x ? xfrm_dst_path(this_tuple->dst_cache) : NULL;
++		if (!x || !dst_cache)
++			return -EOPNOTSUPP;
++		daddr = x->props.family == AF_INET6 ?
++			(const void *)&x->id.daddr.in6 :
++			(const void *)&x->id.daddr.a4;
++		goto xfrm_neigh;
++	}
++#else
++		return -EOPNOTSUPP;
++#endif
+ 	case FLOW_OFFLOAD_XMIT_NEIGH:
++		if (flow_rule->tunnel) {
++			ether_addr_copy(ha, flow_rule->tunnel->h_dest);
++			break;
++		}
+ 		other_tuple = &flow->tuplehash[!dir].tuple;
+ 		daddr = &other_tuple->src_v4;
+ 		dst_cache = this_tuple->dst_cache;
++xfrm_neigh:
+ 		n = dst_neigh_lookup(dst_cache, daddr);
+ 		if (!n)
+ 			return -ENOENT;
+@@ -598,9 +755,11 @@ static int flow_offload_redirect(struct net *net,
+ 		this_tuple = &flow->tuplehash[dir].tuple;
+ 		ifindex = this_tuple->out.ifidx;
+ 		break;
++	case FLOW_OFFLOAD_XMIT_XFRM:
+ 	case FLOW_OFFLOAD_XMIT_NEIGH:
+ 		other_tuple = &flow->tuplehash[!dir].tuple;
+-		ifindex = other_tuple->iifidx;
++		ifindex = flow_rule->tunnel ? flow_rule->tunnel->dev->ifindex :
++					      other_tuple->iifidx;
+ 		break;
+ 	default:
+ 		return -EOPNOTSUPP;
+@@ -634,6 +793,15 @@ static int flow_offload_encap_tunnel(const struct flow_offload *flow,
+ 	if (this_tuple->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT)
+ 		return 0;
+ 
++	if (flow_rule->tunnel) {
++		entry = flow_action_entry_next(flow_rule);
++		if (!entry)
++			return -E2BIG;
++		entry->id = FLOW_ACTION_TUNNEL_ENCAP;
++		entry->tunnel = &flow_rule->tunnel->info;
++		return 0;
++	}
++
+ 	dst = this_tuple->dst_cache;
+ 	if (dst && dst->lwtstate) {
+ 		struct ip_tunnel_info *tun_info;
+@@ -827,6 +995,7 @@ nf_flow_offload_rule_alloc(struct net *net,
+ 	if (err < 0)
+ 		goto err_flow_match;
+ 
++	flow_rule->tunnel = flow_offload_tunnel_get(net, tuple);
+ 	flow_rule->rule->action.num_entries = 0;
+ 	if (flowtable->type->action(net, flow, dir, flow_rule) < 0)
+ 		goto err_flow_match;
+@@ -834,6 +1003,7 @@ nf_flow_offload_rule_alloc(struct net *net,
+ 	return flow_rule;
+ 
+ err_flow_match:
++	flow_offload_tunnel_put(flow_rule);
+ 	kfree(flow_rule->rule);
+ err_flow_rule:
+ 	kfree(flow_rule);
+@@ -853,6 +1023,7 @@ static void __nf_flow_offload_destroy(struct nf_flow_rule *flow_rule)
+ 
+ 		dev_put(entry->dev);
+ 	}
++	flow_offload_tunnel_put(flow_rule);
+ 	kfree(flow_rule->rule);
+ 	kfree(flow_rule);
+ }
+@@ -910,6 +1081,7 @@ static int nf_flow_offload_tuple(struct nf_flowtable *flowtable,
+ 	struct netlink_ext_ack extack = {};
+ 	struct flow_block_cb *block_cb;
+ 	__be16 proto = ETH_P_ALL;
++	bool unsettled = false;
+ 	int err, i = 0;
+ 
+ 	nf_flow_offload_init(&cls_flow, proto, priority, cmd,
+@@ -921,7 +1093,17 @@ static int nf_flow_offload_tuple(struct nf_flowtable *flowtable,
+ 	list_for_each_entry(block_cb, block_cb_list, list) {
+ 		err = block_cb->cb(TC_SETUP_CLSFLOWER, &cls_flow,
+ 				   block_cb->cb_priv);
+-		if (err < 0)
++		/* Owner-specific results: a REPLACE that returns -EINPROGRESS
++		 * declined to install but a record it owns for this cookie
++		 * may still forward, so it counts as hardware-live. A DESTROY
++		 * that fails with anything other than "not mine" leaves such
++		 * a record behind and the flow must not be declared dead.
++		 */
++		if (cmd == FLOW_CLS_DESTROY && err < 0 &&
++		    err != -EOPNOTSUPP && err != -ENOENT)
++			unsettled = true;
++		if (err < 0 &&
++		    !(cmd == FLOW_CLS_REPLACE && err == -EINPROGRESS))
+ 			continue;
+ 
+ 		i++;
+@@ -931,7 +1113,7 @@ static int nf_flow_offload_tuple(struct nf_flowtable *flowtable,
+ 	if (cmd == FLOW_CLS_STATS)
+ 		memcpy(stats, &cls_flow.stats, sizeof(*stats));
+ 
+-	return i;
++	return unsettled ? -EBUSY : i;
+ }
+ 
+ static int flow_offload_tuple_add(struct flow_offload_work *offload,
+@@ -945,13 +1127,16 @@ static int flow_offload_tuple_add(struct flow_offload_work *offload,
+ 				     &offload->flowtable->flow_block.cb_list);
+ }
+ 
+-static void flow_offload_tuple_del(struct flow_offload_work *offload,
+-				   enum flow_offload_tuple_dir dir)
++static int flow_offload_tuple_del(struct flow_offload_work *offload,
++				  enum flow_offload_tuple_dir dir)
+ {
+-	nf_flow_offload_tuple(offload->flowtable, offload->flow, NULL, dir,
+-			      offload->flowtable->priority,
+-			      FLOW_CLS_DESTROY, NULL,
+-			      &offload->flowtable->flow_block.cb_list);
++	int ret;
++
++	ret = nf_flow_offload_tuple(offload->flowtable, offload->flow, NULL,
++				    dir, offload->flowtable->priority,
++				    FLOW_CLS_DESTROY, NULL,
++				    &offload->flowtable->flow_block.cb_list);
++	return ret < 0 ? ret : 0;
+ }
+ 
+ static int flow_offload_rule_add(struct flow_offload_work *offload,
+@@ -975,9 +1160,16 @@ static void flow_offload_work_add(struct flow_offload_work *offload)
+ 	struct nf_flow_rule *flow_rule[FLOW_OFFLOAD_DIR_MAX];
+ 	int err;
+ 
++	if (test_bit(NF_FLOW_TEARDOWN, &offload->flow->flags) ||
++	    test_bit(NF_FLOW_HW_DYING, &offload->flow->flags))
++		return;
++
+ 	err = nf_flow_offload_alloc(offload, flow_rule);
+-	if (err < 0)
++	if (err < 0) {
++		net_warn_ratelimited("nf_flow_table_offload: alloc failed err=%d flow=%p cmd=%d -- HW offload silently aborted (PR14o diagnostic)\n",
++				     err, offload->flow, offload->cmd);
+ 		return;
++	}
+ 
+ 	err = flow_offload_rule_add(offload, flow_rule);
+ 	if (err < 0)
+@@ -989,13 +1181,51 @@ static void flow_offload_work_add(struct flow_offload_work *offload)
+ 	nf_flow_offload_destroy(flow_rule);
+ }
+ 
++/* Both FINs of a closing TCP flow are punted to the CPU, but the final ACK
++ * can still be forwarded by the hardware record in the window before the
++ * delete job runs. Conntrack then never leaves LAST_ACK, where a SYN reusing
++ * the tuple is ignored instead of opening a new connection. Complete the
++ * close the swallowed ACK would have done.
++ */
++static void flow_offload_hw_close_fixup(struct flow_offload *flow)
++{
++	struct nf_conn *ct = flow->ct;
++
++	if (nf_ct_protonum(ct) != IPPROTO_TCP ||
++	    !test_bit(NF_FLOW_CLOSING, &flow->flags))
++		return;
++
++	spin_lock_bh(&ct->lock);
++	if (ct->proto.tcp.state == TCP_CONNTRACK_LAST_ACK)
++		ct->proto.tcp.state = TCP_CONNTRACK_TIME_WAIT;
++	spin_unlock_bh(&ct->lock);
++}
++
+ static void flow_offload_work_del(struct flow_offload_work *offload)
+ {
+-	clear_bit(IPS_HW_OFFLOAD_BIT, &offload->flow->ct->status);
+-	flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_ORIGINAL);
+-	if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags))
+-		flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_REPLY);
+-	set_bit(NF_FLOW_HW_DEAD, &offload->flow->flags);
++	struct flow_offload *flow = offload->flow;
++	int err, rerr = 0;
++
++	err = flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_ORIGINAL);
++	if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags))
++		rerr = flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_REPLY);
++	if (err || rerr) {
++		/* A hardware record may still forward. Keep the flow, its
++		 * cookie and its hardware-live state; clearing HW_DYING lets
++		 * gc retry the delete. Settled callbacks treat a repeated
++		 * DESTROY as "not mine". Warn once per flow so repeated GC
++		 * retries do not flood dmesg while an orphan is held.
++		 */
++		if (!test_and_set_bit(NF_FLOW_HW_DEL_WARNED, &flow->flags))
++			net_warn_ratelimited("nf_flow_table_offload: hardware delete unsettled flow=%p err=%d/%d, retained for retry\n",
++					     flow, err, rerr);
++		smp_mb__before_atomic();
++		clear_bit(NF_FLOW_HW_DYING, &flow->flags);
++		return;
++	}
++	clear_bit(IPS_HW_OFFLOAD_BIT, &flow->ct->status);
++	flow_offload_hw_close_fixup(flow);
++	set_bit(NF_FLOW_HW_DEAD, &flow->flags);
+ }
+ 
+ static void flow_offload_tuple_stats(struct flow_offload_work *offload,
+@@ -1047,6 +1277,13 @@ static void flow_offload_work_handler(struct work_struct *work)
+ 			NF_FLOW_TABLE_STAT_DEC_ATOMIC(net, count_wq_add);
+ 			break;
+ 		case FLOW_CLS_DESTROY:
++			/* Harvest the counters accrued since the last stats
++			 * poll before the hardware record is deleted, or the
++			 * tail of every offloaded flow is lost to conntrack
++			 * accounting (up to one gc interval per flow).
++			 */
++			if (offload->flowtable->flags & NF_FLOWTABLE_COUNTER)
++				flow_offload_work_stats(offload);
+ 			flow_offload_work_del(offload);
+ 			NF_FLOW_TABLE_STAT_DEC_ATOMIC(net, count_wq_del);
+ 			break;
+@@ -1057,6 +1294,22 @@ static void flow_offload_work_handler(struct work_struct *work)
+ 		default:
+ 			WARN_ON_ONCE(1);
+ 	}
++	/* A FIN/RST, reused-tuple SYN, or policy/route teardown that arrived
++	 * while this add or stats job was queued could not queue its delete
++	 * (NF_FLOW_PENDING was set) and the hardware record would then outlive
++	 * the flow until the next gc pass. Delete it here, in this work item,
++	 * while NF_FLOW_PENDING still keeps gc from freeing the flow.
++	 */
++	smp_mb();
++	if (offload->cmd != FLOW_CLS_DESTROY &&
++	    test_bit(NF_FLOW_HW, &offload->flow->flags) &&
++	    (test_bit(NF_FLOW_CLOSING, &offload->flow->flags) ||
++	     test_bit(NF_FLOW_TEARDOWN, &offload->flow->flags)) &&
++	    test_bit(IPS_HW_OFFLOAD_BIT, &offload->flow->ct->status) &&
++	    !test_bit(NF_FLOW_HW_DYING, &offload->flow->flags)) {
++		set_bit(NF_FLOW_HW_DYING, &offload->flow->flags);
++		flow_offload_work_del(offload);
++	}
+ 	smp_mb__before_atomic();
+ 	clear_bit(NF_FLOW_PENDING, &offload->flow->flags);
+ 
+@@ -1088,6 +1341,11 @@ nf_flow_offload_work_alloc(struct nf_flowtable *flowtable,
+ 	if (test_and_set_bit(NF_FLOW_PENDING, &flow->flags))
+ 		return NULL;
+ 
++	if (test_bit(NF_FLOW_HW_DEAD, &flow->flags)) {
++		clear_bit(NF_FLOW_PENDING, &flow->flags);
++		return NULL;
++	}
++
+ 	offload = kmalloc_obj(struct flow_offload_work, GFP_ATOMIC);
+ 	if (!offload) {
+ 		clear_bit(NF_FLOW_PENDING, &flow->flags);
+@@ -1163,6 +1421,12 @@ void nf_flow_offload_stats(struct nf_flowtable *flowtable,
+ 	flow_offload_queue_work(offload);
+ }
+ 
++void nf_flow_table_offload_flush_del(struct nf_flowtable *flowtable)
++{
++	if (nf_flowtable_hw_offload(flowtable))
++		flush_workqueue(nf_flow_offload_del_wq);
++}
++
+ void nf_flow_table_offload_flush_cleanup(struct nf_flowtable *flowtable)
+ {
+ 	if (nf_flowtable_hw_offload(flowtable)) {
+diff --git a/net/netfilter/nf_flow_table_path.c b/net/netfilter/nf_flow_table_path.c
+index 841f09943..7ea5520d8 100644
+--- a/net/netfilter/nf_flow_table_path.c
++++ b/net/netfilter/nf_flow_table_path.c
+@@ -3,12 +3,14 @@
+ #include <linux/module.h>
+ #include <linux/init.h>
+ #include <linux/etherdevice.h>
++#include <linux/if_arp.h>
+ #include <linux/netlink.h>
+ #include <linux/netfilter.h>
+ #include <linux/spinlock.h>
+ #include <linux/netfilter/nf_conntrack_common.h>
+ #include <linux/netfilter/nf_tables.h>
+ #include <net/ip.h>
++#include <net/xfrm.h>
+ #include <net/inet_dscp.h>
+ #include <net/netfilter/nf_tables.h>
+ #include <net/netfilter/nf_tables_core.h>
+@@ -101,10 +103,14 @@ struct nft_forward_info {
+ 
+ static bool nft_flowtable_find_dev(const struct net_device *dev,
+ 				   struct nft_flowtable *ft);
++static bool nft_flowtable_find_tunnel_dev(const struct net_device *dev,
++					  __be16 ether_type,
++					  struct nft_flowtable *ft);
+ 
+ static int nft_dev_path_info(struct net_device_path_stack *stack,
+ 			     struct nft_forward_info *info,
+-			     unsigned char *ha, struct nft_flowtable *ft)
++			     unsigned char *ha, __be16 ether_type,
++			     struct nft_flowtable *ft)
+ {
+ 	const struct net_device_path *path;
+ 	int i;
+@@ -195,7 +201,8 @@ static int nft_dev_path_info(struct net_device_path_stack *stack,
+ 	    nft_is_valid_ether_device(info->dev))
+ 		info->xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
+ 
+-	if (!nft_flowtable_find_dev(info->dev, ft))
++	if (!nft_flowtable_find_dev(info->dev, ft) &&
++	    !nft_flowtable_find_tunnel_dev(info->dev, ether_type, ft))
+ 		goto err_out;
+ 
+ 	return 0;
+@@ -222,6 +229,43 @@ static bool nft_flowtable_find_dev(const struct net_device *dev,
+ 	return found;
+ }
+ 
++/* A sit (6in4) or ip6_tnl (4in6) device stops the software path at itself so
++ * software forwarding still encapsulates through it. When the tunnel device is
++ * not listed in the flowtable, accept it if its fixed outer header resolves to
++ * a plain Ethernet underlay port that is in the flowtable. Called under
++ * rcu_read_lock().
++ */
++static bool nft_flowtable_find_tunnel_dev(const struct net_device *dev,
++					  __be16 ether_type,
++					  struct nft_flowtable *ft)
++{
++	struct net_device_path_ctx ctx = {
++		.dev = dev,
++		.ether_type = ether_type,
++		.tunnel = true,
++	};
++	struct net_device_path path = {};
++	const struct net_device *lower;
++
++	if (!dev || !dev->netdev_ops->ndo_fill_forward_path)
++		return false;
++	if (!(dev->type == ARPHRD_SIT && ether_type == htons(ETH_P_IPV6)) &&
++	    !(dev->type == ARPHRD_TUNNEL6 && ether_type == htons(ETH_P_IP)))
++		return false;
++	if (dev->netdev_ops->ndo_fill_forward_path(&ctx, &path) < 0 ||
++	    path.type != DEV_PATH_TUNNEL)
++		return false;
++
++	lower = ctx.dev;
++	if (!lower || lower->type != ARPHRD_ETHER ||
++	    !net_eq(dev_net(lower), dev_net(dev)) ||
++	    lower->netdev_ops->ndo_fill_forward_path ||
++	    !is_valid_ether_addr(path.tunnel.h_dest))
++		return false;
++
++	return nft_flowtable_find_dev(lower, ft);
++}
++
+ static int nft_dev_forward_path(const struct nft_pktinfo *pkt,
+ 				struct nf_flow_route *route,
+ 				const struct nf_conn *ct,
+@@ -235,7 +279,7 @@ static int nft_dev_forward_path(const struct nft_pktinfo *pkt,
+ 	int i;
+ 
+ 	if (nft_dev_fill_forward_path(dst, ct, dir, ha, pkt->ethertype, &stack) < 0 ||
+-	    nft_dev_path_info(&stack, &info, ha, ft) < 0)
++	    nft_dev_path_info(&stack, &info, ha, pkt->ethertype, ft) < 0)
+ 		return -ENOENT;
+ 
+ 	route->tuple[!dir].in.ifindex = info.dev->ifindex;
+@@ -269,6 +313,41 @@ static int nft_dev_forward_path(const struct nft_pktinfo *pkt,
+ 	return 0;
+ }
+ 
++/* nf_route() leaves protocol and ports out of the lookup, so IPsec policy
++ * is never consulted for the other direction (ip_route_output_flow() only
++ * calls xfrm_lookup_route() when flowi4_proto is set; IPv6's output lookup
++ * never does). A flow re-created by reply packets after a one-direction
++ * policy insert would then forward the covered direction in plaintext.
++ * Look the policy up with the flow's keys: no policy keeps @dst, an IPsec
++ * bundle replaces it, and a policy that cannot be satisfied (no SA yet,
++ * block) returns an error. As xfrm_lookup(), consumes @dst on error.
++ */
++static struct dst_entry *nft_flow_route_policy(struct net *net,
++						const struct nf_conn *ct,
++						enum ip_conntrack_dir dir,
++						struct flowi *fl,
++						struct dst_entry *dst, u8 pf)
++{
++	const struct nf_conntrack_tuple *t = &ct->tuplehash[!dir].tuple;
++
++	switch (pf) {
++	case NFPROTO_IPV4:
++		fl->u.ip4.flowi4_oif = dst->dev->ifindex;
++		fl->u.ip4.flowi4_proto = t->dst.protonum;
++		fl->u.ip4.fl4_sport = t->src.u.all;
++		fl->u.ip4.fl4_dport = ct->tuplehash[dir].tuple.src.u.all;
++		break;
++	case NFPROTO_IPV6:
++		fl->u.ip6.flowi6_oif = dst->dev->ifindex;
++		fl->u.ip6.flowi6_proto = t->dst.protonum;
++		fl->u.ip6.fl6_sport = t->src.u.all;
++		fl->u.ip6.fl6_dport = ct->tuplehash[dir].tuple.src.u.all;
++		break;
++	}
++
++	return xfrm_lookup(net, dst, fl, NULL, 0);
++}
++
+ int nft_flow_route(const struct nft_pktinfo *pkt, const struct nf_conn *ct,
+ 		   struct nf_flow_route *route, enum ip_conntrack_dir dir,
+ 		   struct nft_flowtable *ft)
+@@ -299,6 +378,10 @@ int nft_flow_route(const struct nft_pktinfo *pkt, const struct nf_conn *ct,
+ 		break;
+ 	}
+ 
++	/* A packet waiting for an SA: its direction must not bypass IPsec. */
++	if (this_dst->flags & DST_XFRM_QUEUE)
++		return -ENOENT;
++
+ 	if (!dst_hold_safe(this_dst))
+ 		return -ENOENT;
+ 
+@@ -308,6 +391,22 @@ int nft_flow_route(const struct nft_pktinfo *pkt, const struct nf_conn *ct,
+ 		return -ENOENT;
+ 	}
+ 
++	other_dst = nft_flow_route_policy(nft_net(pkt), ct, dir, &fl,
++					  other_dst, nft_pf(pkt));
++	if (IS_ERR(other_dst)) {
++		dst_release(this_dst);
++		return -ENOENT;
++	}
++
++	if (!nf_flow_snat_policy_free(nft_net(pkt), ct, dir, this_dst,
++				      pkt->skb->mark, nft_pf(pkt)) ||
++	    !nf_flow_snat_policy_free(nft_net(pkt), ct, !dir, other_dst,
++				      pkt->skb->mark, nft_pf(pkt))) {
++		dst_release(this_dst);
++		dst_release(other_dst);
++		return -ENOENT;
++	}
++
+ 	nft_default_forward_path(route, this_dst, dir);
+ 	nft_default_forward_path(route, other_dst, !dir);
+ 
+diff --git a/net/netfilter/nft_flow_offload.c b/net/netfilter/nft_flow_offload.c
+index d3c5651dd..1b4473b44 100644
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -61,6 +61,9 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
+ 	struct nf_conn *ct;
+ 	int ret;
+ 
++	if (unlikely(nf_flow_admission_fenced()))
++		goto out;
++
+ 	if (nft_flow_offload_skip(pkt->skb, nft_pf(pkt)))
+ 		goto out;
+ 
+@@ -113,6 +116,9 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
+ 	if (!flow)
+ 		goto err_flow_alloc;
+ 
++	flow->route_mark = pkt->skb->mark;
++	if (nft_pf(pkt) == NFPROTO_IPV4)
++		flow->route_dscp = ip4h_dscp(ip_hdr(pkt->skb));
+ 	flow_offload_route_init(flow, &route);
+ 	if (tcph)
+ 		flow_offload_ct_tcp(ct);
+diff --git a/net/xfrm/xfrm_device.c b/net/xfrm/xfrm_device.c
+index 3bbb970cd..6bd3aa372 100644
+--- a/net/xfrm/xfrm_device.c
++++ b/net/xfrm/xfrm_device.c
+@@ -260,11 +260,6 @@ int xfrm_dev_state_add(struct net *net, struct xfrm_state *x,
+ 		return -EINVAL;
+ 	}
+ 
+-	if (xuo->flags & XFRM_OFFLOAD_INBOUND && x->if_id) {
+-		NL_SET_ERR_MSG(extack, "XFRM if_id is not supported in RX path");
+-		return -EINVAL;
+-	}
+-
+ 	is_packet_offload = xuo->flags & XFRM_OFFLOAD_PACKET;
+ 
+ 	/* We don't yet support TFC padding. */
+@@ -306,6 +301,14 @@ int xfrm_dev_state_add(struct net *net, struct xfrm_state *x,
+ 		return (is_packet_offload) ? -EINVAL : 0;
+ 	}
+ 
++	/* With xdo_dev_packet_input, XFRM finds the interface itself. */
++	if (xuo->flags & XFRM_OFFLOAD_INBOUND && x->if_id &&
++	    !dev->xfrmdev_ops->xdo_dev_packet_input) {
++		NL_SET_ERR_MSG(extack, "XFRM if_id is not supported in RX path");
++		dev_put(dev);
++		return -EINVAL;
++	}
++
+ 	if (!is_packet_offload && x->props.flags & XFRM_STATE_ESN &&
+ 	    !dev->xfrmdev_ops->xdo_dev_state_advance_esn) {
+ 		NL_SET_ERR_MSG(extack, "Device doesn't support offload with ESN");
+@@ -417,6 +420,32 @@ int xfrm_dev_policy_add(struct net *net, struct xfrm_policy *xp,
+ }
+ EXPORT_SYMBOL_GPL(xfrm_dev_policy_add);
+ 
++int xfrm_dev_packet_output(struct xfrm_state *x, struct sk_buff *skb)
++{
++	struct net_device *dev;
++	int err = -ENODEV;
++
++	rcu_read_lock();
++	dev = READ_ONCE(x->xso.dev);
++	if (dev)
++		err = dev->xfrmdev_ops->xdo_dev_packet_output(x, skb);
++	rcu_read_unlock();
++	return err;
++}
++
++int xfrm_dev_packet_input(struct xfrm_state *x, struct sk_buff *skb)
++{
++	struct net_device *dev;
++	int err = -ENODEV;
++
++	rcu_read_lock();
++	dev = READ_ONCE(x->xso.dev);
++	if (dev)
++		err = dev->xfrmdev_ops->xdo_dev_packet_input(x, skb);
++	rcu_read_unlock();
++	return err;
++}
++
+ bool xfrm_dev_offload_ok(struct sk_buff *skb, struct xfrm_state *x)
+ {
+ 	int mtu;
+diff --git a/net/xfrm/xfrm_input.c b/net/xfrm/xfrm_input.c
+index 5ed87d513..0bfaed451 100644
+--- a/net/xfrm/xfrm_input.c
++++ b/net/xfrm/xfrm_input.c
+@@ -663,7 +663,10 @@ int xfrm_input(struct sk_buff *skb, int nexthdr, __be32 spi, int encap_type)
+ 			spin_unlock(&x->lock);
+ 			dev_hold(dev);
+ 
+-			nexthdr = x->type->input(x, skb);
++			if (x->xso.flags & XFRM_DEV_OFFLOAD_FLAG_CPU)
++				nexthdr = xfrm_dev_packet_input(x, skb);
++			else
++				nexthdr = x->type->input(x, skb);
+ 			if (nexthdr == -EINPROGRESS) {
+ 				if (async)
+ 					dev_put(dev);
+diff --git a/net/xfrm/xfrm_output.c b/net/xfrm/xfrm_output.c
+index 60ffe9549..eb2049ae2 100644
+--- a/net/xfrm/xfrm_output.c
++++ b/net/xfrm/xfrm_output.c
+@@ -505,7 +505,7 @@ static int xfrm_output_one(struct sk_buff *skb, int err)
+ 	struct xfrm_state *x = dst->xfrm;
+ 	struct net *net = xs_net(x);
+ 
+-	if (err <= 0 || x->xso.type == XFRM_DEV_OFFLOAD_PACKET)
++	if (err <= 0 || xfrm_dev_offload_bypass(&x->xso))
+ 		goto resume;
+ 
+ 	do {
+@@ -562,7 +562,10 @@ static int xfrm_output_one(struct sk_buff *skb, int err)
+ 			/* Inner headers are invalid now. */
+ 			skb->encapsulation = 0;
+ 
+-			err = x->type->output(x, skb);
++			if (x->xso.flags & XFRM_DEV_OFFLOAD_FLAG_CPU)
++				err = xfrm_dev_packet_output(x, skb);
++			else
++				err = x->type->output(x, skb);
+ 			if (err == -EINPROGRESS)
+ 				goto out;
+ 		}
+@@ -755,7 +758,7 @@ int xfrm_output(struct sock *sk, struct sk_buff *skb)
+ 	int family;
+ 	int err;
+ 
+-	family = (x->xso.type != XFRM_DEV_OFFLOAD_PACKET) ? x->outer_mode.family
++	family = !xfrm_dev_offload_bypass(&x->xso) ? x->outer_mode.family
+ 		: skb_dst(skb)->ops->family;
+ 
+ 	switch (family) {
+@@ -770,7 +773,7 @@ int xfrm_output(struct sock *sk, struct sk_buff *skb)
+ 		break;
+ 	}
+ 
+-	if (x->xso.type == XFRM_DEV_OFFLOAD_PACKET) {
++	if (xfrm_dev_offload_bypass(&x->xso)) {
+ 		if (!xfrm_dev_offload_ok(skb, x)) {
+ 			XFRM_INC_STATS(net, LINUX_MIB_XFRMOUTERROR);
+ 			kfree_skb(skb);
+@@ -793,7 +796,7 @@ int xfrm_output(struct sock *sk, struct sk_buff *skb)
+ 
+ 	secpath_reset(skb);
+ 
+-	if (xfrm_dev_offload_ok(skb, x)) {
++	if (!(x->xso.flags & XFRM_DEV_OFFLOAD_FLAG_CPU) && xfrm_dev_offload_ok(skb, x)) {
+ 		struct sec_path *sp;
+ 
+ 		sp = secpath_set(skb);
+diff --git a/net/xfrm/xfrm_policy.c b/net/xfrm/xfrm_policy.c
+index d2e938d4d..d6a555fde 100644
+--- a/net/xfrm/xfrm_policy.c
++++ b/net/xfrm/xfrm_policy.c
+@@ -2326,6 +2326,8 @@ static void __xfrm_policy_link(struct xfrm_policy *pol, int dir)
+ 
+ 	list_add(&pol->walk.all, &net->xfrm.policy_all);
+ 	WRITE_ONCE(net->xfrm.policy_count[dir], net->xfrm.policy_count[dir] + 1);
++	if (dir == XFRM_POLICY_FWD || dir == XFRM_POLICY_OUT)
++		xfrm_fwd_policy_changed();
+ 	xfrm_pol_hold(pol);
+ }
+ 
+@@ -2345,6 +2347,8 @@ static struct xfrm_policy *__xfrm_policy_unlink(struct xfrm_policy *pol,
+ 
+ 	list_del_init(&pol->walk.all);
+ 	WRITE_ONCE(net->xfrm.policy_count[dir], net->xfrm.policy_count[dir] - 1);
++	if (dir == XFRM_POLICY_FWD || dir == XFRM_POLICY_OUT)
++		xfrm_fwd_policy_changed();
+ 
+ 	return pol;
+ }
+@@ -2730,7 +2734,7 @@ static struct dst_entry *xfrm_bundle_create(struct xfrm_policy *policy,
+ 			if (xfrm[i]->props.smark.v || xfrm[i]->props.smark.m)
+ 				mark = xfrm_smark_get(fl->flowi_mark, xfrm[i]);
+ 
+-			if (xfrm[i]->xso.type != XFRM_DEV_OFFLOAD_PACKET)
++			if (!xfrm_dev_offload_bypass(&xfrm[i]->xso))
+ 				family = xfrm[i]->props.family;
+ 
+ 			oif = fl->flowi_oif ? : fl->flowi_l3mdev;
+@@ -3862,7 +3866,7 @@ int __xfrm_policy_check(struct sock *sk, int dir, struct sk_buff *skb,
+ 			tpp = stp;
+ 		}
+ 
+-		if (pol->xdo.type == XFRM_DEV_OFFLOAD_PACKET && sp == &dummy)
++		if (xfrm_dev_offload_bypass(&pol->xdo) && sp == &dummy)
+ 			/* This policy template was already checked by HW
+ 			 * and secpath was removed in __xfrm_policy_check2.
+ 			 */
+@@ -4749,6 +4753,8 @@ int xfrm_migrate(const struct xfrm_selector *sel, u8 dir, u8 type,
+ 	err = xfrm_policy_migrate(pol, m, num_migrate, extack);
+ 	if (err < 0)
+ 		goto restore_state;
++	if (dir == XFRM_POLICY_FWD || dir == XFRM_POLICY_OUT)
++		xfrm_fwd_policy_changed();
+ 
+ 	/* Stage 4 - delete old state(s) */
+ 	if (nx_cur) {
+@@ -4780,3 +4786,127 @@ int xfrm_migrate(const struct xfrm_selector *sel, u8 dir, u8 type,
+ }
+ EXPORT_SYMBOL(xfrm_migrate);
+ #endif
++
++#ifdef CONFIG_XFRM_OFFLOAD
++static atomic64_t xfrm_fwd_epoch = ATOMIC64_INIT(1);
++static DEFINE_MUTEX(xfrm_fwd_cb_lock);
++static void (*xfrm_fwd_cb)(void);
++
++static void xfrm_fwd_notify_work_fn(struct work_struct *work)
++{
++	mutex_lock(&xfrm_fwd_cb_lock);
++	if (xfrm_fwd_cb)
++		xfrm_fwd_cb();
++	mutex_unlock(&xfrm_fwd_cb_lock);
++}
++
++static DECLARE_WORK(xfrm_fwd_notify_work, xfrm_fwd_notify_work_fn);
++
++u64 xfrm_fwd_policy_epoch(void)
++{
++	return (u64)atomic64_read_acquire(&xfrm_fwd_epoch);
++}
++EXPORT_SYMBOL_GPL(xfrm_fwd_policy_epoch);
++
++void xfrm_fwd_policy_changed(void)
++{
++	(void)atomic64_inc_return(&xfrm_fwd_epoch);
++	/* The callback waits for hardware: keep it off the per-CPU pool. */
++	queue_work(system_unbound_wq, &xfrm_fwd_notify_work);
++}
++EXPORT_SYMBOL_GPL(xfrm_fwd_policy_changed);
++
++void xfrm_fwd_policy_notify_register(void (*cb)(void))
++{
++	mutex_lock(&xfrm_fwd_cb_lock);
++	xfrm_fwd_cb = cb;
++	mutex_unlock(&xfrm_fwd_cb_lock);
++}
++EXPORT_SYMBOL_GPL(xfrm_fwd_policy_notify_register);
++
++void xfrm_fwd_policy_notify_unregister(void (*cb)(void))
++{
++	mutex_lock(&xfrm_fwd_cb_lock);
++	if (xfrm_fwd_cb == cb)
++		xfrm_fwd_cb = NULL;
++	mutex_unlock(&xfrm_fwd_cb_lock);
++	flush_work(&xfrm_fwd_notify_work);
++}
++EXPORT_SYMBOL_GPL(xfrm_fwd_policy_notify_unregister);
++
++static bool xfrm_fwd_has_complex_policy(struct net *net)
++{
++	struct xfrm_policy *pol;
++	bool complex = false;
++
++	spin_lock_bh(&net->xfrm.xfrm_policy_lock);
++	list_for_each_entry(pol, &net->xfrm.policy_all, walk.all) {
++		if (pol->walk.dead)
++			continue;
++		if (xfrm_policy_id2dir(pol->index) != XFRM_POLICY_FWD)
++			continue;
++		if (pol->mark.m || pol->type != XFRM_POLICY_TYPE_MAIN ||
++		    pol->security || pol->selector.ifindex) {
++			complex = true;
++			break;
++		}
++	}
++	spin_unlock_bh(&net->xfrm.xfrm_policy_lock);
++	return complex;
++}
++
++enum xfrm_ft_fwd_result xfrm_flowtable_fwd_check(struct net *net,
++						 const struct flowi *fl,
++						 u16 family,
++						 struct xfrm_state *x)
++{
++	struct xfrm_policy *pol;
++	struct sec_path sp = {};
++	enum xfrm_ft_fwd_result res = XFRM_FT_FWD_DENY;
++
++	if (!x && !READ_ONCE(net->xfrm.policy_count[XFRM_POLICY_FWD]) &&
++	    READ_ONCE(net->xfrm.policy_default[XFRM_POLICY_FWD]) != XFRM_USERPOLICY_BLOCK)
++		return XFRM_FT_FWD_NONE;
++
++	if (x && !xfrm_selector_match(&x->sel, fl, family))
++		return XFRM_FT_FWD_DENY;
++
++	if (xfrm_fwd_has_complex_policy(net))
++		return XFRM_FT_FWD_DENY;
++
++	pol = xfrm_policy_lookup(net, fl, family, XFRM_POLICY_FWD, 0);
++	if (IS_ERR(pol))
++		return XFRM_FT_FWD_DENY;
++
++	if (!pol) {
++		if (READ_ONCE(net->xfrm.policy_default[XFRM_POLICY_FWD]) ==
++		    XFRM_USERPOLICY_BLOCK)
++			return XFRM_FT_FWD_DENY;
++		/* Tunnel SA with no matching FWD policy is rejected by
++		 * secpath_has_nontransport() in __xfrm_policy_check().
++		 */
++		return x ? XFRM_FT_FWD_DENY : XFRM_FT_FWD_NONE;
++	}
++
++	if (pol->action != XFRM_POLICY_ALLOW)
++		goto out;
++
++	if (pol->xfrm_nr == 0) {
++		/* Bypass policy: plaintext allowed, tunnel SA rejected. */
++		res = x ? XFRM_FT_FWD_DENY : XFRM_FT_FWD_NONE;
++		goto out;
++	}
++
++	if (!x || pol->xfrm_nr != 1)
++		goto out;
++
++	sp.len = 1;
++	sp.xvec[0] = x;
++	if (xfrm_policy_ok(&pol->xfrm_vec[0], &sp, 0, family, 0) == 1)
++		res = XFRM_FT_FWD_ALLOW_SA;
++out:
++	xfrm_pol_put(pol);
++	return res;
++}
++EXPORT_SYMBOL_GPL(xfrm_flowtable_fwd_check);
++#endif
+diff --git a/net/xfrm/xfrm_state.c b/net/xfrm/xfrm_state.c
+index d7b00be32..0312d9cc0 100644
+--- a/net/xfrm/xfrm_state.c
++++ b/net/xfrm/xfrm_state.c
+@@ -95,23 +95,25 @@ static unsigned int xfrm_seq_hash(struct net *net, u32 seq)
+ 	return __xfrm_seq_hash(seq, net->xfrm.state_hmask);
+ }
+ 
+-#define XFRM_STATE_INSERT(by, _n, _h, _type)                               \
+-	{                                                                  \
+-		struct xfrm_state *_x = NULL;                              \
++#define XFRM_STATE_INSERT(by, _n, _h, _type)				   \
++	{								   \
++		struct xfrm_state *_x = NULL, *_hw = NULL;		   \
+ 									   \
+-		if (_type != XFRM_DEV_OFFLOAD_PACKET) {                    \
+-			hlist_for_each_entry_rcu(_x, _h, by) {             \
+-				if (_x->xso.type == XFRM_DEV_OFFLOAD_PACKET) \
+-					continue;                          \
+-				break;                                     \
+-			}                                                  \
+-		}                                                          \
++		if (_type != XFRM_DEV_OFFLOAD_PACKET) {			   \
++			hlist_for_each_entry_rcu(_x, _h, by) {		   \
++				if (_x->xso.type != XFRM_DEV_OFFLOAD_PACKET)\
++					break;				   \
++				_hw = _x;				   \
++			}						   \
++		}							   \
+ 									   \
+-		if (!_x || _x->xso.type == XFRM_DEV_OFFLOAD_PACKET)        \
+-			/* SAD is empty or consist from HW SAs only */     \
+-			hlist_add_head_rcu(_n, _h);                        \
+-		else                                                       \
+-			hlist_add_before_rcu(_n, &_x->by);                 \
++		if (_x)							   \
++			hlist_add_before_rcu(_n, &_x->by);		   \
++		else if (_hw)						   \
++			/* HW SAs only: they stay in front */		   \
++			hlist_add_behind_rcu(_n, &_hw->by);		   \
++		else							   \
++			hlist_add_head_rcu(_n, _h);			   \
+ 	}
+ 
+ static void xfrm_hash_transfer(struct hlist_head *list,
+diff --git a/net/xfrm/xfrm_user.c b/net/xfrm/xfrm_user.c
+index 94f73349d..32ea9a00c 100644
+--- a/net/xfrm/xfrm_user.c
++++ b/net/xfrm/xfrm_user.c
+@@ -2607,11 +2607,15 @@ static int xfrm_set_default(struct sk_buff *skb, struct nlmsghdr *nlh,
+ 	if (xfrm_userpolicy_is_valid(up->in))
+ 		WRITE_ONCE(net->xfrm.policy_default[XFRM_POLICY_IN], up->in);
+ 
+-	if (xfrm_userpolicy_is_valid(up->fwd))
++	if (xfrm_userpolicy_is_valid(up->fwd)) {
+ 		WRITE_ONCE(net->xfrm.policy_default[XFRM_POLICY_FWD], up->fwd);
++		xfrm_fwd_policy_changed();
++	}
+ 
+-	if (xfrm_userpolicy_is_valid(up->out))
++	if (xfrm_userpolicy_is_valid(up->out)) {
+ 		WRITE_ONCE(net->xfrm.policy_default[XFRM_POLICY_OUT], up->out);
++		xfrm_fwd_policy_changed();
++	}
+ 
+ 	rt_genid_bump_all(net);
+ 

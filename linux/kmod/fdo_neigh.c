@@ -38,6 +38,7 @@
 #include <net/netevent.h>
 
 #include "include/fdo_internal.h"
+#include "include/fdo_neigh_compat.h"
 
 /*
  * One captured neigh event.  @dev is dev_hold()'d in the atomic notifier and
@@ -276,7 +277,10 @@ static void fdo_neigh_ev_refresh(struct fdo_neigh_event *ev)
 {
 	struct neighbour *n;
 
-	n = neigh_lookup(ev->l3_proto == FDO_FLOW_L3_IPV4 ? &arp_tbl : &nd_tbl,
+	if (!ev->dev)
+		return;
+	n = neigh_lookup(ev->l3_proto == FDO_FLOW_L3_IPV4 ?
+			 fdo_arp_table(ev->dev) : fdo_nd_table(ev->dev),
 			 ev->dst_ip, ev->dev);
 	if (!n)
 		return;
@@ -378,16 +382,16 @@ static int fdo_neigh_netevent(struct notifier_block *nb,
 
 	if (event != NETEVENT_NEIGH_UPDATE)
 		return NOTIFY_DONE;
-	if (!n)
+	if (!n || !n->dev)
 		return NOTIFY_DONE;
 
 	/* T-M6-1 piece 4: arp_tbl (IPv4) and nd_tbl (IPv6/NDISC) are the two
 	 * tables whose entries can back an offloaded next-hop.  Everything
 	 * else (e.g. DECnet-style or bridge tables) is not ours.
 	 */
-	if (n->tbl == &arp_tbl)
+	if (n->tbl == fdo_arp_table(n->dev))
 		l3_proto = FDO_FLOW_L3_IPV4;
-	else if (n->tbl == &nd_tbl)
+	else if (n->tbl == fdo_nd_table(n->dev))
 		l3_proto = FDO_FLOW_L3_IPV6;
 	else
 		return NOTIFY_DONE;

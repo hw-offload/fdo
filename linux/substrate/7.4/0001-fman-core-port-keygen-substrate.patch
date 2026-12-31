@@ -1,0 +1,5108 @@
+diff --git a/drivers/net/ethernet/freescale/fman/fman.c b/drivers/net/ethernet/freescale/fman/fman.c
+index 46cc28895..be4b313ef 100644
+--- a/drivers/net/ethernet/freescale/fman/fman.c
++++ b/drivers/net/ethernet/freescale/fman/fman.c
+@@ -20,6 +20,8 @@
+ 
+ #include "fman.h"
+ #include "fman_muram.h"
++
++#include <linux/fsl/fman_pcd.h>
+ #include "fman_keygen.h"
+ 
+ /* General defines */
+@@ -558,8 +560,12 @@ static irqreturn_t fman_bus_error(struct fman *fman, u8 __maybe_unused port_id,
+ 				  u8 __maybe_unused tnum,
+ 				  u16 __maybe_unused liodn)
+ {
+-	dev_dbg(fman->dev, "%s: FMan[%d] bus error: port_id[%d]\n",
+-		__func__, fman->state->fm_id, port_id);
++	/* F-256: was dev_dbg -- a DMA bus error wedges the issuing task and
++	 * was silent in production (churn stall #3). */
++	dev_err_ratelimited(fman->dev,
++			    "FMan[%d] DMA bus error: addr 0x%010llx port_id %u tnum %u liodn %u (F-256)\n",
++			    fman->state->fm_id, (unsigned long long)addr,
++			    port_id, tnum, liodn);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -1431,6 +1437,150 @@ static int clear_iram(struct fman *fman)
+ 	return 0;
+ }
+ 
++/* Offsets into the U-Boot-injected QEF firmware blob (property
++ * "fsl,firmware" of the "fman-firmware" child node of the fman DT node).
++ * Layout matches struct qe_firmware (Documentation/powerpc/qe_firmware.rst);
++ * only the fields needed for the FM_CTL controller-code upload are parsed.
++ */
++#define QE_FW_MAGIC_OFF		4	/* "QEF" */
++#define QE_FW_ID_OFF		8	/* char id[62], NUL-padded */
++#define QE_FW_UCODE_OFF		124	/* first struct qe_microcode entry */
++#define QE_FW_UC_IRAM_OFF	100	/* __be32 IRAM load offset */
++#define QE_FW_UC_COUNT_OFF	104	/* __be32 instruction word count */
++#define QE_FW_UC_CODE_OFF	108	/* __be32 code byte offset in blob */
++#define QE_FW_UC_MAJOR_OFF	112	/* u8 major, minor, revision */
++
++/* Upload the FMan controller (FM_CTL) microcode from the DTB into IRAM.
++ *
++ * clear_iram() wipes the image U-Boot pre-loads into IRAM, and mainline
++ * never reloads one, so the FM_CTL controllers run with empty IRAM
++ * (IREADY=0).  KeyGen hash distribution, the policer and CEETM still work
++ * (they never enter controller code), but any PCD path dispatching to
++ * FM_CTL — notably custom classification (AC_CC) — parks its FMan task
++ * and leaks the BMI FIFO allocation, freezing the RX port after ~46
++ * frames.
++ *
++ * The sequence replicates the NXP SDK LoadFmanCtrlCode()
++ * (sdk_fman/Peripherals/FM/fm.c:426-480): auto-increment stream into
++ * idata, pad to the 16-byte burst boundary, write-complete handshake on
++ * the last code word, full verify pass, then IRAM_READY.
++ *
++ * Must only run inside fman_init()'s pre-enable window (after
++ * clear_iram(), before FPM/BMI/QMI init): setting IRAM_READY on a live
++ * FMan crashes the datapath.
++ */
++static int load_fman_ctrl_code(struct fman *fman)
++{
++	struct fman_iram_regs __iomem *iram;
++	struct device_node *fw_node;
++	const u8 *blob, *ucode;
++	const __be32 *code;
++	u32 wcount, code_off, iram_off, size;
++	int blob_len, i, count, pad_words;
++
++	fw_node = of_get_child_by_name(fman->dev->of_node, "fman-firmware");
++	if (!fw_node) {
++		dev_warn(fman->dev,
++			 "%s: no fman-firmware node in DT; FM_CTL microcode not loaded (PCD custom classification unavailable)\n",
++			 __func__);
++		return 0;
++	}
++
++	blob = of_get_property(fw_node, "fsl,firmware", &blob_len);
++	of_node_put(fw_node);
++	if (!blob || blob_len < QE_FW_UCODE_OFF + QE_FW_UC_MAJOR_OFF + 4) {
++		dev_warn(fman->dev,
++			 "%s: unusable fsl,firmware property (len %d); FM_CTL microcode not loaded\n",
++			 __func__, blob ? blob_len : -1);
++		return 0;
++	}
++
++	if (blob[QE_FW_MAGIC_OFF] != 'Q' || blob[QE_FW_MAGIC_OFF + 1] != 'E' ||
++	    blob[QE_FW_MAGIC_OFF + 2] != 'F') {
++		dev_warn(fman->dev,
++			 "%s: fsl,firmware blob has bad magic; FM_CTL microcode not loaded\n",
++			 __func__);
++		return 0;
++	}
++
++	ucode = blob + QE_FW_UCODE_OFF;
++	iram_off = be32_to_cpup((const __be32 *)(ucode + QE_FW_UC_IRAM_OFF));
++	wcount = be32_to_cpup((const __be32 *)(ucode + QE_FW_UC_COUNT_OFF));
++	code_off = be32_to_cpup((const __be32 *)(ucode + QE_FW_UC_CODE_OFF));
++	size = wcount * 4;
++
++	if (!wcount || size / 4 != wcount ||
++	    code_off > (u32)blob_len || size > (u32)blob_len - code_off ||
++	    iram_off > fman->state->fm_iram_size ||
++	    size > fman->state->fm_iram_size - iram_off) {
++		dev_warn(fman->dev,
++			 "%s: implausible microcode geometry (iram_off %u count %u code_off %u blob %d); FM_CTL microcode not loaded\n",
++			 __func__, iram_off, wcount, code_off, blob_len);
++		return 0;
++	}
++
++	code = (const __be32 *)(blob + code_off);
++	iram = fman->base_addr + IMEM_OFFSET;
++
++	/* Enable auto-increment and stream the image */
++	iowrite32be(IRAM_IADD_AIE | iram_off, &iram->iadd);
++	count = 100;
++	do {
++		udelay(1);
++	} while ((ioread32be(&iram->iadd) != (IRAM_IADD_AIE | iram_off)) &&
++		 --count);
++	if (count == 0)
++		return -EBUSY;
++
++	for (i = 0; i < wcount; i++)
++		iowrite32be(be32_to_cpup(&code[i]), &iram->idata);
++
++	/* Pad to the 16-byte IRAM burst boundary (SDK fm.c:445-448) */
++	pad_words = ((16 - (size % 16)) / 4) % 4;
++	for (i = 0; i < pad_words; i++)
++		iowrite32be(0xffffffff, &iram->idata);
++
++	/* Write-complete handshake on the last code word */
++	iowrite32be(iram_off + size - 4, &iram->iadd);
++	count = 100;
++	do {
++		udelay(1);
++	} while ((ioread32be(&iram->idata) != be32_to_cpup(&code[wcount - 1])) &&
++		 --count);
++	if (count == 0)
++		return -EBUSY;
++
++	/* Full verify pass before declaring the controllers ready */
++	iowrite32be(IRAM_IADD_AIE | iram_off, &iram->iadd);
++	count = 100;
++	do {
++		udelay(1);
++	} while ((ioread32be(&iram->iadd) != (IRAM_IADD_AIE | iram_off)) &&
++		 --count);
++	if (count == 0)
++		return -EBUSY;
++	for (i = 0; i < wcount; i++) {
++		u32 word = ioread32be(&iram->idata);
++
++		if (word != be32_to_cpup(&code[i])) {
++			dev_err(fman->dev,
++				"%s: IRAM verify mismatch at word %d (read 0x%08x expect 0x%08x)\n",
++				__func__, i, word, be32_to_cpup(&code[i]));
++			return -EIO;
++		}
++	}
++
++	iowrite32be(IRAM_READY, &iram->iready);
++	udelay(1000);
++
++	dev_info(fman->dev,
++		 "FM_CTL microcode %u.%u.%u loaded (%u words): %.62s\n",
++		 ucode[QE_FW_UC_MAJOR_OFF], ucode[QE_FW_UC_MAJOR_OFF + 1],
++		 ucode[QE_FW_UC_MAJOR_OFF + 2], wcount, blob + QE_FW_ID_OFF);
++
++	return 0;
++}
++
+ static u32 get_exception_flag(enum fman_exceptions exception)
+ {
+ 	u32 bit_mask;
+@@ -1955,6 +2105,10 @@ static int fman_init(struct fman *fman)
+ 	if (clear_iram(fman) != 0)
+ 		return -EINVAL;
+ 
++	err = load_fman_ctrl_code(fman);
++	if (err != 0)
++		return err;
++
+ 	cfg->exceptions = fman->state->exceptions;
+ 
+ 	/* Init DMA Registers */
+@@ -2102,8 +2256,23 @@ int fman_set_port_params(struct fman *fman,
+ 	int err;
+ 	unsigned long flags;
+ 	u8 port_id = port_params->port_id, mac_id;
++	/* F-345: snapshot accumulated resource state for clean -EAGAIN unwind */
++	u8 saved_tasks, saved_extra_tasks, saved_open_dmas, saved_extra_open_dmas;
++	u8 saved_deq;
++	u32 saved_fifo, saved_extra_fifo;
++	u32 saved_fmbm_pp, saved_fmbm_pfs, saved_fmqm_gc;
+ 
+ 	spin_lock_irqsave(&fman->spinlock, flags);
++	saved_tasks = fman->state->accumulated_num_of_tasks;
++	saved_extra_tasks = fman->state->extra_tasks_pool_size;
++	saved_deq = fman->state->accumulated_num_of_deq_tnums;
++	saved_fifo = fman->state->accumulated_fifo_size;
++	saved_extra_fifo = fman->state->extra_fifo_pool_size;
++	saved_open_dmas = fman->state->accumulated_num_of_open_dmas;
++	saved_extra_open_dmas = fman->state->extra_open_dmas_pool_size;
++	saved_fmbm_pp = ioread32be(&fman->bmi_regs->fmbm_pp[port_id - 1]);
++	saved_fmbm_pfs = ioread32be(&fman->bmi_regs->fmbm_pfs[port_id - 1]);
++	saved_fmqm_gc = ioread32be(&fman->qmi_regs->fmqm_gc);
+ 
+ 	err = set_num_of_tasks(fman, port_params->port_id,
+ 			       &port_params->num_of_tasks,
+@@ -2170,15 +2339,30 @@ int fman_set_port_params(struct fman *fman,
+ 	if (fman->state->rev_info.major < 6)
+ 		set_port_order_restoration(fman->fpm_regs, port_id);
+ 
+-	mac_id = hw_port_id_to_sw_port_id(fman->state->rev_info.major, port_id);
+-
+-	if (port_params->max_frame_length >= fman->state->mac_mfl[mac_id]) {
+-		fman->state->port_mfl[mac_id] = port_params->max_frame_length;
+-	} else {
+-		dev_warn(fman->dev, "%s: Port (%d) max_frame_length is smaller than MAC (%d) current MTU\n",
+-			 __func__, port_id, mac_id);
+-		err = -EINVAL;
+-		goto return_err;
++	/*
++	 * ASK2 OH-port re-enqueue infra (dpaa1): O/H ports have no MAC, so
++	 * there is no per-MAC MTU to check or track here. Without this guard
++	 * hw_port_id_to_sw_port_id() -- which was only ever written for
++	 * RX/TX hw ids -- silently aliases every O/H hw id (0x02-0x07, all
++	 * below BASE_RX_PORTID) to mac_id 0, and the write below would
++	 * corrupt whichever real MAC happens to live at index 0 in
++	 * mac_mfl[]/port_mfl[]. Confirmed by reading hw_port_id_to_sw_port_id()
++	 * (fman.c) against BASE_RX_PORTID/BASE_TX_PORTID before writing this.
++	 */
++	if (port_params->port_type != FMAN_PORT_TYPE_OH) {
++		mac_id = hw_port_id_to_sw_port_id(fman->state->rev_info.major,
++						  port_id);
++
++		if (port_params->max_frame_length >=
++		    fman->state->mac_mfl[mac_id]) {
++			fman->state->port_mfl[mac_id] =
++				port_params->max_frame_length;
++		} else {
++			dev_warn(fman->dev, "%s: Port (%d) max_frame_length is smaller than MAC (%d) current MTU\n",
++				 __func__, port_id, mac_id);
++			err = -EINVAL;
++			goto return_err;
++		}
+ 	}
+ 
+ 	spin_unlock_irqrestore(&fman->spinlock, flags);
+@@ -2186,6 +2370,16 @@ int fman_set_port_params(struct fman *fman,
+ 	return 0;
+ 
+ return_err:
++	fman->state->accumulated_num_of_tasks = saved_tasks;
++	fman->state->extra_tasks_pool_size = saved_extra_tasks;
++	fman->state->accumulated_num_of_deq_tnums = saved_deq;
++	fman->state->accumulated_fifo_size = saved_fifo;
++	fman->state->extra_fifo_pool_size = saved_extra_fifo;
++	fman->state->accumulated_num_of_open_dmas = saved_open_dmas;
++	fman->state->extra_open_dmas_pool_size = saved_extra_open_dmas;
++	iowrite32be(saved_fmbm_pp, &fman->bmi_regs->fmbm_pp[port_id - 1]);
++	iowrite32be(saved_fmbm_pfs, &fman->bmi_regs->fmbm_pfs[port_id - 1]);
++	iowrite32be(saved_fmqm_gc, &fman->qmi_regs->fmqm_gc);
+ 	spin_unlock_irqrestore(&fman->spinlock, flags);
+ 	return err;
+ }
+@@ -2348,7 +2542,7 @@ EXPORT_SYMBOL(fman_get_revision);
+  */
+ u32 fman_get_qman_channel_id(struct fman *fman, u32 port_id)
+ {
+-	int i;
++	u32 i, n;
+ 
+ 	if (fman->state->rev_info.major >= 6) {
+ 		static const u32 port_ids[] = {
+@@ -2356,7 +2550,8 @@ u32 fman_get_qman_channel_id(struct fman *fman, u32 port_id)
+ 			0x2c, 0x2d, 0x2, 0x3, 0x4, 0x5, 0x7, 0x7
+ 		};
+ 
+-		for (i = 0; i < fman->state->num_of_qman_channels; i++) {
++		n = min_t(u32, fman->state->num_of_qman_channels, ARRAY_SIZE(port_ids));
++		for (i = 0; i < n; i++) {
+ 			if (port_ids[i] == port_id)
+ 				break;
+ 		}
+@@ -2366,13 +2561,14 @@ u32 fman_get_qman_channel_id(struct fman *fman, u32 port_id)
+ 			0x2, 0x3, 0x4, 0x5, 0x7, 0x7
+ 		};
+ 
+-		for (i = 0; i < fman->state->num_of_qman_channels; i++) {
++		n = min_t(u32, fman->state->num_of_qman_channels, ARRAY_SIZE(port_ids));
++		for (i = 0; i < n; i++) {
+ 			if (port_ids[i] == port_id)
+ 				break;
+ 		}
+ 	}
+ 
+-	if (i == fman->state->num_of_qman_channels)
++	if (i == n)
+ 		return 0;
+ 
+ 	return fman->state->qman_channel_base + i;
+@@ -2497,6 +2693,210 @@ struct fman *fman_bind(struct device *fm_dev)
+ }
+ EXPORT_SYMBOL(fman_bind);
+ 
++/**
++ * fman_get_muram
++ * @fman: A pointer to FMan device
++ *
++ * Return: A pointer to the FMan MURAM allocator handle, suitable for use
++ *         with fman_muram_alloc()/free_mem(). Used by in-kernel users
++ *         that need to claim a MURAM region (e.g. fman_pcd.c).
++ */
++struct muram_info *fman_get_muram(struct fman *fman)
++{
++	return fman ? fman->muram : NULL;
++}
++EXPORT_SYMBOL_GPL(fman_get_muram);
++
++/**
++ * fman_get_pcd
++ * @fman: A pointer to FMan device
++ *
++ * Return: A pointer to the FMan PCD subsystem handle (struct fman_pcd) or
++ *         NULL if PCD init failed at probe time. Used by consumers to
++ *         install exact-match flow rules into the FMan PCD pipeline.
++ */
++struct fman_pcd *fman_get_pcd(struct fman *fman)
++{
++	return fman ? fman->pcd : NULL;
++}
++EXPORT_SYMBOL_GPL(fman_get_pcd);
++
++/**
++ * fman_get_dev
++ * @fman: A pointer to FMan device
++ *
++ * Return: The struct device that owns this FMan instance, or NULL. Used
++ *         by fman_pcd.c for dev_err/info without forcing fman_pcd to walk
++ *         dts_params directly.
++ */
++struct device *fman_get_dev(struct fman *fman)
++{
++	return fman ? fman->dev : NULL;
++}
++EXPORT_SYMBOL_GPL(fman_get_dev);
++
++/**
++ * fman_get_fpm_extc
++ * @fman: A pointer to FMan device
++ *
++ * Return: raw FMFP_EXTC (FPM External Requests Control, CCSR
++ *         offset 0x074) register value. struct fman_fpm_regs is
++ *         only fully defined in this file -- fman_pcd.c's fe_extc
++ *         debugfs probe (F-167) cannot dereference fpm_regs
++ *         directly, same reason fman_get_dev() etc exist.
++ */
++u32 fman_get_fpm_extc(struct fman *fman)
++{
++	return ioread32be(&fman->fpm_regs->fmfp_extc);
++}
++EXPORT_SYMBOL_GPL(fman_get_fpm_extc);
++
++/**
++ * fman_set_fpm_extc
++ * @fman: A pointer to FMan device
++ * @val: value to write to FMFP_EXTC
++ *
++ * Raw write to FMFP_EXTC. See fman_get_fpm_extc().
++ */
++void fman_set_fpm_extc(struct fman *fman, u32 val)
++{
++	iowrite32be(val, &fman->fpm_regs->fmfp_extc);
++}
++EXPORT_SYMBOL_GPL(fman_set_fpm_extc);
++
++/* Serialize the global INV0 request. A pending request has no provable
++ * owner; never reassert it or claim its completion as this call's barrier.
++ * Once ownership is uncertain, retain affected state until cold boot.
++ */
++int fman_fpm_extc_sync(struct fman *fman, u32 *value,
++			       unsigned int *polls)
++{
++	const u32 inv0 = 0x80000000U;
++	const unsigned int poll_max = 100000U;
++	u32 extc;
++	unsigned int i;
++	int err = 0;
++
++	if (!fman || !value || !polls)
++		return -EINVAL;
++	mutex_lock(&fman->inv0_lock);
++	*polls = 0;
++	extc = fman_get_fpm_extc(fman);
++	if (READ_ONCE(fman->inv0_faulted)) {
++		err = -ESHUTDOWN;
++		goto out;
++	}
++	if (extc & inv0) {
++		WRITE_ONCE(fman->inv0_faulted, true);
++		err = -EBUSY;
++		goto out;
++	}
++	fman_set_fpm_extc(fman, inv0);
++	for (i = 0; i < poll_max; i++) {
++		extc = fman_get_fpm_extc(fman);
++		if (!(extc & inv0))
++			break;
++		udelay(1);
++	}
++	*polls = i == poll_max ? poll_max : i + 1;
++	if (extc & inv0) {
++		WRITE_ONCE(fman->inv0_faulted, true);
++		err = -ETIMEDOUT;
++	}
++out:
++	*value = extc;
++	mutex_unlock(&fman->inv0_lock);
++	return err;
++}
++EXPORT_SYMBOL_GPL(fman_fpm_extc_sync);
++
++void fman_fpm_inv0_poison(struct fman *fman)
++{
++	if (fman)
++		WRITE_ONCE(fman->inv0_faulted, true);
++}
++EXPORT_SYMBOL_GPL(fman_fpm_inv0_poison);
++
++bool fman_fpm_inv0_faulted(struct fman *fman)
++{
++	return !fman || READ_ONCE(fman->inv0_faulted);
++}
++EXPORT_SYMBOL_GPL(fman_fpm_inv0_faulted);
++
++/* F-356: read-only FPM stall status for the W4-2 applicability check
++ * (RM 5.7.3.25 FMFP_PSn, 5.7.3.38 FMFP_TSn). An index out of range reads
++ * as all ones, which callers treat as stalled. */
++u32 fman_get_fpm_port_status(struct fman *fman, u8 port_id)
++{
++	if (!fman || port_id >= ARRAY_SIZE(fman->fpm_regs->fmfp_ps))
++		return U32_MAX;
++	return ioread32be(&fman->fpm_regs->fmfp_ps[port_id]);
++}
++EXPORT_SYMBOL_GPL(fman_get_fpm_port_status);
++
++u32 fman_get_fpm_task_status(struct fman *fman, u8 tnum)
++{
++	if (!fman || tnum >= ARRAY_SIZE(fman->fpm_regs->fmfp_ts))
++		return U32_MAX;
++	return ioread32be(&fman->fpm_regs->fmfp_ts[tnum]);
++}
++EXPORT_SYMBOL_GPL(fman_get_fpm_task_status);
++
++/* F-215/F-292: RX and O/H callers hold cc_port_lock across the
++ * first-port check, register programming and transition accounting. */
++u8 fman_cc_engaged_get(struct fman *fman)
++{
++	if (!fman)
++		return 0;
++	lockdep_assert_held(&fman->cc_port_lock);
++	return fman->cc_engaged_ports;
++}
++EXPORT_SYMBOL_GPL(fman_cc_engaged_get);
++
++void fman_cc_engaged_inc(struct fman *fman)
++{
++	if (!fman)
++		return;
++	lockdep_assert_held(&fman->cc_port_lock);
++	fman->cc_engaged_ports++;
++}
++EXPORT_SYMBOL_GPL(fman_cc_engaged_inc);
++
++void fman_cc_engaged_dec(struct fman *fman)
++{
++	if (!fman)
++		return;
++	lockdep_assert_held(&fman->cc_port_lock);
++	if (fman->cc_engaged_ports)
++		fman->cc_engaged_ports--;
++}
++EXPORT_SYMBOL_GPL(fman_cc_engaged_dec);
++
++/**
++ * fman_get_id
++ * @fman: A pointer to FMan device
++ *
++ * Return: The FMan instance id (0 on LS1046A's single FMan; non-zero on
++ *         multi-FMan SoCs). Used for debugfs subdirectory naming.
++ */
++u8 fman_get_id(struct fman *fman)
++{
++	return fman ? fman->dts_params.id : 0;
++}
++EXPORT_SYMBOL_GPL(fman_get_id);
++
++/**
++ * fman_pcd_release_action
++ * @arg: the struct fman_pcd * to release (devres trampoline)
++ *
++ * devm_add_action_or_reset() callback wrapper so the release runs at
++ * the right point in the unwind even if probe later fails.
++ */
++static void fman_pcd_release_action(void *arg)
++{
++	fman_pcd_release((struct fman_pcd *)arg);
++}
++
+ #ifdef CONFIG_DPAA_ERRATUM_A050385
+ bool fman_has_errata_a050385(void)
+ {
+@@ -2702,6 +3102,8 @@ static struct fman *read_dts_node(struct platform_device *of_dev)
+ 	fman = kzalloc_obj(*fman);
+ 	if (!fman)
+ 		return ERR_PTR(-ENOMEM);
++	mutex_init(&fman->cc_port_lock);
++	mutex_init(&fman->inv0_lock);
+ 
+ 	fm_node = of_node_get(of_dev->dev.of_node);
+ 
+@@ -2871,6 +3273,31 @@ static int fman_probe(struct platform_device *of_dev)
+ 
+ 	dev_set_drvdata(dev, fman);
+ 
++	/*
++	 * Initialise the PCD subsystem. fman->muram is live at this point
++	 * (fman_config() called fman_muram_init()). On failure leave
++	 * fman->pcd as NULL; consumers (via fman_get_pcd()) handle that
++	 * gracefully. Teardown registered with devres so unbind/probe-fail
++	 * paths run fman_pcd_release() automatically.
++	 */
++	{
++		struct fman_pcd *pcd = fman_pcd_init(fman);
++
++		if (IS_ERR(pcd)) {
++			dev_warn(dev,
++				 "FMan%d: PCD subsystem init failed (err %ld) - continuing without PCD\n",
++				 fman->dts_params.id, PTR_ERR(pcd));
++		} else {
++			fman->pcd = pcd;
++			if (devm_add_action_or_reset(dev,
++						     fman_pcd_release_action, pcd)) {
++				dev_warn(dev, "FMan%d: cannot register PCD teardown\n",
++					 fman->dts_params.id);
++				fman->pcd = NULL;
++			}
++		}
++	}
++
+ 	dev_dbg(dev, "FMan%d probed\n", fman->dts_params.id);
+ 
+ 	return 0;
+@@ -2888,6 +3315,9 @@ static struct platform_driver fman_driver = {
+ 	.driver = {
+ 		.name = "fsl-fman",
+ 		.of_match_table = fman_match,
++		/* F-278: no sysfs unbind; board config disables OF_OVERLAY
++		 * because fman_pcd_release() cannot veto live devres teardown. */
++		.suppress_bind_attrs = true,
+ 	},
+ 	.probe = fman_probe,
+ };
+diff --git a/drivers/net/ethernet/freescale/fman/fman.h b/drivers/net/ethernet/freescale/fman/fman.h
+index 74eb62eba..4f0cc2870 100644
+--- a/drivers/net/ethernet/freescale/fman/fman.h
++++ b/drivers/net/ethernet/freescale/fman/fman.h
+@@ -8,6 +8,7 @@
+ #define __FM_H
+ 
+ #include <linux/io.h>
++#include <linux/mutex.h>
+ #include <linux/interrupt.h>
+ #include <linux/of_irq.h>
+ 
+@@ -83,6 +84,15 @@ struct fman; /* FMan data */
+ enum fman_port_type {
+ 	FMAN_PORT_TYPE_TX = 0,	/* TX Port */
+ 	FMAN_PORT_TYPE_RX,	/* RX Port */
++	/*
++	 * Offline/Host-command (O/H) port -- RM 5.3.1 "FMan Hardware Ports
++	 * Types". No MAC; dequeues re-circulated frames from QMan, walks
++	 * Parser/KeyGen/CC via its own FMBM_O* BMI register block, then
++	 * re-enqueues. ASK2 OH-port re-enqueue infra (dpaa1); see
++	 * plans/ASK2-VLAN-REARCH.md and the board-patch series near
++	 * 0175-fman-port-oh-type.patch for the bring-up this unlocks.
++	 */
++	FMAN_PORT_TYPE_OH,
+ };
+ 
+ struct fman_rev_info {
+@@ -316,6 +326,13 @@ struct fman {
+ 	struct fman_cfg *cfg;
+ 	struct muram_info *muram;
+ 	struct fman_keygen *keygen;
++	/* F-292: serialize RX/OH CC port transitions. */
++	struct mutex cc_port_lock;
++	/* F-293: serialize and poison global INV0; timeout requires cold-boot recovery. */
++	struct mutex inv0_lock;
++	bool inv0_faulted;
++	/* Number of managed RX and O/H ports with a CC base. */
++	u8 cc_engaged_ports;
+ 	/* cam section in muram */
+ 	unsigned long cam_offset;
+ 	size_t cam_size;
+@@ -327,6 +344,9 @@ struct fman {
+ 	u32 liodn_offset[64];
+ 
+ 	struct fman_dts_params dts_params;
++
++	/* PCD subsystem state (managed by fman_pcd_init/release). */
++	struct fman_pcd *pcd;
+ };
+ 
+ /* Structure for port-FM communication during fman_port_init. */
+@@ -380,5 +400,24 @@ bool fman_has_errata_a050385(void);
+ #endif
+ 
+ struct fman *fman_bind(struct device *dev);
++struct muram_info *fman_get_muram(struct fman *fman);
++
++struct fman_pcd;
++struct fman_pcd *fman_get_pcd(struct fman *fman);
++struct device *fman_get_dev(struct fman *fman);
++u32 fman_get_fpm_extc(struct fman *fman);
++void fman_set_fpm_extc(struct fman *fman, u32 val);
++int fman_fpm_extc_sync(struct fman *fman, u32 *value,
++			       unsigned int *polls);
++void fman_fpm_inv0_poison(struct fman *fman);
++bool fman_fpm_inv0_faulted(struct fman *fman);
++/* F-356 */
++u32 fman_get_fpm_port_status(struct fman *fman, u8 port_id);
++u32 fman_get_fpm_task_status(struct fman *fman, u8 tnum);
++/* F-215: per-FMan engaged-port counter accessors (gate the INV0 SYNC). */
++u8 fman_cc_engaged_get(struct fman *fman);
++void fman_cc_engaged_inc(struct fman *fman);
++void fman_cc_engaged_dec(struct fman *fman);
++u8 fman_get_id(struct fman *fman);
+ 
+ #endif /* __FM_H */
+diff --git a/drivers/net/ethernet/freescale/fman/fman_keygen.c b/drivers/net/ethernet/freescale/fman/fman_keygen.c
+index 74641348d..58bb97962 100644
+--- a/drivers/net/ethernet/freescale/fman/fman_keygen.c
++++ b/drivers/net/ethernet/freescale/fman/fman_keygen.c
+@@ -5,9 +5,11 @@
+ 
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
++#include <linux/delay.h>
+ #include <linux/slab.h>
+ 
+ #include "fman_keygen.h"
++#include "fman_keygen_internal.h"
+ 
+ /* Maximum number of HW Ports */
+ #define FMAN_MAX_NUM_OF_HW_PORTS		64
+@@ -90,9 +92,50 @@
+ 
+ /* NIA values */
+ #define NIA_ENG_BMI			0x00500000
++#define NIA_ENG_PLCR			0x004C0000
++/* KGSE_MODE NIA action bit: select the policer profile id in the low bits of
++ * the mode NIA as an ABSOLUTE (global) profile slot rather than a per-port
++ * relative index resolved through the (unprogrammed) FMPL_PMR window. Matches
++ * the SDK CC/keygen->policer path (fm_plcr.c: nia |= NIA_ENG_PLCR |
++ * NIA_PLCR_ABSOLUTE | absoluteProfileId). RM 8.7.4. Fits KG_NIA_AC_MASK.
++ */
++#define NIA_PLCR_ABSOLUTE		0x00008000
+ #define NIA_BMI_AC_ENQ_FRAME		0x00000002
+ #define ENQUEUE_KG_DFLT_NIA		(NIA_ENG_BMI | NIA_BMI_AC_ENQ_FRAME)
+ 
++/* KGSE_MODE next-action selector: when set, the scheme's next engine is the
++ * Policer (the mode NIA points at NIA_ENG_PLCR and KGSE_PPC carries the
++ * absolute profile id). When clear, the default BMI-enqueue path is used.
++ * RM 8.7.4 (KGSE_MODE). 0xC04C0000 = EN | NIA_PLCR_SELECT | NIA_ENG_PLCR.
++ */
++#define KG_SCH_MODE_NIA_PLCR		0x40000000
++
++/* Coarse Classification (CC) chaining - HW-PROVEN recipe (LS1046A FMan v3,
++ * silicon captures 2026-05-23/25): the KGSE_MODE NIA must STAY at the BMI
++ * direct-enqueue default (EN | NIA_ENG_BMI | NIA_BMI_AC_ENQ_FRAME =
++ * 0x80500002).  The CC walk is dispatched IMPLICITLY whenever KGSE_CCBS is
++ * non-zero: CCBS carries the MURAM byte offset of the CC root group table,
++ * and the optional CCOBASE field (KGSE_MODE bits 30:24, SDK fm_kg.c)
++ * selects the group index within it (0 for the single-group static tree of
++ * board patch 0098).  The alternative theory - flipping the NIA engine
++ * bits to FM_CTL|AC_CC (mode 0x80000006/0x80000000) - was DISPROVEN on
++ * hardware: it stalled dispatch at a few hundred frames, while the
++ * CCBS-only graft carried 24M+ frames through CC match -> silicon forward.
++ * The USDPAA SDK concurs: it keeps NIA = BMI|ENQ_FRAME when grafting and
++ * only ORs in CCOBASE.
++ */
++#define KG_SCH_MODE_CCOBASE_SHIFT	24
++
++/* Next-engine = real Coarse-Classification AC_CC dispatch (board 0133,
++ * Fork-B FE-VM arm).  Re-added after 0118 dropped them: with these the
++ * KGSE_MODE NIA flips to FM_CTL|AC_CC (0x80000006) so the FMan
++ * controller walks the CC root named by the port's FMBM_RCCB.  Used
++ * only by next_engine==3 (the FE_ENTER arm); the CCBS implicit-walk
++ * graft (next_engine==2) is untouched.
++ */
++#define NIA_ENG_FM_CTL			0x00000000
++#define NIA_FM_CTL_AC_CC		0x00000006
++
+ /* Hard-coded configuration:
+  * These values are used as hard-coded values for KeyGen configuration
+  * and they replace user selections for this hard-coded version
+@@ -193,44 +236,6 @@ struct fman_kg_regs {
+ 	u32 fmkg_ar;	/* 0x1FC: KeyGen Action Register */
+ };
+ 
+-/* KeyGen Scheme data */
+-struct keygen_scheme {
+-	bool used;	/* Specifies if this scheme is used */
+-	u8 hw_port_id;
+-		/* Hardware port ID
+-		 * schemes sharing between multiple ports is not
+-		 * currently supported
+-		 * so we have only one port id bound to a scheme
+-		 */
+-	u32 base_fqid;
+-		/* Base FQID:
+-		 * Must be between 1 and 2^24-1
+-		 * If hash is used and an even distribution is
+-		 * expected according to hash_fqid_count,
+-		 * base_fqid must be aligned to hash_fqid_count
+-		 */
+-	u32 hash_fqid_count;
+-		/* FQ range for hash distribution:
+-		 * Must be a power of 2
+-		 * Represents the range of queues for spreading
+-		 */
+-	bool use_hashing;	/* Usage of Hashing and spreading over FQ */
+-	bool symmetric_hash;	/* Symmetric Hash option usage */
+-	u8 hashShift;
+-		/* Hash result right shift.
+-		 * Select the 24 bits out of the 64 hash result.
+-		 * 0 means using the 24 LSB's, otherwise
+-		 * use the 24 LSB's after shifting right
+-		 */
+-	u32 match_vector;	/* Match Vector */
+-};
+-
+-/* KeyGen driver data */
+-struct fman_keygen {
+-	struct keygen_scheme schemes[FM_KG_MAX_NUM_OF_SCHEMES];
+-				/* Array of schemes */
+-	struct fman_kg_regs __iomem *keygen_regs;	/* KeyGen registers */
+-};
+ 
+ /* keygen_write_ar_wait
+  *
+@@ -242,17 +247,44 @@ struct fman_keygen {
+  *
+  * Return: Zero for success or error code in case of failure
+  */
+-static int keygen_write_ar_wait(struct fman_kg_regs __iomem *regs, u32 fmkg_ar)
++/*
++ * The caller holds indirect_lock, or owns the unpublished init instance.
++ * A foreign outstanding action is as uncertain as one of our own timeouts.
++ */
++static int keygen_indirect_ready(struct fman_keygen *keygen)
+ {
+-	iowrite32be(fmkg_ar, &regs->fmkg_ar);
+-
+-	/* Wait for GO bit field to be idle */
+-	while (fmkg_ar & FM_KG_KGAR_GO)
+-		fmkg_ar = ioread32be(&regs->fmkg_ar);
++	if (keygen->indirect_faulted)
++		return -ESHUTDOWN;
++	if (ioread32be(&keygen->keygen_regs->fmkg_ar) & FM_KG_KGAR_GO) {
++		keygen->indirect_faulted = true;
++		pr_err("KeyGen action already outstanding; indirect window fenced\n");
++		return -EBUSY;
++	}
++	return 0;
++}
+ 
+-	if (fmkg_ar & FM_KG_KGAR_ERR)
+-		return -EINVAL;
++static int keygen_write_ar_wait(struct fman_keygen *keygen, u32 fmkg_ar)
++{
++	struct fman_kg_regs __iomem *regs = keygen->keygen_regs;
++	unsigned int i;
+ 
++	iowrite32be(fmkg_ar, &regs->fmkg_ar);
++	for (i = 0; i < 100000; i++) {
++		fmkg_ar = ioread32be(&regs->fmkg_ar);
++		if (!(fmkg_ar & FM_KG_KGAR_GO))
++			break;
++		udelay(1);
++	}
++	if (fmkg_ar & FM_KG_KGAR_GO) {
++		keygen->indirect_faulted = true;
++		pr_err("KeyGen action timed out; indirect window fenced\n");
++		return -ETIMEDOUT;
++	}
++	if (fmkg_ar & FM_KG_KGAR_ERR) {
++		keygen->indirect_faulted = true;
++		pr_err("KeyGen action failed; indirect window fenced\n");
++		return -EIO;
++	}
+ 	return 0;
+ }
+ 
+@@ -367,13 +399,19 @@ static void keygen_write_cpp(struct fman_kg_regs __iomem *regs, u32 cpp)
+  *
+  * Return: Zero for success or error code in case of failure
+  */
+-static int keygen_write_scheme(struct fman_kg_regs __iomem *regs, u8 scheme_id,
++static int keygen_write_scheme(struct fman_keygen *keygen, u8 scheme_id,
+ 			       struct fman_kg_scheme_regs *scheme_regs,
+-				bool update_counter)
++			       bool update_counter)
+ {
++	struct fman_kg_regs __iomem *regs = keygen->keygen_regs;
+ 	u32 ar_reg;
+ 	int err, i;
+ 
++	mutex_lock(&keygen->indirect_lock);
++	err = keygen_indirect_ready(keygen);
++	if (err)
++		goto out;
++
+ 	/* Write indirect scheme registers */
+ 	iowrite32be(scheme_regs->kgse_mode, &regs->fmkg_sch.kgse_mode);
+ 	iowrite32be(scheme_regs->kgse_ekfc, &regs->fmkg_sch.kgse_ekfc);
+@@ -397,13 +435,46 @@ static int keygen_write_scheme(struct fman_kg_regs __iomem *regs, u8 scheme_id,
+ 
+ 	/* Write AR (Action register) */
+ 	ar_reg = build_ar_scheme(scheme_id, update_counter, true);
+-	err = keygen_write_ar_wait(regs, ar_reg);
+-	if (err != 0) {
+-		pr_err("Writing Action Register failed\n");
++	err = keygen_write_ar_wait(keygen, ar_reg);
++out:
++	mutex_unlock(&keygen->indirect_lock);
++	return err;
++}
++
++/* F-323: read back all scheme registers via indirect AR (indirect_lock held). */
++static int keygen_read_scheme_locked(struct fman_keygen *keygen, u8 scheme_id,
++				     struct fman_kg_scheme_regs *out)
++{
++	struct fman_kg_regs __iomem *regs = keygen->keygen_regs;
++	u32 ar_reg;
++	int err, i;
++
++	err = keygen_indirect_ready(keygen);
++	if (err)
++		return err;
++	ar_reg = build_ar_scheme(scheme_id, false, false);
++	err = keygen_write_ar_wait(keygen, ar_reg);
++	if (err)
+ 		return err;
+-	}
+ 
+-	return err;
++	out->kgse_mode = ioread32be(&regs->fmkg_sch.kgse_mode);
++	out->kgse_ekfc = ioread32be(&regs->fmkg_sch.kgse_ekfc);
++	out->kgse_ekdv = ioread32be(&regs->fmkg_sch.kgse_ekdv);
++	out->kgse_bmch = ioread32be(&regs->fmkg_sch.kgse_bmch);
++	out->kgse_bmcl = ioread32be(&regs->fmkg_sch.kgse_bmcl);
++	out->kgse_fqb  = ioread32be(&regs->fmkg_sch.kgse_fqb);
++	out->kgse_hc   = ioread32be(&regs->fmkg_sch.kgse_hc);
++	out->kgse_ppc  = ioread32be(&regs->fmkg_sch.kgse_ppc);
++	for (i = 0; i < FM_KG_NUM_OF_GENERIC_REGS; i++)
++		out->kgse_gec[i] = ioread32be(&regs->fmkg_sch.kgse_gec[i]);
++	out->kgse_spc  = ioread32be(&regs->fmkg_sch.kgse_spc);
++	out->kgse_dv0  = ioread32be(&regs->fmkg_sch.kgse_dv0);
++	out->kgse_dv1  = ioread32be(&regs->fmkg_sch.kgse_dv1);
++	out->kgse_ccbs = ioread32be(&regs->fmkg_sch.kgse_ccbs);
++	out->kgse_mv   = ioread32be(&regs->fmkg_sch.kgse_mv);
++	out->kgse_om   = ioread32be(&regs->fmkg_sch.kgse_om);
++	out->kgse_vsp  = ioread32be(&regs->fmkg_sch.kgse_vsp);
++	return 0;
+ }
+ 
+ /* get_free_scheme_id
+@@ -455,46 +526,95 @@ static struct keygen_scheme *get_scheme(struct fman_keygen *keygen,
+  *
+  * Return: Zero for success or error code in case of failure
+  */
+-static int keygen_bind_port_to_schemes(struct fman_keygen *keygen,
+-				       u8 scheme_id,
+-					bool bind)
++int keygen_bind_port_to_schemes(struct fman_keygen *keygen,
++			       u8 scheme_id, bool bind)
+ {
+-	struct fman_kg_regs __iomem *keygen_regs = keygen->keygen_regs;
++	struct fman_kg_regs __iomem *regs = keygen->keygen_regs;
+ 	struct keygen_scheme *scheme;
+-	u32 ar_reg;
+-	u32 schemes_vector = 0;
++	u32 ar_reg, schemes_vector;
+ 	int err;
+ 
++	mutex_lock(&keygen->indirect_lock);
++	err = keygen_indirect_ready(keygen);
++	if (err)
++		goto out;
+ 	scheme = get_scheme(keygen, scheme_id);
+-	if (!scheme) {
+-		pr_err("Requested Scheme does not exist\n");
+-		return -EINVAL;
+-	}
+-	if (!scheme->used) {
++	if (!scheme || !scheme->used) {
+ 		pr_err("Cannot bind port to an invalid scheme\n");
+-		return -EINVAL;
++		err = -EINVAL;
++		goto out;
+ 	}
+-
+-	schemes_vector |= 1 << (31 - scheme_id);
+-
++	schemes_vector = 1U << (31 - scheme_id);
+ 	ar_reg = build_ar_bind_scheme(scheme->hw_port_id, false);
+-	err = keygen_write_ar_wait(keygen_regs, ar_reg);
+-	if (err != 0) {
+-		pr_err("Reading Action Register failed\n");
+-		return err;
+-	}
+-
+-	keygen_write_sp(keygen_regs, schemes_vector, bind);
+-
++	err = keygen_write_ar_wait(keygen, ar_reg);
++	if (err)
++		goto out;
++	keygen_write_sp(regs, schemes_vector, bind);
+ 	ar_reg = build_ar_bind_scheme(scheme->hw_port_id, true);
+-	err = keygen_write_ar_wait(keygen_regs, ar_reg);
+-	if (err != 0) {
+-		pr_err("Writing Action Register failed\n");
+-		return err;
+-	}
++	err = keygen_write_ar_wait(keygen, ar_reg);
++out:
++	mutex_unlock(&keygen->indirect_lock);
++	return err;
++}
++EXPORT_SYMBOL_GPL(keygen_bind_port_to_schemes);
++
++#define FM_KG_KGAR_CLS_PLAN_WSEL_SHIFT	8
++/* F-214: classification-plan entry group 0 = pass-all (0xffffffff).
++ * Mainline binds every port CPP=0 but never writes a CP-entry mask, so
++ * QLCV = CP_entry0_mask & LCV can be zeroed by an uninitialized CP RAM
++ * word -> every kgse_mv!=0 scheme misses (FM_FD_ERR_NO_SCHEME). The
++ * vendor's empty NetEnv group writes 0xffffffff into all 8 CP entries.
++ * This ports that one write for @hw_port_id's selected group 0.
++ * Returns 0 / -EINVAL / -EIO(readback).
++ */
++int keygen_cls_plan0_passall(struct fman_keygen *keygen, u8 hw_port_id)
++{
++	struct fman_kg_regs __iomem *regs;
++	u32 ar, rv;
++	int i, err;
+ 
+-	return 0;
++	if (!keygen || !keygen->keygen_regs)
++		return -EINVAL;
++	mutex_lock(&keygen->indirect_lock);
++	err = keygen_indirect_ready(keygen);
++	/* Rewriting group 0 with another port live wedges that port (F-214). */
++	if (err || keygen->cls_plan0_passall)
++		goto out;
++	regs = keygen->keygen_regs;
++	for (i = 0; i < 8; i++)
++		iowrite32be(0xffffffff, &regs->fmkg_indirect[i]);
++	ar = FM_KG_KGAR_GO | FM_KG_KGAR_WRITE |
++	     FM_KG_KGAR_SEL_CLS_PLAN_ENTRY |
++	     ((u32)0 << FM_KG_KGAR_NUM_SHIFT) |
++	     ((u32)0xff << FM_KG_KGAR_CLS_PLAN_WSEL_SHIFT) |
++	     (u32)hw_port_id;
++	err = keygen_write_ar_wait(keygen, ar);
++	if (err)
++		goto out;
++	ar = FM_KG_KGAR_GO | FM_KG_KGAR_READ |
++	     FM_KG_KGAR_SEL_CLS_PLAN_ENTRY |
++	     ((u32)0 << FM_KG_KGAR_NUM_SHIFT) |
++	     ((u32)0xff << FM_KG_KGAR_CLS_PLAN_WSEL_SHIFT) |
++	     (u32)hw_port_id;
++	err = keygen_write_ar_wait(keygen, ar);
++	if (err)
++		goto out;
++	rv = ioread32be(&regs->fmkg_indirect[0]);
++	if (rv != 0xffffffff) {
++		keygen->indirect_faulted = true;
++		pr_err("KeyGen cls-plan0 readback 0x%08x != 0xffffffff; indirect window fenced\n",
++		       rv);
++		err = -EIO;
++		goto out;
++	}
++	keygen->cls_plan0_passall = true;
++	pr_info("fman_keygen: F-214 cls-plan group0 pass-all set once (via port 0x%02x)\n",
++		hw_port_id);
++out:
++	mutex_unlock(&keygen->indirect_lock);
++	return err;
+ }
++EXPORT_SYMBOL_GPL(keygen_cls_plan0_passall);
+ 
+ /* keygen_scheme_setup
+  *
+@@ -506,10 +626,9 @@ static int keygen_bind_port_to_schemes(struct fman_keygen *keygen,
+  *
+  * Return: Zero for success or error code in case of failure
+  */
+-static int keygen_scheme_setup(struct fman_keygen *keygen, u8 scheme_id,
++int keygen_scheme_setup(struct fman_keygen *keygen, u8 scheme_id,
+ 			       bool enable)
+ {
+-	struct fman_kg_regs __iomem *keygen_regs = keygen->keygen_regs;
+ 	struct fman_kg_scheme_regs scheme_regs;
+ 	struct keygen_scheme *scheme;
+ 	u32 tmp_reg;
+@@ -534,12 +653,91 @@ static int keygen_scheme_setup(struct fman_keygen *keygen, u8 scheme_id,
+ 	if (enable) {
+ 		/* Enable Scheme */
+ 		tmp_reg |= KG_SCH_MODE_EN;
+-		/* Enqueue frame NIA */
+-		tmp_reg |= ENQUEUE_KG_DFLT_NIA;
++		if (scheme->next_engine == 1) {
++			/* Next engine = Policer: route the frame to the
++			 * policer profile in scheme->policer_profile_id. The
++			 * profile's own per-colour NIA (programmed by
++			 * fman_pcd_plcr) then decides enqueue vs drop. The
++			 * destination FQID still comes from kgse_fqb below.
++			 *
++			 * The profile id is RELATIVE (NIA_PLCR_ABSOLUTE clear,
++			 * mode 0xc04c0000): KGSE_PPC carries the id with
++			 * shift=0/mask=0, and the KeyGen resolves it through the
++			 * RX port's relative->absolute policer-profile window
++			 * FMPL_PMR[hwPortId-1], which plcr_set_port_window() in
++			 * fman_pcd_plcr programs at policer-attach (BASE=
++			 * profile_id, NUM=1, VALID).  The SDK uses relative
++			 * addressing for private per-port profiles and reserves
++			 * NIA_PLCR_ABSOLUTE for the PLCR->PLCR shared-profile
++			 * chaining case only.  Without the window programmed the
++			 * BMI has no valid profile for the port and drops every
++			 * frame *before* metering (BUG 3a: counters frozen at 0).
++			 * 2026-06-09
++			 */
++			tmp_reg |= KG_SCH_MODE_NIA_PLCR | NIA_ENG_PLCR;
++			scheme_regs.kgse_ppc = scheme->policer_profile_id;
++		} else if (scheme->next_engine == 2) {
++			/* Next engine = Coarse Classification.  HW-proven
++			 * recipe (see the CC chaining comment above): keep
++			 * the BMI direct-enqueue NIA - the CC walk fires
++			 * implicitly because KGSE_CCBS (set below) is
++			 * non-zero - and OR in the CCOBASE group index
++			 * (0 for the single-group static tree).  Flipping
++			 * the NIA to FM_CTL|AC_CC stalls dispatch.
++			 */
++			tmp_reg |= ENQUEUE_KG_DFLT_NIA |
++				(scheme->cc_base_offset <<
++				 KG_SCH_MODE_CCOBASE_SHIFT);
++		} else if (scheme->next_engine == 3) {
++			/* Next engine = real Coarse Classification AC_CC
++			 * (board 0133, Fork-B FE-VM arm): NIA = FM_CTL |
++			 * AC_CC (mode 0x80000006) so the FMan controller
++			 * walks the CC root named by the port's FMBM_RCCB -
++			 * here the FE_ENTER root AD.  KGSE_CCBS stays 0.
++			 * A bare exact-match leaf parks with no disposition
++			 * (M3-3b iter-50); the FE VM behind FMBM_RCCB
++			 * supplies the terminal BMI-FIFO disposition.
++			 */
++			tmp_reg |= NIA_ENG_FM_CTL | NIA_FM_CTL_AC_CC;
++			/* F-209: carry the per-scheme CCOBASE row index so an
++			 * AC_CC scheme can select its own ehash node at
++			 * FMBM_RCCB + CCOBASE*16 (silicon-proven 2026-08-19).
++			 * v4 ASK arms cc_base_offset=0 -> byte-identical
++			 * 0x80000006; the IPv6 scheme uses 1 -> 0x81000006.
++			 * Touch ONLY bits [30:24]; never the NIA engine bits
++			 * (the F-062c-R1 BMI-engine stall, 2026-07-14). */
++			tmp_reg |= (scheme->cc_base_offset <<
++				    KG_SCH_MODE_CCOBASE_SHIFT);
++		} else {
++			/* Enqueue frame NIA */
++			tmp_reg |= ENQUEUE_KG_DFLT_NIA;
++		}
+ 	}
+ 
+ 	scheme_regs.kgse_mode = tmp_reg;
+ 
++	/* Policer Profile Command (KGSE_PPC): the profile-generation register
++	 * (base/shift/mask). For the policer path KGSE_PPC is set in the
++	 * next_engine==1 branch above to policer_profile_id with shift=0 and
++	 * mask=0, so the generated profile equals the id. The mode's
++	 * mode's NIA_PLCR_ABSOLUTE bit is left CLEAR, so the id is
++	 * RELATIVE; the KeyGen resolves it via the RX port's
++	 * FMPL_PMR window that plcr_set_port_window() programs at
++	 * policer-attach (see BUG 3a above). For the non-policer paths PPC stays 0
++	 * from the memset above.
++	 */
++	/* KGSE_CCBS: MURAM byte offset of the CC root group table.  A
++	 * non-zero CCBS is what dispatches the frame through the CC engine
++	 * on FMan v3 (HW-proven; the NIA stays BMI direct-enqueue).  Zero
++	 * (from the memset above) on every non-CC path.
++	 */
++	/* F-183(ccbs-w19-removed): the ccbs word-3 write sits below the
++	 * F-051 zeroing (it must land AFTER kgse_bmch is cleared there).
++	 * Writing kgse_ccbs here targets scheme window word 19 (0x14C),
++	 * which 210.10.1 does not read for CC dispatch -- F-184 board
++	 * proof 2026-08-10. kgse_ccbs stays 0 from the memset.
++	 */
++
+ 	scheme_regs.kgse_mv = scheme->match_vector;
+ 
+ 	/* Scheme don't override StorageProfile:
+@@ -551,7 +749,10 @@ static int keygen_scheme_setup(struct fman_keygen *keygen, u8 scheme_id,
+ 
+ 	if (scheme->use_hashing) {
+ 		/* configure kgse_ekfc */
+-		scheme_regs.kgse_ekfc = DEFAULT_HASH_KEY_EXTRACT_FIELDS;
++		scheme_regs.kgse_ekfc = 0x00180006; /* F-048-R1: 12B key = SIP+DIP+SPORT+DPORT (no PTYPE1) */
++		pr_info("ASK2-DBG scheme%u hashing: ekfc=0x%08x mv=0x%08x hc=0x%08x fqb=0x%08x\n",
++			scheme_id, scheme_regs.kgse_ekfc,
++			scheme_regs.kgse_mv, scheme_regs.kgse_hc, scheme_regs.kgse_fqb);
+ 
+ 		/* configure kgse_ekdv */
+ 		tmp_reg = 0;
+@@ -594,13 +795,128 @@ static int keygen_scheme_setup(struct fman_keygen *keygen, u8 scheme_id,
+ 	tmp_reg |= scheme->base_fqid;
+ 	scheme_regs.kgse_fqb = tmp_reg;
+ 
++	if (scheme->custom_gec) {
++		int gi;
++
++		/* F-323: caller-supplied custom GEC extraction + optional EKFC. */
++		scheme_regs.kgse_ekfc = scheme->ekfc;
++		for (gi = 0; gi < FM_KG_NUM_OF_GENERIC_REGS; gi++)
++			scheme_regs.kgse_gec[gi] = scheme->gec[gi];
++		scheme_regs.kgse_dv0 = 0;
++		scheme_regs.kgse_dv1 = 0;
++		scheme_regs.kgse_ekdv = 0;
++	} else if (scheme->ekfc) {
++		scheme_regs.kgse_ekfc = scheme->ekfc;
++
++		/* F-224(dual-lane-gec): on the AC_CC FE scheme (next_engine==3)
++		 * replace the EKFC key with the silicon-proven 46-byte all-GEC
++		 * dual-lane key so ONE match-all scheme carries IPv4 AND IPv6 in
++		 * one per-port table (no parser LCV split). EKFC=0 => no known
++		 * fields, key is purely the concatenated GEC outputs. VALIDATED
++		 * IPv4(0x0b)/IPv6(0x1b) address codes zero-fill the absent family's
++		 * lane from the (zeroed) default register. gec: [0]=family L3 byte 0
++		 * (0x7b msk 0xF0: 0x40 v4 / 0x60 v6), [1]=v4 src+dst@+12, [2]=v6 src@+8,
++		 * [3]=v6 dst@+24, [4]=proto, [5]=L4 ports. RSS/policer/CCBS schemes
++		 * are untouched. */
++		/* F-236(cc-dual-lane): a CC-tree-targeting scheme (next_engine==2)
++		 * opts into the same dual-lane GEC extraction via gec_dual_lane,
++		 * set only by fman_pcd_kg_port_attach_cc_dual() -- every existing
++		 * next_engine==2 caller (fman_pcd_kg_port_attach_cc(), the shipped
++		 * v4 VLAN CC-tree path) leaves it false, so this OR is a no-op for
++		 * production today. */
++		/* F-255: a non-routed FE profile (e.g. L2_DA) keys on its
++		 * EKFC alone -- no dual-lane GEC override. */
++		if ((scheme->next_engine == 3 && !scheme->ekfc_only) ||
++		    (scheme->next_engine == 2 && scheme->gec_dual_lane)) {
++			/* F-238(ekfc-trigger-test): install_v6/install_v4gec
++			 * (T-M6-8 V6-2) board-proved an all-GEC (EKFC=0) composite
++			 * is invisible to the CC-tree comparator for BOTH families,
++			 * even though the identical GEC words correctly feed the
++			 * EHASH/FE-VM hash engine (F-223) and the register writes
++			 * land exactly as programmed. gec_keep_ekfc (set only by
++			 * fman_pcd_kg_port_attach_cc_dual_ekfc(), T-M6-8 V6-2c) is
++			 * an isolating experiment: preserve whatever nonzero EKFC
++			 * the caller already put in slot->ekfc (PORT_ID-only,
++			 * 0x80000000, 1 deterministic zero byte on this ucode)
++			 * instead of zeroing it, to test whether ANY nonzero known
++			 * field -- not this GEC content -- is what makes the
++			 * composite CC-visible. Every existing dual_lane caller
++			 * (fman_pcd_kg_port_attach_cc_dual(), install_v6/v4gec)
++			 * leaves gec_keep_ekfc false, so this branch is unchanged
++			 * for them; next_engine==3 (ehash) never sets it either. */
++			if (!scheme->gec_keep_ekfc)
++				scheme_regs.kgse_ekfc = 0;
++			scheme_regs.kgse_gec[0] = 0x80F07B00;
++			scheme_regs.kgse_gec[1] = 0x87FF0B0C;
++			scheme_regs.kgse_gec[2] = 0x8FFF1B08;
++			scheme_regs.kgse_gec[3] = 0x8FFF1B18;
++			scheme_regs.kgse_gec[4] = 0x80FF7200;
++			scheme_regs.kgse_gec[5] = 0x83FF7E00;
++			/* F-259: ingress L2 context for the routed ehash key:
++			 * [46..47] outer VID (VLAN1 TCI & 0x0FFF), [48..49] PPPoE
++			 * session ID. Validated codes: 0 when the header is absent. */
++			if (scheme->next_engine == 3) {
++				scheme_regs.kgse_gec[6] = 0x81FF0500;
++				scheme_regs.kgse_gec[7] = 0x81FF0802;
++			}
++		}
++
++		/* F-179: zero kgse_dv0/dv1/ekdv under EKFC override. These
++		 * are what KG_SCH_KN_PORT_ID (EKFC bit 31) extracts from when
++		 * set -- the use_hashing branch above just populated them
++		 * with mainline's own, unrelated RSS-fallback constants
++		 * (DEFAULT_HASH_KEY_IPv4_ADDR/_L4_PORT). Once this project's
++		 * own EKFC is in control, zero them so any PORT_ID
++		 * extraction reads a known 0x00, not a leftover RSS const.
++		 */
++		scheme_regs.kgse_dv0 = 0;
++		scheme_regs.kgse_dv1 = 0;
++		scheme_regs.kgse_ekdv = 0;
++	}
++
++	pr_info("ASK2-DBG scheme%u EKFC write: ekfc=0x%08x (slot->ekfc=0x%08x) dv0=0x%08x dv1=0x%08x\n",
++		scheme_id, scheme_regs.kgse_ekfc, scheme->ekfc,
++		scheme_regs.kgse_dv0, scheme_regs.kgse_dv1);
++
+ 	/* features not used by hard-coded configuration */
+ 	scheme_regs.kgse_bmch = 0;
+-	scheme_regs.kgse_bmcl = 0;
++	/* F-242(bmcl-noop-mask): RM 5.10.3.12.5 BM0-3=0xFF is a no-op AND-mask on
++	 * the 4 mask commands F-183's kgse_bmch write arms incidentally --
++	 * BMCL=0 was forcing their incidentally-selected target bytes (e.g.
++	 * dual-lane key byte 42) to zero. See the F-183 comment below. */
++	scheme_regs.kgse_bmcl = 0xFFFFFFFF;
+ 	scheme_regs.kgse_spc = 0;
+ 
++	/* F-051: force-clear RSS mask/hash config for exact-match ehash */
++	scheme_regs.kgse_bmch = 0;
++	/* F-242(bmcl-noop-mask): RM 5.10.3.12.5 BM0-3=0xFF is a no-op AND-mask on
++	 * the 4 mask commands F-183's kgse_bmch write arms incidentally --
++	 * BMCL=0 was forcing their incidentally-selected target bytes (e.g.
++	 * dual-lane key byte 42) to zero. See the F-183 comment below. */
++	scheme_regs.kgse_bmcl = 0xFFFFFFFF;
++	/* F-201: only clear the hash-distribution word for CC/FE exact-match
++	 * schemes (next_engine 2/3). RSS/direct-enqueue (next_engine 0) and
++	 * policer (1) keep their computed kgse_hc so the CRC-64 hash spreads
++	 * across all 128 RX PCD FQs / 4 portals; F-051's unconditional clear
++	 * collapsed every RSS scheme to a single FQ (CPU0), capping software
++	 * forwarding at ~2.5 Gbps. eth3/eth4 keep a persistent EKFC override
++	 * after ASK disengage, so scheme->ekfc is NOT a valid discriminator --
++	 * the engine role is. The ehash terminal ignores FQID distribution. */
++	if (enable && (scheme->next_engine == 2 || scheme->next_engine == 3))
++		scheme_regs.kgse_hc   = 0;
++	scheme_regs.kgse_ekdv = 0;
++	/* F-183(ccbs-w3-write): 210.10.1 reads the CCBS dispatch offset
++	 * from scheme window word 3 (0x10C), the field the kernel struct
++	 * labels kgse_bmch, NOT word 19 (kgse_ccbs). Proven live on .185
++	 * (F-184, 2026-08-10): word-19 writes never fired the CC walk;
++	 * an AR write of word 3 = group offset fired it with 1:1 miss-row
++	 * delivery. Must sit after F-051's kgse_bmch zeroing above,
++	 * which would otherwise clobber it.
++	 */
++	if (enable && scheme->next_engine == 2)
++		scheme_regs.kgse_bmch = scheme->cc_bits_sel & 0x00FFFFFF;
+ 	/* Write scheme registers */
+-	err = keygen_write_scheme(keygen_regs, scheme_id, &scheme_regs, true);
++	err = keygen_write_scheme(keygen, scheme_id, &scheme_regs, true);
+ 	if (err != 0) {
+ 		pr_err("Writing scheme registers failed\n");
+ 		return err;
+@@ -611,6 +927,208 @@ static int keygen_scheme_setup(struct fman_keygen *keygen, u8 scheme_id,
+ 
+ 	return 0;
+ }
++EXPORT_SYMBOL_GPL(keygen_scheme_setup);
++
++/* F-323: program scheme and verify all programmed words by AR readback (F-008).
++ * Readback mismatches fence keygen->indirect_faulted (F-290). */
++int keygen_scheme_setup_verified(struct fman_keygen *keygen, u8 scheme_id)
++{
++	struct fman_kg_scheme_regs rb;
++	struct keygen_scheme *scheme;
++	u32 expected_mode;
++	int err, i;
++
++	if (!keygen || !keygen->keygen_regs)
++		return -EINVAL;
++	scheme = get_scheme(keygen, scheme_id);
++	if (!scheme)
++		return -EINVAL;
++	err = keygen_scheme_setup(keygen, scheme_id, true);
++	if (err)
++		return err;
++
++	expected_mode = KG_SCH_MODE_EN;
++	if (scheme->next_engine == 3)
++		expected_mode |= NIA_ENG_FM_CTL | NIA_FM_CTL_AC_CC |
++				 (scheme->cc_base_offset << KG_SCH_MODE_CCOBASE_SHIFT);
++	else if (scheme->next_engine == 2)
++		expected_mode |= ENQUEUE_KG_DFLT_NIA |
++				 (scheme->cc_base_offset << KG_SCH_MODE_CCOBASE_SHIFT);
++	else if (scheme->next_engine == 1)
++		expected_mode |= KG_SCH_MODE_NIA_PLCR | NIA_ENG_PLCR;
++	else
++		expected_mode |= ENQUEUE_KG_DFLT_NIA;
++
++	mutex_lock(&keygen->indirect_lock);
++	err = keygen_read_scheme_locked(keygen, scheme_id, &rb);
++	if (err)
++		goto out;
++
++	if (rb.kgse_mode != expected_mode ||
++	    rb.kgse_mv != scheme->match_vector ||
++	    rb.kgse_fqb != scheme->base_fqid ||
++	    rb.kgse_bmcl != 0xFFFFFFFF ||
++	    rb.kgse_vsp != KG_SCH_VSP_NO_KSP_EN) {
++		keygen->indirect_faulted = true;
++		pr_err("F-323 scheme %u readback mismatch (fenced): mode=0x%08x(exp 0x%08x) mv=0x%08x fqb=0x%08x bmcl=0x%08x vsp=0x%08x\n",
++		       scheme_id, rb.kgse_mode, expected_mode, rb.kgse_mv,
++		       rb.kgse_fqb, rb.kgse_bmcl, rb.kgse_vsp);
++		err = -EIO;
++		goto out;
++	}
++	if (scheme->next_engine == 3 &&
++	    (rb.kgse_bmch || rb.kgse_hc || rb.kgse_ekdv || rb.kgse_dv0 ||
++	     rb.kgse_dv1 || rb.kgse_ccbs || rb.kgse_om || rb.kgse_ppc)) {
++		keygen->indirect_faulted = true;
++		pr_err("F-323 scheme %u aux readback non-zero (fenced): bmch=0x%08x hc=0x%08x ekdv=0x%08x ppc=0x%08x\n",
++		       scheme_id, rb.kgse_bmch, rb.kgse_hc, rb.kgse_ekdv,
++		       rb.kgse_ppc);
++		err = -EIO;
++		goto out;
++	}
++	if (scheme->custom_gec) {
++		if (rb.kgse_ekfc != scheme->ekfc) {
++			keygen->indirect_faulted = true;
++			pr_err("F-323 scheme %u ekfc readback 0x%08x != 0x%08x (fenced)\n",
++			       scheme_id, rb.kgse_ekfc, scheme->ekfc);
++			err = -EIO;
++			goto out;
++		}
++		for (i = 0; i < FM_KG_NUM_OF_GENERIC_REGS; i++) {
++			if (rb.kgse_gec[i] != scheme->gec[i]) {
++				keygen->indirect_faulted = true;
++				pr_err("F-323 scheme %u gec[%d] readback 0x%08x != 0x%08x (fenced)\n",
++				       scheme_id, i, rb.kgse_gec[i], scheme->gec[i]);
++				err = -EIO;
++				goto out;
++			}
++		}
++	} else if (scheme->ekfc_only) {
++		if (rb.kgse_ekfc != scheme->ekfc) {
++			keygen->indirect_faulted = true;
++			pr_err("F-323 scheme %u ekfc readback 0x%08x != 0x%08x (fenced)\n",
++			       scheme_id, rb.kgse_ekfc, scheme->ekfc);
++			err = -EIO;
++			goto out;
++		}
++		for (i = 0; i < FM_KG_NUM_OF_GENERIC_REGS; i++) {
++			if (rb.kgse_gec[i]) {
++				keygen->indirect_faulted = true;
++				pr_err("F-323 scheme %u ekfc_only gec[%d]=0x%08x non-zero (fenced)\n",
++				       scheme_id, i, rb.kgse_gec[i]);
++				err = -EIO;
++				goto out;
++			}
++		}
++	} else if (scheme->next_engine == 0 && scheme->use_hashing &&
++		   !scheme->ekfc) {
++		/* F-332: verify 4-core RSS hash/ekfc/defaults readback. */
++		u32 expected_hc = ((scheme->hash_fqid_count - 1) <<
++				   DEFAULT_HASH_DIST_FQID_SHIFT) |
++				  (scheme->hashShift <<
++				   KG_SCH_HASH_CONFIG_SHIFT_SHIFT) |
++				  (scheme->symmetric_hash ?
++				   KG_SCH_HASH_CONFIG_SYM : 0);
++
++		if (rb.kgse_ekfc != 0x00180006U ||
++		    rb.kgse_hc != expected_hc ||
++		    rb.kgse_bmch || rb.kgse_ekdv ||
++		    rb.kgse_dv0 != DEFAULT_HASH_KEY_IPv4_ADDR ||
++		    rb.kgse_dv1 != DEFAULT_HASH_KEY_L4_PORT ||
++		    rb.kgse_ccbs || rb.kgse_ppc || rb.kgse_om) {
++			keygen->indirect_faulted = true;
++			pr_err("F-332 scheme %u RSS readback mismatch (fenced): ekfc=0x%08x hc=0x%08x(exp 0x%08x) bmch=0x%08x dv0=0x%08x dv1=0x%08x\n",
++			       scheme_id, rb.kgse_ekfc, rb.kgse_hc,
++			       expected_hc, rb.kgse_bmch, rb.kgse_dv0,
++			       rb.kgse_dv1);
++			err = -EIO;
++			goto out;
++		}
++		for (i = 0; i < FM_KG_NUM_OF_GENERIC_REGS; i++) {
++			if (rb.kgse_gec[i]) {
++				keygen->indirect_faulted = true;
++				pr_err("F-332 scheme %u RSS gec[%d]=0x%08x non-zero (fenced)\n",
++				       scheme_id, i, rb.kgse_gec[i]);
++				err = -EIO;
++				goto out;
++			}
++		}
++	}
++out:
++	mutex_unlock(&keygen->indirect_lock);
++	return err;
++}
++EXPORT_SYMBOL_GPL(keygen_scheme_setup_verified);
++
++/* F-323: reset scheme to LS1046A silicon cold-boot defaults + verify readback
++ * (pcd-snapshot diff). Cold-boot hardware reset values on FMan v3 (RM §8.7.4,
++ * DUT1 verified 2026-11-23): kgse_bmcl=0xffffffff, kgse_gec[0..7]=0x00ff0000,
++ * all other scheme words = 0. */
++#define KG_SCH_GEC_RESET		0x00ff0000U
++int keygen_scheme_clear(struct fman_keygen *keygen, u8 scheme_id)
++{
++	struct fman_kg_scheme_regs rst, rb;
++	struct keygen_scheme *scheme;
++	u32 acc;
++	int err, i;
++
++	if (!keygen || !keygen->keygen_regs)
++		return -EINVAL;
++	scheme = get_scheme(keygen, scheme_id);
++	if (!scheme)
++		return -EINVAL;
++
++	memset(&rst, 0, sizeof(rst));
++	rst.kgse_bmcl = 0xffffffffU;
++	for (i = 0; i < FM_KG_NUM_OF_GENERIC_REGS; i++)
++		rst.kgse_gec[i] = KG_SCH_GEC_RESET;
++	err = keygen_write_scheme(keygen, scheme_id, &rst, true);
++	if (err)
++		return err;
++
++	mutex_lock(&keygen->indirect_lock);
++	err = keygen_read_scheme_locked(keygen, scheme_id, &rb);
++	if (err) {
++		mutex_unlock(&keygen->indirect_lock);
++		return err;
++	}
++
++	acc = rb.kgse_mode | rb.kgse_ekfc | rb.kgse_ekdv | rb.kgse_bmch |
++	      (rb.kgse_bmcl ^ 0xffffffffU) | rb.kgse_fqb | rb.kgse_hc |
++	      rb.kgse_ppc | rb.kgse_dv0 | rb.kgse_dv1 | rb.kgse_ccbs |
++	      rb.kgse_mv | rb.kgse_om | rb.kgse_vsp;
++	for (i = 0; i < FM_KG_NUM_OF_GENERIC_REGS; i++)
++		acc |= (rb.kgse_gec[i] ^ KG_SCH_GEC_RESET);
++	if (acc) {
++		keygen->indirect_faulted = true;
++		mutex_unlock(&keygen->indirect_lock);
++		pr_err("F-323 scheme %u clear readback mismatch (fenced: acc=0x%08x mode=0x%08x bmcl=0x%08x vsp=0x%08x)\n",
++		       scheme_id, acc, rb.kgse_mode, rb.kgse_bmcl, rb.kgse_vsp);
++		return -EIO;
++	}
++	mutex_unlock(&keygen->indirect_lock);
++	memset(scheme, 0, sizeof(*scheme));
++	return 0;
++}
++EXPORT_SYMBOL_GPL(keygen_scheme_clear);
++
++/* F-323: read per-scheme statistic packet counter (kgse_spc). */
++int keygen_scheme_read_spc(struct fman_keygen *keygen, u8 scheme_id, u32 *spc)
++{
++	struct fman_kg_scheme_regs rb;
++	int err;
++
++	if (!keygen || !keygen->keygen_regs || !spc ||
++	    scheme_id >= FM_KG_MAX_NUM_OF_SCHEMES)
++		return -EINVAL;
++	mutex_lock(&keygen->indirect_lock);
++	err = keygen_read_scheme_locked(keygen, scheme_id, &rb);
++	mutex_unlock(&keygen->indirect_lock);
++	if (!err)
++		*spc = rb.kgse_spc;
++	return err;
++}
++EXPORT_SYMBOL_GPL(keygen_scheme_read_spc);
+ 
+ /* keygen_init
+  *
+@@ -626,7 +1144,7 @@ struct fman_keygen *keygen_init(struct fman_kg_regs __iomem *keygen_regs)
+ {
+ 	struct fman_keygen *keygen;
+ 	u32 ar;
+-	int i;
++	int i = 0;
+ 
+ 	/* Allocate memory for KeyGen driver */
+ 	keygen = kzalloc_obj(*keygen);
+@@ -634,6 +1152,9 @@ struct fman_keygen *keygen_init(struct fman_kg_regs __iomem *keygen_regs)
+ 		return NULL;
+ 
+ 	keygen->keygen_regs = keygen_regs;
++	mutex_init(&keygen->indirect_lock);
++	if (keygen_indirect_ready(keygen))
++		goto err_indirect;
+ 
+ 	/* KeyGen initialization (for Master partition):
+ 	 * Setup KeyGen registers
+@@ -651,15 +1172,19 @@ struct fman_keygen *keygen_init(struct fman_kg_regs __iomem *keygen_regs)
+ 	 * so that all ports are not bound to any scheme/classification plan
+ 	 */
+ 	for (i = 0; i < FMAN_MAX_NUM_OF_HW_PORTS; i++) {
+-		/* Clear all pe sp schemes registers */
++		if (keygen_indirect_ready(keygen))
++			goto err_indirect;
+ 		keygen_write_sp(keygen_regs, 0xffffffff, false);
+ 		ar = build_ar_bind_scheme(i, true);
+-		keygen_write_ar_wait(keygen_regs, ar);
++		if (keygen_write_ar_wait(keygen, ar))
++			goto err_indirect;
+ 
+-		/* Clear all pe cpp classification plans registers */
++		if (keygen_indirect_ready(keygen))
++			goto err_indirect;
+ 		keygen_write_cpp(keygen_regs, 0);
+ 		ar = build_ar_bind_cls_plan(i, true);
+-		keygen_write_ar_wait(keygen_regs, ar);
++		if (keygen_write_ar_wait(keygen, ar))
++			goto err_indirect;
+ 	}
+ 
+ 	/* Enable all scheme interrupts */
+@@ -671,6 +1196,11 @@ struct fman_keygen *keygen_init(struct fman_kg_regs __iomem *keygen_regs)
+ 		    &keygen_regs->fmkg_gcr);
+ 
+ 	return keygen;
++
++err_indirect:
++	pr_err("KeyGen init failed at port %d; refusing initialization\n", i);
++	kfree(keygen);
++	return NULL;
+ }
+ EXPORT_SYMBOL(keygen_init);
+ 
+diff --git a/drivers/net/ethernet/freescale/fman/fman_keygen_internal.h b/drivers/net/ethernet/freescale/fman/fman_keygen_internal.h
+new file mode 100644
+index 000000000..885113576
+--- /dev/null
++++ b/drivers/net/ethernet/freescale/fman/fman_keygen_internal.h
+@@ -0,0 +1,169 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * FMan KeyGen — intra-module internal header.
++ *
++ * Promotes the previously file-local types `struct keygen_scheme` and
++ * `struct fman_keygen` to module-internal scope so that sibling
++ * translation units within fsl_dpaa_fman.ko (specifically fman_pcd_kg.c
++ * added in the PCD KeyGen patch) can populate a scheme slot before
++ * calling the now-non-static keygen_scheme_setup() /
++ * keygen_bind_port_to_schemes() helpers.
++ *
++ * Not exported via include/linux/fsl/ — this header is fsl_dpaa_fman.ko-
++ * internal and must NOT be consumed from outside the module. Out-of-tree
++ * consumers go through the public fman_pcd_kg_* surface in
++ * include/linux/fsl/fman_pcd.h.
++ *
++ * Copyright 2026 Mono Networks / VyOS LS1046A maintainers.
++ */
++
++#ifndef __FMAN_KEYGEN_INTERNAL_H
++#define __FMAN_KEYGEN_INTERNAL_H
++
++#include <linux/io.h>
++#include <linux/mutex.h>
++#include <linux/types.h>
++
++#include "fman_keygen.h"
++
++/* Forward decl; full body lives in fman_keygen.c. */
++struct fman_kg_regs;
++
++/* Maximum number of KeyGen Schemes (FMan v3 silicon, RM §8.7.4).
++ * Promoted here from fman_keygen.c so the struct fman_keygen array
++ * dimension below is visible to sibling translation units.
++ */
++#ifndef FM_KG_MAX_NUM_OF_SCHEMES
++#define FM_KG_MAX_NUM_OF_SCHEMES	32
++#endif
++
++/* Per-scheme bookkeeping. Mirrors the file-static definition that used
++ * to live in fman_keygen.c — moved here verbatim so fman_pcd_kg.c can
++ * populate match_vector ≠ 0 for exact-match flow lookup (RM §8.7.3),
++ * not just the match_vector = 0 RSS-hashing case that
++ * keygen_port_hashing_init() programs.
++ */
++struct keygen_scheme {
++	bool used;	/* Specifies if this scheme is used */
++	u8 hw_port_id;
++		/* Hardware port ID
++		 * schemes sharing between multiple ports is not
++		 * currently supported
++		 * so we have only one port id bound to a scheme
++		 */
++	u32 base_fqid;
++		/* Base FQID:
++		 * Must be between 1 and 2^24-1
++		 * If hash is used and an even distribution is
++		 * expected according to hash_fqid_count,
++		 * base_fqid must be aligned to hash_fqid_count
++		 */
++	u32 hash_fqid_count;
++		/* FQ range for hash distribution:
++		 * Must be a power of 2
++		 * Represents the range of queues for spreading
++		 */
++	bool use_hashing;	/* Usage of Hashing and spreading over FQ */
++	bool symmetric_hash;	/* Symmetric Hash option usage */
++	u32 ekfc;	u8 hashShift;
++		/* Hash result right shift.
++		 * Select the 24 bits out of the 64 hash result.
++		 * 0 means using the 24 LSB's, otherwise
++		 * use the 24 LSB's after shifting right
++		 */
++	u32 match_vector;	/* Match Vector */
++	u8 next_engine;
++		/* Post-KeyGen next-action engine for this scheme:
++		 *   0 = BMI enqueue (ENQUEUE_KG_DFLT_NIA, the default)
++		 *   1 = Policer    (NIA_ENG_PLCR, KGSE_PPC = policer_profile_id)
++		 *   2 = Coarse Classification (NIA_FM_CTL_AC_CC,
++		 *       KGSE_MODE CCOBASE = cc_base_offset,
++		 *       KGSE_CCBS = cc_bits_sel)
++		 * Mirrors enum fman_pcd_kg_next_engine in the public header;
++		 * kept as a plain u8 here so this module-internal header does
++		 * not depend on <linux/fsl/fman_pcd.h>.
++		 */
++	u8 policer_profile_id;	/* Absolute policer profile id, valid when
++				 * next_engine == 1 (programmed into KGSE_PPC).
++				 */
++	u32 cc_base_offset;	/* CC group-table base index (CCOBASE),
++				 * valid when next_engine == 2. 0 for the
++				 * static single-group tree.
++				 */
++	u32 cc_bits_sel;	/* MURAM byte offset of the CC root group
++				 * table (KGSE_CCBS).  Non-zero dispatches
++				 * the CC walk (next_engine == 2); the NIA
++				 * stays BMI direct-enqueue (HW-proven).
++				 */
++	bool ekfc_only;		/* F-255: AC_CC FE scheme keys on EKFC alone;
++				 * keygen_scheme_setup() skips the F-224
++				 * dual-lane GEC override. Set on every
++				 * kg_port_arm_fe() from the port's profile. */
++	bool gec_dual_lane;	/* T-M6-8 VLAN-v6 F-236: when set alongside
++				 * next_engine == 2, keygen_scheme_setup()
++				 * writes the F-224 46-byte dual-lane GEC
++				 * extraction instead of the plain EKFC
++				 * composite. False for every existing
++				 * next_engine==2 caller (shipped v4 VLAN CC
++				 * tree unaffected).
++				 */
++	bool gec_keep_ekfc;	/* T-M6-8 VLAN-v6 F-238: when set alongside
++				 * gec_dual_lane, keygen_scheme_setup() does
++				 * NOT zero kgse_ekfc after writing the GEC
++				 * words -- it preserves whatever nonzero
++				 * ekfc the caller set (isolating experiment:
++				 * does the CC-tree comparator need a real
++				 * known-field bit set to see a GEC-sourced
++				 * composite at all?). False for every
++				 * existing gec_dual_lane caller.
++				 */
++	bool custom_gec;	/* F-323: write explicit gec[0..7] + ekfc */
++	u32 gec[8];
++	bool miss_rss;		/* F-332: per-port secondary 4-core RSS miss scheme */
++};
++
++/* KeyGen driver data. Mirrors the file-static definition formerly in
++ * fman_keygen.c.
++ */
++struct fman_keygen {
++	struct keygen_scheme schemes[FM_KG_MAX_NUM_OF_SCHEMES];
++	struct fman_kg_regs __iomem *keygen_regs;
++	/* F-290: indirect action window is fenced after uncertainty. */
++	struct mutex indirect_lock;
++	bool indirect_faulted;
++	/* F-214: set once the global classification-plan group 0 has been
++	 * written pass-all (0xffffffff). Rewriting the shared CP group while
++	 * another port is already live times out FMFP_EXTC SYNC and wedges
++	 * both ports (image 2040), so this must happen exactly once. */
++	bool cls_plan0_passall;
++};
++
++/* Demoted from file-static in fman_keygen.c. Both EXPORT_SYMBOL_GPL.
++ * fman_pcd_kg.c calls these after populating a scheme slot with
++ * match_vector ≠ 0.
++ *
++ *   keygen_scheme_setup(keygen, scheme_id, enable):
++ *     Writes the populated keygen->schemes[scheme_id] state out to
++ *     silicon via the FMan KeyGen Action Register protocol. @enable
++ *     toggles the scheme's valid bit.
++ *
++ *   keygen_bind_port_to_schemes(keygen, scheme_id, bind):
++ *     Programs the FMan KG schemes-bind vector so that the hardware
++ *     port saved in keygen->schemes[scheme_id].hw_port_id dispatches
++ *     into this scheme. @bind=true to bind, false to unbind.
++ */
++int keygen_scheme_setup(struct fman_keygen *keygen, u8 scheme_id,
++			bool enable);
++int keygen_bind_port_to_schemes(struct fman_keygen *keygen, u8 scheme_id,
++				bool bind);
++
++/* F-214: set classification-plan entry group 0 = pass-all (0xffffffff)
++ * so QLCV = plan_mask & LCV carries the parser LCV into scheme select. */
++int keygen_cls_plan0_passall(struct fman_keygen *keygen, u8 hw_port_id);
++
++/* F-323: G4 multi-table dispatch KeyGen helpers. */
++int keygen_scheme_setup_verified(struct fman_keygen *keygen, u8 scheme_id);
++int keygen_scheme_clear(struct fman_keygen *keygen, u8 scheme_id);
++int keygen_scheme_read_spc(struct fman_keygen *keygen, u8 scheme_id, u32 *spc);
++
++#endif /* __FMAN_KEYGEN_INTERNAL_H */
+diff --git a/drivers/net/ethernet/freescale/fman/fman_port.c b/drivers/net/ethernet/freescale/fman/fman_port.c
+index 1b8fef691..cb85f3678 100644
+--- a/drivers/net/ethernet/freescale/fman/fman_port.c
++++ b/drivers/net/ethernet/freescale/fman/fman_port.c
+@@ -14,11 +14,21 @@
+ #include <linux/of_address.h>
+ #include <linux/delay.h>
+ #include <linux/libfdt_env.h>
++#include <linux/dma-mapping.h>
++#include <linux/atomic.h>
++#include <linux/smp.h>
++#include <soc/fsl/qman.h>
++#include <linux/debugfs.h>
++#include <linux/err.h>
++#include <linux/kernel.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
+ 
+ #include "fman.h"
+ #include "fman_port.h"
+ #include "fman_sp.h"
+ #include "fman_keygen.h"
++#include <linux/fsl/fman_pcd.h>
+ 
+ /* Queue ID */
+ #define DFLT_FQ_ID		0x00FFFFFF
+@@ -45,7 +55,13 @@
+ 
+ #define DFLT_PORT_CUT_BYTES_FROM_END		4
+ 
+-#define DFLT_PORT_ERRORS_TO_DISCARD		FM_PORT_FRM_ERR_CLS_DISCARD
++/* Physical errors (MAC RX FIFO overflow under load) are discarded in BMI,
++ * as the vendor SDK does (FMBM_RFSDM 0x010ee3c0 on .106), instead of being
++ * enqueued to the error FQ where dpaa_rx_error() logs and counts each one.
++ * The frame is lost either way; the mEMAC rdrp/rerr counters still record it.
++ */
++#define DFLT_PORT_ERRORS_TO_DISCARD		(FM_PORT_FRM_ERR_CLS_DISCARD | \
++						 FM_PORT_FRM_ERR_PHYSICAL)
+ #define DFLT_PORT_MAX_FRAME_LENGTH		9600
+ 
+ #define DFLT_PORT_RX_FIFO_PRI_ELEVATION_LEV(bmi_max_fifo_size)	\
+@@ -82,6 +98,7 @@
+ #define BMI_PORT_CFG_EN				0x80000000
+ 
+ #define BMI_PORT_STATUS_BSY			0x80000000
++#define FMBM_RSTC_EN				0x80000000U	/* F-345 */
+ 
+ #define BMI_DMA_ATTR_SWP_SHIFT			FMAN_SP_DMA_ATTR_SWP_SHIFT
+ #define BMI_DMA_ATTR_WRITE_OPTIMIZE		FMAN_SP_DMA_ATTR_WRITE_OPTIMIZE
+@@ -103,6 +120,7 @@
+ 
+ #define BMI_INT_BUF_MARG_SHIFT			28
+ #define BMI_INT_BUF_MARG_MASK			0x0000000f
++#define FMAN_PORT_RX_HM_MARGIN			96	/* vendor RIM/RPSO, bytes */
+ #define BMI_EXT_BUF_MARG_START_SHIFT		FMAN_SP_EXT_BUF_MARG_START_SHIFT
+ #define BMI_EXT_BUF_MARG_START_MASK		0x000001ff
+ #define BMI_EXT_BUF_MARG_END_MASK		0x000001ff
+@@ -160,6 +178,9 @@
+ #define NIA_ENG_QMI_DEQ					0x00580000
+ #define NIA_ENG_HWP					0x00440000
+ #define NIA_ENG_HWK					0x00480000
++#define NIA_ENG_PLCR					0x004C0000	/* F-329 */
++#define NIA_KG_CC_EN					0x00000200
++#define NIA_KG_DIRECT					0x00000100	/* F-162 */
+ #define NIA_BMI_AC_ENQ_FRAME				0x00000002
+ #define NIA_BMI_AC_TX_RELEASE				0x000002C0
+ #define NIA_BMI_AC_RELEASE				0x000000C0
+@@ -272,10 +293,71 @@ struct fman_port_tx_bmi_regs {
+ 	u32 reserved0310[0x3a]; /* (0x310-0x3FF) */
+ };
+ 
++/*
++ * BMI Offline/Host-command (O/H) port register map -- RM 5.5.4.7, register
++ * offsets confirmed against LS1046ADPAARM.pdf (each O/H port's block lives
++ * at FMan_base + 0x1000*n, n = hw O/H port id; ASK2 dpaa1 board uses n=0x04,
++ * live-confirmed unbound 2026-09-01, see plans/ASK2-VLAN-REARCH.md). Field
++ * order/offsets match the RM table exactly -- do not reorder.
++ */
++struct fman_port_oh_bmi_regs {
++	u32 fmbm_ocfg;		/* O/H Configuration */
++	u32 fmbm_ost;		/* O/H Status */
++	u32 fmbm_oda;		/* O/H DMA attributes */
++	u32 fmbm_oicp;		/* O/H Internal Context Parameters */
++	u32 fmbm_ofdne;		/* O/H Frame Dequeue Next Engine */
++	u32 fmbm_ofne;		/* O/H Frame Next Engine */
++	u32 fmbm_ofca;		/* O/H Frame Command Attributes */
++	u32 fmbm_ofpne;		/* O/H Frame Parser Next Engine */
++	u32 fmbm_opso;		/* O/H Parsing Start Offset */
++	u32 fmbm_opp;		/* O/H Policer Profile */
++	u32 fmbm_occb;		/* O/H Custom (Coarse) Classification Base */
++	u32 fmbm_oim;		/* O/H Internal Margins */
++	u32 fmbm_ofp;		/* O/H FIFO Parameters */
++	u32 fmbm_ofed;		/* O/H Frame End Data */
++	u32 reserved0038[0x2];	/* (0x038-0x03F) */
++	u32 fmbm_opri[PORT_PRS_RESULT_WORDS_NUM];
++	/* O/H Parse Result Initialization */
++	u32 fmbm_ofqid;		/* O/H Frame Queue ID */
++	u32 fmbm_oefqid;	/* O/H Error Frame Queue ID */
++	u32 fmbm_ofsdm;		/* O/H Frame Status Discard Mask */
++	u32 fmbm_ofsem;		/* O/H Frame Status Error Mask */
++	u32 fmbm_ofene;		/* O/H Frame Enqueue Next Engine */
++	u32 fmbm_orlmts;	/* O/H Rate Limiter Scale */
++	u32 fmbm_orlmt;		/* O/H Rate Limiter */
++	u32 fmbm_ocmne;		/* O/H Continuous Mode Next Engine */
++	u32 reserved0080[0x38]; /* (0x080-0x15F) */
++	u32 fmbm_ocgm[PORT_CG_MAP_NUM];	/* Observed Congestion Grp Map */
++	u32 reserved0180[0x20]; /* (0x180-0x1FF) */
++	u32 fmbm_ostc;		/* O/H Statistics Counters */
++	u32 fmbm_ofrc;		/* O/H Frame Counter */
++	u32 fmbm_ofdc;		/* O/H Frames Discard Counter */
++	u32 fmbm_ofledc;	/* O/H Frames Length Error Discard Counter */
++	u32 fmbm_ofufdc;	/* O/H Frames Unsupported Format Discard Cntr */
++	u32 fmbm_offc;		/* O/H Filter Frames Counter */
++	u32 fmbm_ofwdc;		/* O/H Frames WRED Discard Counter */
++	u32 fmbm_ofldec;	/* O/H Frames List DMA Error Counter */
++	u32 fmbm_obdc;		/* O/H Buffers Deallocate Counter */
++	u32 fmbm_oodc;		/* O/H Out of Buffers Discard Counter */
++	u32 fmbm_opec;		/* O/H Prepare to Enqueue Counter */
++	u32 reserved022c[0x15]; /* (0x22C-0x27F) */
++	u32 fmbm_opc;		/* O/H Performance Counters */
++	u32 fmbm_opcp;		/* O/H Performance Count Parameters */
++	u32 fmbm_occn;		/* O/H Cycle Counter */
++	u32 fmbm_otuc;		/* O/H Tasks Utilization Counter */
++	u32 fmbm_oduc;		/* O/H DMA Utilization Counter */
++	u32 fmbm_ofuc;		/* O/H FIFO Utilization Counter */
++	u32 reserved0298[0x1a]; /* (0x298-0x2FF) */
++	u32 fmbm_odcfg[0x3];	/* O/H Debug Configuration */
++	u32 fmbm_ogpr;		/* O/H General Purpose Register */
++	u32 reserved0310[0x3c]; /* (0x310-0x3FF) */
++};
++
+ /* BMI port register map */
+ union fman_port_bmi_regs {
+ 	struct fman_port_rx_bmi_regs rx;
+ 	struct fman_port_tx_bmi_regs tx;
++	struct fman_port_oh_bmi_regs oh;
+ };
+ 
+ /* QMI port register map */
+@@ -423,6 +505,15 @@ struct fman_port_dts_params {
+ 
+ struct fman_port {
+ 	void *fm;
++	struct list_head node;		/* fman_port_active_list (0115) */
++	bool active_list_added;	/* guards list_add_tail() idempotency (0181) */
++	bool cc_engaged;	/* protected by fman->cc_port_lock */
++	bool plcr_attached;	/* F-329: HWP->PLCR->downstream active */
++	u8 plcr_profile_id;	/* F-329: physical FMPL slot (= port_id) */
++	u32 plcr_saved_rfpne;	/* F-329: logical downstream NIA */
++	u32 ctrl_params_page;	/* FM_CTL params page MURAM off (0116) */
++	bool adv_offload;		/* F-262: vendor RX-port triple applied */
++	u32 adv_saved[3];		/* F-262: misc, rcmne, rfene before it */
+ 	struct device *dev;
+ 	struct fman_rev_info rev_info;
+ 	u8 port_id;
+@@ -452,6 +543,8 @@ struct fman_port {
+ 	u32 max_num_of_ext_pools;
+ 	u32 max_num_of_sub_portals;
+ 	u32 bm_max_num_of_pools;
++	u32 saved_tcfqid;	/* fmbm_tcfqid before hit-release mode */
++	u32 saved_tfene;	/* fmbm_tfene  before hit-release mode */
+ };
+ 
+ static int init_bmi_rx(struct fman_port *port)
+@@ -494,10 +587,21 @@ static int init_bmi_rx(struct fman_port *port)
+ 		BMI_IC_SIZE_MASK;
+ 	iowrite32be(tmp, &regs->fmbm_ricp);
+ 
+-	/* Internal buffer offset */
+-	tmp = ((cfg->int_buf_start_margin / PORT_IC_OFFSET_UNITS) &
++	/* Internal buffer offset. The FE-VM inline opcodes (ASK2 ehash
++	 * records) grow the frame in front of its start when they push a
++	 * VLAN tag onto an untagged frame; with no internal margin that
++	 * wedges the RX port (RX-deaf until a cold power-cycle). The vendor
++	 * SDK reserves 96 B here and starts parsing after it (RIM
++	 * 0x60000000, RPSO 0x60, read live on .106). Same values here: with
++	 * them, untagged->VLAN push offloads at line rate and every other
++	 * path (kernel RX, routed, VLAN pop/translate) is unchanged
++	 * [SILICON 2026-10-05, .185].
++	 */
++	tmp = ((max_t(u32, cfg->int_buf_start_margin,
++		      FMAN_PORT_RX_HM_MARGIN) / PORT_IC_OFFSET_UNITS) &
+ 		BMI_INT_BUF_MARG_MASK) << BMI_INT_BUF_MARG_SHIFT;
+ 	iowrite32be(tmp, &regs->fmbm_rim);
++	iowrite32be(FMAN_PORT_RX_HM_MARGIN, &regs->fmbm_rpso);
+ 
+ 	/* External buffer margins */
+ 	tmp = (cfg->buf_margins.start_margins & BMI_EXT_BUF_MARG_START_MASK) <<
+@@ -534,6 +638,9 @@ static int init_bmi_rx(struct fman_port *port)
+ 	iowrite32be(cfg->discard_mask, &regs->fmbm_rfsdm);
+ 	iowrite32be(cfg->err_mask, &regs->fmbm_rfsem);
+ 
++	/* F-345: enable BMI RX hardware statistics counters */
++	iowrite32be(FMBM_RSTC_EN, &regs->fmbm_rstc);
++
+ 	return 0;
+ }
+ 
+@@ -600,9 +707,117 @@ static int init_bmi_tx(struct fman_port *port)
+ 		iowrite32be(cfg->dflt_fqid & DFLT_FQ_ID, &regs->fmbm_tcfqid);
+ 	iowrite32be((cfg->err_fqid & DFLT_FQ_ID), &regs->fmbm_tefqid);
+ 
++	/* F-345: enable BMI TX hardware statistics counters */
++	iowrite32be(FMBM_RSTC_EN, &regs->fmbm_tstc);
++
++	return 0;
++}
++
++/*
++ * ASK2 OH-port re-enqueue infra (dpaa1): O/H equivalent of init_bmi_rx()/
++ * init_bmi_tx(), implementing RM 5.5.7.6 "Initialization Steps for Offline
++ * Ports" steps 1-8 (DMA attrs, internal-context params, dequeue/parser/
++ * frame next-engine, frame command attrs, FQID/EFQID, discard/error masks,
++ * enqueue next-engine). Steps 9-12 (rate limiter, congestion-group map,
++ * continuous-mode next-engine, stats counters) are all RM-documented as
++ * optional ("if desired"/"if necessary") and left at hardware reset (0) --
++ * not needed for the de-risk build. Step 13 (FMBM_OCFG[EN]) is
++ * DELIBERATELY NOT done here: this function leaves the port fully
++ * configured but disabled, matching this project's established
++ * dormant-until-armed pattern (fman_port_use_kg_hash() is likewise called
++ * separately from fman_port_init(), not from init_bmi_rx()). See
++ * fman_port_oh_enable() for the explicit arm step.
++ *
++ * FMBM_OFPNE (parser's own next engine) is set to plain BMI-enqueue here,
++ * the same safe default init_bmi_rx() gives fmbm_rfpne before
++ * fman_port_use_kg_hash() flips it to KeyGen -- the O/H equivalent flip
++ * (to KeyGen + CC-tree dispatch) is fman_port_set_oh_cc_base(), called
++ * only once a real CC tree exists, not from here.
++ */
++static int init_bmi_oh(struct fman_port *port)
++{
++	struct fman_port_oh_bmi_regs __iomem *regs = &port->bmi_regs->oh;
++	struct fman_port_cfg *cfg = port->cfg;
++	u32 tmp;
++
++	/* DMA attributes (step 1) */
++	tmp = (u32)cfg->dma_swap_data << BMI_DMA_ATTR_SWP_SHIFT;
++	tmp |= BMI_DMA_ATTR_WRITE_OPTIMIZE;
++	iowrite32be(tmp, &regs->fmbm_oda);
++
++	/* Internal context parameters (step 2) */
++	tmp = ((cfg->int_context.ext_buf_offset / PORT_IC_OFFSET_UNITS) &
++		BMI_IC_TO_EXT_MASK) << BMI_IC_TO_EXT_SHIFT;
++	tmp |= ((cfg->int_context.int_context_offset / PORT_IC_OFFSET_UNITS) &
++		BMI_IC_FROM_INT_MASK) << BMI_IC_FROM_INT_SHIFT;
++	tmp |= (cfg->int_context.size / PORT_IC_OFFSET_UNITS) &
++		BMI_IC_SIZE_MASK;
++	iowrite32be(tmp, &regs->fmbm_oicp);
++
++	/* Internal buffer offset margin (mirrors init_bmi_rx()'s fmbm_rim) */
++	tmp = ((cfg->int_buf_start_margin / PORT_IC_OFFSET_UNITS) &
++		BMI_INT_BUF_MARG_MASK) << BMI_INT_BUF_MARG_SHIFT;
++	iowrite32be(tmp, &regs->fmbm_oim);
++
++	/* Dequeue next engine (step 3): BMI kicks off via QMI dequeue */
++	iowrite32be(NIA_ENG_QMI_DEQ, &regs->fmbm_ofdne);
++
++	/* Frame next engine (step 4): once BMI has the fetched frame,
++	 * hand to the hard parser.
++	 */
++	iowrite32be(NIA_ENG_HWP, &regs->fmbm_ofne);
++
++	/* Frame command attributes (step 4). No MR bits: TX's own
++	 * BMI_CMD_TX_MR_DEF is 0 and O/H's confirmation semantics are
++	 * TX-like (see init_qmi()'s FMQM_OnEN comment) -- only order +
++	 * sync, matching what classification ordering needs.
++	 */
++	tmp = BMI_CMD_ATTR_ORDER;
++	tmp |= (u32)cfg->color << BMI_CMD_ATTR_COLOR_SHIFT;
++	tmp |= BMI_CMD_ATTR_SYNC;
++	iowrite32be(tmp, &regs->fmbm_ofca);
++
++	/* Parser next engine (step 5): plain enqueue until a CC tree is
++	 * armed via fman_port_set_oh_cc_base() -- see function comment.
++	 */
++	iowrite32be(NIA_ENG_BMI | NIA_BMI_AC_ENQ_FRAME, &regs->fmbm_ofpne);
++
++	/* Default/error queues (step 6) */
++	iowrite32be((cfg->dflt_fqid & DFLT_FQ_ID), &regs->fmbm_ofqid);
++	iowrite32be((cfg->err_fqid & DFLT_FQ_ID), &regs->fmbm_oefqid);
++
++	/* Discard/error masks (step 7) -- permissive (0) for the de-risk
++	 * build; O/H has no set_rx_dflt_cfg()-style discard_mask source.
++	 */
++	iowrite32be(cfg->discard_mask, &regs->fmbm_ofsdm);
++	iowrite32be(cfg->err_mask, &regs->fmbm_ofsem);
++
++	/* Enqueue next engine (step 8) */
++	iowrite32be(NIA_ENG_QMI_ENQ | NIA_ORDER_RESTOR, &regs->fmbm_ofene);
++
++	/* F-345: enable BMI O/H hardware statistics counters */
++	iowrite32be(FMBM_RSTC_EN, &regs->fmbm_ostc);
++
+ 	return 0;
+ }
+ 
++/*
++ * ASK2 OH-port re-enqueue infra (dpaa1): explicit FMBM_OCFG[EN] arm/disarm
++ * (RM 5.5.7.6 step 13), kept separate from init_bmi_oh() -- see that
++ * function's comment. Returns -EINVAL on a NULL or non-O/H port.
++ */
++int fman_port_oh_enable(struct fman_port *port, bool enable)
++{
++	if (!port || port->port_type != FMAN_PORT_TYPE_OH)
++		return -EINVAL;
++
++	/* Both FMBM_OCFG[EN] and FMQM_PnC[EN]: without the second the port
++	 * never dequeues.
++	 */
++	return enable ? fman_port_enable(port) : fman_port_disable(port);
++}
++EXPORT_SYMBOL_GPL(fman_port_oh_enable);
++
+ static int init_qmi(struct fman_port *port)
+ {
+ 	struct fman_port_qmi_regs __iomem *regs = port->qmi_regs;
+@@ -625,6 +840,27 @@ static int init_qmi(struct fman_port *port)
+ 		iowrite32be(NIA_ENG_BMI | NIA_BMI_AC_TX, &regs->fmqm_pndn);
+ 	}
+ 
++	/*
++	 * ASK2 OH-port re-enqueue infra (dpaa1): O/H QMI configuration.
++	 * Dequeue NIA (RM 5.5.7.6 step 3, "set QMI dequeue as the next
++	 * module in FMBM_OFDNE") is the BMI-side half, written by
++	 * init_bmi_oh(); this is the QMI-side half -- once QMI has
++	 * dequeued a frame it hands back to BMI to fetch it (mirrors the
++	 * RM's "fetch frame and execute" host-command action code, already
++	 * defined as NIA_BMI_AC_FETCH_ALL_FRAME 0x20c and otherwise unused
++	 * in this driver). Enqueue NIA uses the same release semantics as
++	 * the RX branch above (an O/H port's incoming buffer, like RX's,
++	 * needs releasing back to BM once processing completes) rather
++	 * than TX's wire-confirmation-oriented release -- least-certain
++	 * field in this bring-up; revisit if BMan pool behaviour under
++	 * sustained OH traffic suggests otherwise.
++	 */
++	if (port->port_type == FMAN_PORT_TYPE_OH) {
++		iowrite32be(NIA_ENG_BMI | NIA_BMI_AC_RELEASE, &regs->fmqm_pnen);
++		iowrite32be(NIA_ENG_BMI | NIA_BMI_AC_FETCH_ALL_FRAME,
++			    &regs->fmqm_pndn);
++	}
++
+ 	/* Dequeue Configuration register */
+ 	tmp = 0;
+ 	if (cfg->deq_high_priority)
+@@ -664,32 +900,30 @@ static int init_qmi(struct fman_port *port)
+ 	return 0;
+ }
+ 
+-static void stop_port_hwp(struct fman_port *port)
++static int stop_port_hwp(struct fman_port *port)
+ {
+ 	struct fman_port_hwp_regs __iomem *regs = port->hwp_regs;
+-	int cnt = 100;
++	int i;
+ 
+ 	iowrite32be(HWP_HXS_PCAC_PSTOP, &regs->fmpr_pcac);
+-
+-	while (cnt-- > 0 &&
+-	       (ioread32be(&regs->fmpr_pcac) & HWP_HXS_PCAC_PSTAT))
++	for (i = 0; i < 100; i++) {
++		if (!(ioread32be(&regs->fmpr_pcac) & HWP_HXS_PCAC_PSTAT))
++			return 0;
+ 		udelay(10);
+-	if (!cnt)
+-		pr_err("Timeout stopping HW Parser\n");
++	}
++	pr_err("Timeout stopping HW Parser\n");
++	return -ETIMEDOUT;
+ }
+ 
+-static void start_port_hwp(struct fman_port *port)
++/*
++ * Clearing PSTOP restarts the port parser. PSTAT reports an active parse
++ * (0 = idle) and does not acknowledge a restart, so an idle port reads 0
++ * here and polling it can only time out.
++ */
++static int start_port_hwp(struct fman_port *port)
+ {
+-	struct fman_port_hwp_regs __iomem *regs = port->hwp_regs;
+-	int cnt = 100;
+-
+-	iowrite32be(0, &regs->fmpr_pcac);
+-
+-	while (cnt-- > 0 &&
+-	       !(ioread32be(&regs->fmpr_pcac) & HWP_HXS_PCAC_PSTAT))
+-		udelay(10);
+-	if (!cnt)
+-		pr_err("Timeout starting HW Parser\n");
++	iowrite32be(0, &port->hwp_regs->fmpr_pcac);
++	return 0;
+ }
+ 
+ static void init_hwp(struct fman_port *port)
+@@ -726,6 +960,26 @@ static int init(struct fman_port *port)
+ 	case FMAN_PORT_TYPE_TX:
+ 		err = init_bmi_tx(port);
+ 		break;
++	case FMAN_PORT_TYPE_OH:
++		/*
++		 * ASK2 OH-port re-enqueue infra (dpaa1): deliberately no
++		 * init_hwp() call here, matching TX (RX is the only type
++		 * that calls it). Two independent reasons: (1) the RM's
++		 * O/H init steps (5.5.7.6) never mention per-port parser
++		 * HXS/PMDA/LCV setup at all -- only "set hard parser as
++		 * next module in FMBM_OFNE", which init_bmi_oh() already
++		 * does; (2) this project's own IPv6 dual-port-engage
++		 * investigation (2026-08-19/20) left open whether the hard
++		 * parser's PCAC stop/start is genuinely per-port or a
++		 * shared physical block across all ports -- init_hwp()
++		 * brackets its PMDA writes with a PCAC stop/start, and
++		 * calling that for a new O/H port while eth3/eth4 carry
++		 * live traffic is exactly the untested cross-port
++		 * interaction that investigation flagged as a real wedge
++		 * risk. Skip it; nothing in the O/H bring-up needs it.
++		 */
++		err = init_bmi_oh(port);
++		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -825,8 +1079,24 @@ static int verify_size_of_fifo(struct fman_port *port)
+ {
+ 	u32 min_fifo_size_required = 0, opt_fifo_size_for_b2b = 0;
+ 
+-	/* TX Ports */
+-	if (port->port_type == FMAN_PORT_TYPE_TX) {
++	/*
++	 * TX Ports. ASK2 OH-port re-enqueue infra (dpaa1) also takes this
++	 * branch, not RX's. Board-tested 2026-09-01 on .185: this upstream
++	 * function only ever handled TX/RX, so both sums stayed 0 for O/H,
++	 * tripping the WARN_ON below on every bringup call. Harmless --
++	 * fifo_bufs.num is never negative, so the dev_dbg verification a
++	 * few lines down was a silent no-op either way -- but noisy, and
++	 * worth fixing properly since O/H is architecturally closer to TX
++	 * here. Both are QMI-dequeue-driven: FMBM_OFDNE and FMBM_TFDNE both
++	 * use NIA_ENG_QMI_DEQ, see init_bmi_oh(). Every field this formula
++	 * reads is already populated generically for O/H: max_frame_length
++	 * and cfg->tx_fifo_deq_pipeline_depth by set_dflt_cfg() for every
++	 * port type, unconditionally; port_speed is simply 0 for O/H, which
++	 * only changes which b2b-margin constant applies below, not
++	 * correctness.
++	 */
++	if (port->port_type == FMAN_PORT_TYPE_TX ||
++	    port->port_type == FMAN_PORT_TYPE_OH) {
+ 		min_fifo_size_required = (u32)
+ 		    (roundup(port->max_frame_length,
+ 			     FMAN_BMI_FIFO_UNITS) + (3 * FMAN_BMI_FIFO_UNITS));
+@@ -962,6 +1232,142 @@ static int set_ext_buffer_pools(struct fman_port *port)
+ 	return 0;
+ }
+ 
++/**
++ * fman_port_set_rx_bpool() - reprogram a live RX port's primary BMan pool ID
++ * @port: the FMan RX port (mac_dev->port[RX])
++ * @old_bpid: the BPID currently programmed into the port's bpool table
++ *	  (normally the kernel page-pool BPID, priv->dpaa_bp->bpid)
++ * @new_bpid: the BPID to swap in (normally the dedicated XSK pool BPID,
++ *	  priv->xsk_bpid[band])
++ * @new_size: the buffer size to program with @new_bpid (bytes FMan may write
++ *	  from the buffer start, prefix included), or 0 to keep the current size
++ *
++ * M3-3 step 7 sub-increment 4 (patch 0102): the WRITE half of mechanism 3
++ * (reProgram) in the true-ZC RX plan (spec sec 6.1.7). Mutates the port's
++ * PERSISTENT external-buffer-pool table (port->ext_buf_pools.ext_buf_pool[])
++ * by replacing the entry whose .id == @old_bpid with @new_bpid (the .size is
++ * replaced by @new_size when non-zero), then rewrites the BMI bpool registers via set_bpools(). After
++ * this, FMan RX BMI DMAs ingress frames into @new_bpid.
++ *
++ * IMPORTANT (the 0103b -22 root cause): this MUST operate on the persistent
++ * port->ext_buf_pools, NOT on port->cfg->ext_buf_pools. fman_port_init()
++ * does kfree(port->cfg); port->cfg = NULL; (see end of fman_port_init), so
++ * on a live post-init port port->cfg is NULL. The init-time helper
++ * set_ext_buffer_pools() reads port->cfg->{ext_buf_pools,buf_pool_depletion}
++ * and therefore cannot be reused here -- it would dereference the freed cfg
++ * and the resulting garbage num_of_pools_used / non-ascending sizes make
++ * set_bpools() reject the live re-commit with -EINVAL. We instead rebuild
++ * the ordered bpools struct from the persistent table and call set_bpools()
++ * directly (set_bpools() touches only persistent state: port->ext_pools_num,
++ * port->port_type, port->bmi_regs, and its bp argument).
++ *
++ * CONTRACT: the caller MUST have already fman_port_disable()d @port before
++ * calling this (the BMI must be quiesced before its pool registers are
++ * rewritten) and MUST fman_port_enable() it afterwards -- the same
++ * disable/enable bracket the XSK pool detach sequence (spec sec 6.1.1)
++ * already establishes around fman_port_disable(rxp).
++ *
++ * Pool-depletion (FMBM_RMPD) is intentionally left as init programmed it:
++ * swapping the primary pool's BPID does not change depletion topology, and
++ * the depletion config lived in the now-freed port->cfg.
++ *
++ * Returns 0 on success, -EINVAL on a NULL or non-RX port, -ENOENT if
++ * @old_bpid is not present in the port's pool table, -EALREADY if
++ * @new_bpid == @old_bpid, or the set_bpools() error otherwise.
++ */
++int fman_port_set_rx_bpool(struct fman_port *port, u8 old_bpid, u8 new_bpid,
++			   u16 new_size)
++{
++	struct fman_ext_pools *ext_pools;
++	u8 ordered_array[FMAN_PORT_MAX_EXT_POOLS_NUM];
++	u16 sizes_array[BM_MAX_NUM_OF_POOLS];
++	struct fman_port_bpools bpools;
++	u16 old_size;
++	int i, slot = -1, err;
++
++	if (!port || port->port_type != FMAN_PORT_TYPE_RX)
++		return -EINVAL;
++
++	/* Use the PERSISTENT pool table -- port->cfg was freed at init. */
++	ext_pools = &port->ext_buf_pools;
++
++	if (new_bpid == old_bpid &&
++	    (!new_size || (ext_pools->num_of_pools_used &&
++			   ext_pools->ext_buf_pool[0].size == new_size)))
++		return -EALREADY;
++
++	for (i = 0; i < ext_pools->num_of_pools_used; i++) {
++		if (ext_pools->ext_buf_pool[i].id == old_bpid) {
++			slot = i;
++			break;
++		}
++	}
++
++	if (slot < 0) {
++		dev_err(port->dev,
++			"%s: old_bpid %u not present in RX pool table\n",
++			__func__, old_bpid);
++		return -ENOENT;
++	}
++
++	old_size = ext_pools->ext_buf_pool[slot].size;
++	ext_pools->ext_buf_pool[slot].id = new_bpid;
++	if (new_size)
++		ext_pools->ext_buf_pool[slot].size = new_size;
++
++	/* Rebuild the BMI bpool registers from the persistent table without
++	 * going through set_ext_buffer_pools() (which reads the freed cfg).
++	 */
++	memset(ordered_array, 0, sizeof(ordered_array));
++	memset(sizes_array, 0, sizeof(sizes_array));
++	fman_sp_set_buf_pools_in_asc_order_of_buf_sizes(ext_pools,
++						       ordered_array,
++						       sizes_array);
++
++	memset(&bpools, 0, sizeof(bpools));
++	bpools.count = ext_pools->num_of_pools_used;
++	bpools.counters_enable = true;
++	for (i = 0; i < ext_pools->num_of_pools_used; i++) {
++		bpools.bpool[i].bpid = ordered_array[i];
++		bpools.bpool[i].size = sizes_array[ordered_array[i]];
++	}
++
++	/* Keep rx_pools_params consistent for any later size-dependent path. */
++	port->rx_pools_params.num_of_pools = ext_pools->num_of_pools_used;
++	port->rx_pools_params.largest_buf_size =
++		sizes_array[ordered_array[ext_pools->num_of_pools_used - 1]];
++
++	err = set_bpools(port, &bpools);
++	if (err) {
++		/* roll the cached table back so a retry sees a consistent
++		 * state; set_bpools() commits registers only after its
++		 * ascending-order validation passes.
++		 */
++		ext_pools->ext_buf_pool[slot].id = old_bpid;
++		ext_pools->ext_buf_pool[slot].size = old_size;
++		dev_err(port->dev,
++			"%s: set_bpools() failed (%d), bpid reverted\n",
++			__func__, err);
++		return err;
++	}
++
++	dev_info(port->dev,
++	 "fman_port: RX primary bpool reprogrammed %u -> %u\n",
++	 old_bpid, new_bpid);
++
++	/* Read back the BPID registers to confirm hardware accepted the write */
++	for (i = 0; i < port->ext_pools_num; i++) {
++		u32 val = ioread32be(&port->bmi_regs->rx.fmbm_ebmpi[i]);
++		dev_info(port->dev, "fman_port: FMBM_EBMPI[%d] readback = 0x%08x (bpid %u, size %u, valid %u)\n",
++			 i, val,
++			 (val & BMI_EXT_BUF_POOL_ID_MASK) >> BMI_EXT_BUF_POOL_ID_SHIFT,
++			 val & 0xffff,
++			 (val & BMI_EXT_BUF_POOL_VALID) ? 1 : 0);
++	}
++	return 0;
++}
++EXPORT_SYMBOL_GPL(fman_port_set_rx_bpool);
++
+ static int init_low_level_driver(struct fman_port *port)
+ {
+ 	struct fman_port_cfg *cfg = port->cfg;
+@@ -1060,6 +1466,17 @@ static int get_dflt_fifo_deq_pipeline_depth(u8 major, enum fman_port_type type,
+ 	}
+ }
+ 
++/* F-345: tunable BMI task and open-DMA budgets per 10G RX port on FMan v3 */
++static uint fsl_fm_rx10g_tasks = 16;
++module_param(fsl_fm_rx10g_tasks, uint, 0444);
++MODULE_PARM_DESC(fsl_fm_rx10g_tasks,
++		 "BMI tasks per 10G RX port (16-64, default 16)");
++
++static uint fsl_fm_rx10g_open_dmas = 8;
++module_param(fsl_fm_rx10g_open_dmas, uint, 0444);
++MODULE_PARM_DESC(fsl_fm_rx10g_open_dmas,
++		 "BMI open DMAs per 10G RX port (8-16, default 8)");
++
+ static int get_dflt_num_of_tasks(u8 major, enum fman_port_type type,
+ 				 u16 speed)
+ {
+@@ -1068,6 +1485,8 @@ static int get_dflt_num_of_tasks(u8 major, enum fman_port_type type,
+ 	case FMAN_PORT_TYPE_TX:
+ 		switch (speed) {
+ 		case 10000:
++			if (major >= 6 && type == FMAN_PORT_TYPE_RX)
++				return clamp_t(uint, fsl_fm_rx10g_tasks, 16, 64);
+ 			return 16;
+ 		case 1000:
+ 			if (major >= 6)
+@@ -1077,6 +1496,16 @@ static int get_dflt_num_of_tasks(u8 major, enum fman_port_type type,
+ 		default:
+ 			return 0;
+ 		}
++	case FMAN_PORT_TYPE_OH:
++		/*
++		 * ASK2 OH-port re-enqueue infra (dpaa1): O/H ports have no
++		 * link speed, so the RX/TX speed switch above doesn't apply.
++		 * Modest, conservative fixed budget for a de-risk build --
++		 * matches this rev's RX 1G-class task count (get_dflt_num_of_
++		 * open_dmas/fifo_bufs below use the same reasoning). Revisit
++		 * once real OH throughput needs are known.
++		 */
++		return 4;
+ 	default:
+ 		return 0;
+ 	}
+@@ -1117,10 +1546,15 @@ static int get_dflt_num_of_open_dmas(u8 major, enum fman_port_type type,
+ 			break;
+ 		case FMAN_PORT_TYPE_RX:
+ 			if (speed == 10000)
+-				val = 8;
++				val = clamp_t(uint, fsl_fm_rx10g_open_dmas, 8, 16);
+ 			else
+ 				val = 2;
+ 			break;
++		case FMAN_PORT_TYPE_OH:
++			/* ASK2 OH-port re-enqueue infra (dpaa1): see
++			 * get_dflt_num_of_tasks() above. */
++			val = 2;
++			break;
+ 		default:
+ 			return 0;
+ 		}
+@@ -1161,6 +1595,13 @@ static int get_dflt_extra_num_of_open_dmas(u8 major, enum fman_port_type type,
+ 	}
+ }
+ 
++/* KB of BMI FIFO per 10G receive port. 24 KB overflowed the MAC under
++ * bidirectional line rate (RDRP counter, plans/ASK2-VENDOR-ASK-REVIEW.md R12).
++ */
++static uint fsl_fm_rx10g_fifo_kb = 80;
++module_param(fsl_fm_rx10g_fifo_kb, uint, 0444);
++MODULE_PARM_DESC(fsl_fm_rx10g_fifo_kb, "BMI FIFO per 10G RX port in KB (24-112, default 80)");
++
+ static int get_dflt_num_of_fifo_bufs(u8 major, enum fman_port_type type,
+ 				     u16 speed)
+ {
+@@ -1176,10 +1617,15 @@ static int get_dflt_num_of_fifo_bufs(u8 major, enum fman_port_type type,
+ 			break;
+ 		case FMAN_PORT_TYPE_RX:
+ 			if (speed == 10000)
+-				val = 96;
++				val = clamp_t(uint, fsl_fm_rx10g_fifo_kb, 24, 112) * 4;
+ 			else
+ 				val = 50;
+ 			break;
++		case FMAN_PORT_TYPE_OH:
++			/* ASK2 OH-port re-enqueue infra (dpaa1): see
++			 * get_dflt_num_of_tasks() above. */
++			val = 50;
++			break;
+ 		default:
+ 			val = 0;
+ 		}
+@@ -1277,6 +1723,28 @@ static void set_tx_dflt_cfg(struct fman_port *port,
+ 	port->cfg->deq_high_priority = true;
+ }
+ 
++/*
++ * ASK2 OH-port re-enqueue infra (dpaa1): O/H equivalent of
++ * set_tx_dflt_cfg() -- deliberately mirrors it field-for-field rather
++ * than introducing a new union member, since union fman_port_specific_params
++ * already names its non-RX member generically (non_rx_params) and TX is its
++ * only current user. deq_sp/deq_high_priority are what init_qmi()'s generic
++ * (non-RX) tail needs to program FMQM_OnDC; dflt_fqid/err_fqid feed
++ * FMBM_OFQID/FMBM_OEFQID (RM 5.5.7.6 step 6) via init_bmi_oh().
++ */
++static void set_oh_dflt_cfg(struct fman_port *port,
++			    struct fman_port_params *port_params,
++			    struct fman_port_dts_params *dts_params)
++{
++	port->cfg->err_fqid =
++		port_params->specific_params.non_rx_params.err_fqid;
++	port->cfg->deq_sp =
++		(u8)(dts_params->qman_channel_id & QMI_DEQ_CFG_SUBPORTAL_MASK);
++	port->cfg->dflt_fqid =
++		port_params->specific_params.non_rx_params.dflt_fqid;
++	port->cfg->deq_high_priority = true;
++}
++
+ /**
+  * fman_port_config
+  * @port:	Pointer to the port structure
+@@ -1324,6 +1792,13 @@ int fman_port_config(struct fman_port *port, struct fman_port_params *params)
+ 		fallthrough;
+ 	default:
+ 		set_dflt_cfg(port, params);
++		break;
++	case FMAN_PORT_TYPE_OH:
++		/* ASK2 OH-port re-enqueue infra (dpaa1): own dflt_fqid/
++		 * err_fqid/deq_sp source (not TX's), then the same generic
++		 * tail as every other type. */
++		set_oh_dflt_cfg(port, params, &port->dts_params);
++		set_dflt_cfg(port, params);
+ 	}
+ 
+ 	/* Continue with other parameters */
+@@ -1394,123 +1869,1408 @@ EXPORT_SYMBOL(fman_port_config);
+  */
+ void fman_port_use_kg_hash(struct fman_port *port, bool enable)
+ {
+-	if (enable)
+-		/* After the Parser frames go to KeyGen */
+-		iowrite32be(NIA_ENG_HWK, &port->bmi_regs->rx.fmbm_rfpne);
+-	else
+-		/* After the Parser frames go to BMI */
+-		iowrite32be(NIA_ENG_BMI | NIA_BMI_AC_ENQ_FRAME,
+-			    &port->bmi_regs->rx.fmbm_rfpne);
++	struct fman *fman = port->fm;
++	u32 nia = enable ? NIA_ENG_HWK :
++			   (NIA_ENG_BMI | NIA_BMI_AC_ENQ_FRAME);
++
++	mutex_lock(&fman->cc_port_lock);
++	if (port->plcr_attached) {
++		struct fman_pcd *pcd = fman_get_pcd(fman);
++		int err = -ENODEV;
++
++		if (enable && port->cc_engaged)
++			nia |= NIA_KG_CC_EN;
++		if (pcd)
++			err = fman_pcd_plcr_update_next_nia(pcd, port->port_id,
++							    port->plcr_profile_id,
++							    nia);
++		if (!err)
++			port->plcr_saved_rfpne = nia;
++		else
++			dev_warn(port->dev,
++				 "fman_port: policer pass-NIA update failed (%d)\n",
++				 err);
++	} else {
++		iowrite32be(nia, &port->bmi_regs->rx.fmbm_rfpne);
++	}
++	mutex_unlock(&fman->cc_port_lock);
+ }
+ EXPORT_SYMBOL(fman_port_use_kg_hash);
+ 
+-/**
+- * fman_port_init
+- * @port:	A pointer to a FM Port module.
+- *
+- * Initializes the FM PORT module by defining the software structure and
+- * configuring the hardware registers.
+- *
+- * Return: 0 on success; Error code otherwise.
++/*
++ * Active-port registry (0115): fman_port_init() registers every initialised
++ * port so the CC bring-up paths (fman_cc_tree_install() on the dpaa side,
++ * the fman_pcd cc_test harness) can resolve a live RX port from
++ * (fman, hw port id) and program FMBM_RCCB via fman_port_set_cc_base().
++ * Ports never unbind on this platform (the driver has no remove path), so
++ * registration is append-only.
+  */
+-int fman_port_init(struct fman_port *port)
+-{
+-	struct fman_port_init_params params;
+-	struct fman_keygen *keygen;
+-	struct fman_port_cfg *cfg;
+-	int err;
++static LIST_HEAD(fman_port_active_list);
++static DEFINE_MUTEX(fman_port_active_lock);
+ 
+-	if (is_init_done(port->cfg))
+-		return -EINVAL;
++struct fman_port *fman_port_lookup_rx(struct fman *fm, u8 port_id)
++{
++	struct fman_port *p, *found = NULL;
+ 
+-	err = fman_sp_build_buffer_struct(&port->cfg->int_context,
+-					  &port->cfg->buffer_prefix_content,
+-					  &port->cfg->buf_margins,
+-					  &port->buffer_offsets,
+-					  &port->internal_buf_offset);
+-	if (err)
+-		return err;
++	mutex_lock(&fman_port_active_lock);
++	list_for_each_entry(p, &fman_port_active_list, node) {
++		if (p->fm == fm && p->port_id == port_id &&
++		    p->port_type == FMAN_PORT_TYPE_RX) {
++			found = p;
++			break;
++		}
++	}
++	mutex_unlock(&fman_port_active_lock);
++	return found;
++}
++EXPORT_SYMBOL_GPL(fman_port_lookup_rx);
+ 
+-	cfg = port->cfg;
++/*
++ * fman_port_lookup_oh() -- mirrors fman_port_lookup_rx() (0115) for O/H
++ * ports. ASK2 OH-port re-enqueue infra (dpaa1): lets a later bring-up path
++ * resolve the live struct fman_port for (fman, hw O/H port id) once
++ * fman_port_probe() has registered it -- the same active-port registry, no
++ * new bookkeeping. Returns NULL if the port never probed successfully
++ * (e.g. fman_get_qman_channel_id() found no channel for that hw id) or
++ * hasn't reached fman_port_init() yet.
++ */
++struct fman_port *fman_port_lookup_oh(struct fman *fm, u8 port_id)
++{
++	struct fman_port *p, *found = NULL;
+ 
+-	if (port->port_type == FMAN_PORT_TYPE_RX) {
+-		/* Call the external Buffer routine which also checks fifo
+-		 * size and updates it if necessary
+-		 */
+-		/* define external buffer pools and pool depletion */
+-		err = set_ext_buffer_pools(port);
+-		if (err)
+-			return err;
+-		/* check if the largest external buffer pool is large enough */
+-		if (cfg->buf_margins.start_margins + MIN_EXT_BUF_SIZE +
+-		    cfg->buf_margins.end_margins >
+-		    port->rx_pools_params.largest_buf_size) {
+-			dev_err(port->dev, "%s: buf_margins.start_margins (%d) + minimum buf size (64) + buf_margins.end_margins (%d) is larger than maximum external buffer size (%d)\n",
+-				__func__, cfg->buf_margins.start_margins,
+-				cfg->buf_margins.end_margins,
+-				port->rx_pools_params.largest_buf_size);
+-			return -EINVAL;
++	mutex_lock(&fman_port_active_lock);
++	list_for_each_entry(p, &fman_port_active_list, node) {
++		if (p->fm == fm && p->port_id == port_id &&
++		    p->port_type == FMAN_PORT_TYPE_OH) {
++			found = p;
++			break;
+ 		}
+ 	}
++	mutex_unlock(&fman_port_active_lock);
++	return found;
++}
++EXPORT_SYMBOL_GPL(fman_port_lookup_oh);
+ 
+-	/* Call FM module routine for communicating parameters */
+-	memset(&params, 0, sizeof(params));
+-	params.port_id = port->port_id;
+-	params.port_type = port->port_type;
+-	params.port_speed = port->port_speed;
+-	params.num_of_tasks = (u8)port->tasks.num;
+-	params.num_of_extra_tasks = (u8)port->tasks.extra;
+-	params.num_of_open_dmas = (u8)port->open_dmas.num;
+-	params.num_of_extra_open_dmas = (u8)port->open_dmas.extra;
++/*
++ * F-339: initialise an O/H port that nothing has used since boot, leaving it
++ * disabled. A second call with the same queue, after a failed start, returns it
++ * again: a second init would book the port's FIFO twice.
++ */
++struct fman_port *fman_port_oh_prepare(struct fman *fm, u8 port_id, u32 fqid)
++{
++	struct fman_port_params params = {};
++	struct fman_port *p, *port = NULL;
++	int err;
+ 
+-	if (port->fifo_bufs.num) {
+-		err = verify_size_of_fifo(port);
+-		if (err)
+-			return err;
++	mutex_lock(&fman_port_active_lock);
++	list_for_each_entry(p, &fman_port_active_list, node)
++		if (p->dts_params.type == FMAN_PORT_TYPE_OH &&
++		    p->dts_params.fman == fm && p->dts_params.id == port_id)
++			port = p;
++	mutex_unlock(&fman_port_active_lock);
++	if (!port)
++		return ERR_PTR(-ENODEV);
++	if (port->bmi_regs) {
++		if (port->cfg ||
++		    ioread32be(&port->bmi_regs->oh.fmbm_ocfg) & BMI_PORT_CFG_EN ||
++		    ioread32be(&port->bmi_regs->oh.fmbm_oefqid) != fqid)
++			return ERR_PTR(-EBUSY);
++		return port;
+ 	}
+-	params.size_of_fifo = port->fifo_bufs.num;
+-	params.extra_size_of_fifo = port->fifo_bufs.extra;
+-	params.deq_pipeline_depth = port->cfg->tx_fifo_deq_pipeline_depth;
+-	params.max_frame_length = port->max_frame_length;
+-
+-	err = fman_set_port_params(port->fm, &params);
+-	if (err)
+-		return err;
++	params.specific_params.non_rx_params.dflt_fqid = fqid;
++	params.specific_params.non_rx_params.err_fqid = fqid;
++	err = fman_port_config(port, &params);
++	if (!err)
++		err = fman_port_init(port);
++	return err ? ERR_PTR(err) : port;
++}
+ 
+-	err = init_low_level_driver(port);
+-	if (err)
+-		return err;
++/*
++ * fman_port_set_silicon_hit_release_all -- TX bypass on all TX ports
++ *
++ * Iterates fman_port_active_list, finds TX ports for this fman,
++ * and calls fman_port_set_silicon_hit_release_mode().
++ */
++int fman_port_set_silicon_hit_release_all(struct fman *fm, bool enable)
++{
++	struct fman_port *port;
++	int count = 0, errors = 0;
+ 
+-	if (port->cfg->pcd_fqs_count) {
+-		keygen = port->dts_params.fman->keygen;
+-		err = keygen_port_hashing_init(keygen, port->port_id,
+-					       port->cfg->pcd_base_fqid,
+-					       port->cfg->pcd_fqs_count);
+-		if (err)
+-			return err;
++	if (!fm)
++		return -ENODEV;
+ 
+-		fman_port_use_kg_hash(port, true);
++	mutex_lock(&fman_port_active_lock);
++	list_for_each_entry(port, &fman_port_active_list, node) {
++		if (port->fm != fm)
++			continue;
++		if (port->port_type != FMAN_PORT_TYPE_TX)
++			continue;
++		if (fman_port_set_silicon_hit_release_mode(port, enable) == 0)
++			count++;
++		else
++			errors++;
+ 	}
++	mutex_unlock(&fman_port_active_lock);
+ 
+-	kfree(port->cfg);
+-	port->cfg = NULL;
+-
++	if (count == 0 && errors == 0 && enable)
++		return -ENODEV;
++	if (errors && enable)
++		return -EIO;
+ 	return 0;
+ }
+-EXPORT_SYMBOL(fman_port_init);
++EXPORT_SYMBOL_GPL(fman_port_set_silicon_hit_release_all);
+ 
+ /**
+- * fman_port_cfg_buf_prefix_content
+- * @port:			A pointer to a FM Port module.
+- * @buffer_prefix_content:	A structure of parameters describing
+- *				the structure of the buffer.
+- *				Out parameter:
+- *				Start margin - offset of data from
+- *				start of external buffer.
+- * Defines the structure, size and content of the application buffer.
+- * The prefix, in Tx ports, if 'pass_prs_result', the application should set
+- * a value to their offsets in the prefix of the FM will save the first
+- * 'priv_data_size', than, depending on 'pass_prs_result' and
++ * fman_port_set_cc_base() - set a live RX port's Coarse-Classification base
++ * @port: the FMan RX port (mac_dev->port[RX])
++ * @cc_muram_off: the RAW MURAM byte offset of the CC tree root, i.e.
++ *	  patch 0098 struct fman_pcd_cc_tree.group_off (NO >>4 shift; the
++ *	  >>4 applies only to AD next-pointers inside a CONT_LOOKUP, not to
++ *	  this port-level tree-root base -- SDK fm_port.c:1256/1278).
++ *
++ * M3-3b keystone (patch 0105): the WRITE half of port->KeyGen->CC routing
++ * (spec sec 13). Programs the BMI "Rx Coarse Classification Base" register
++ * fmbm_rccb, which mainline NEVER writes (it stays 0, leaving the 0098
++ * static CC tree unreachable). After this write, frames that KeyGen
++ * dispatches in CC mode (the attach_cc CCOBASE/CCBS scheme half, patch
++ * 0097) walk the CC tree rooted at @cc_muram_off and enqueue onto the
++ * per-flow RX FQ named in the matching CC action descriptor.
++ *
++ * The Parser->KeyGen half is independent and already wired by
++ * fman_port_use_kg_hash() (fmbm_rfpne = NIA_ENG_HWK).
++ *
++ * PRODUCTIVE as of 0115: called by fman_cc_tree_install() (dpaa side) and
++ * the cc_test harness between static tree install and the KeyGen CC
++ * attach (SDK FM_PORT_SetPCD order: bind CC tree -> write fmbm_rccb ->
++ * bind KeyGen schemes), passing fman_pcd_cc_tree.group_off; called with
++ * 0 on teardown after the KeyGen detach.  Also maintains the SDK
++ * parser->KG CC-enable bit (NIA_KG_CC_EN) in fmbm_rfpne.
++ *
++ * Returns 0 on success, -EINVAL on a NULL or non-RX port.
++ */
++int fman_port_set_cc_base(struct fman_port *port, u32 cc_muram_off)
++{
++	struct fman *fman;
++	u32 extc;
++	unsigned int polls;
++	int err;
++	u32 rfpne;
++
++	if (!port || port->port_type != FMAN_PORT_TYPE_RX)
++		return -EINVAL;
++	fman = port->fm;
++	if (!fman) {
++		dev_err(port->dev, "CC port has no FMan owner\n");
++		return -ENODEV;
++	}
++	mutex_lock(&fman->cc_port_lock);
++
++	iowrite32be(cc_muram_off, &port->bmi_regs->rx.fmbm_rccb);
++
++	/*
++	 * F-168 (Task #26, 2026-08-06): RM §5.12.14.1 documents FMFP_EXTC[INV0]
++	 * SYNC as required after changing a live FMan-controller-walked
++	 * structure, before dispatch into it is safe. fmbm_rccb just repointed
++	 * the AC_CC dispatch target; assert SYNC here, before fmbm_rfpne below
++	 * enables dispatch into it -- testing whether this prevents the
++	 * port-wedge that has reproducibly occurred on every prior arm attempt
++	 * this session. Scoped to the arm path only (cc_muram_off != 0);
++	 * teardown (cc_muram_off == 0) is untouched -- it has never shown the
++	 * wedge symptom, so there is no hypothesis to test there. F-167
++	 * board-confirmed this register is safe/responsive to touch standalone;
++	 * this is the first test with an actual port arm in the picture.
++	 */
++	/* F-215(sync-gate): assert the GLOBAL FMFP_EXTC[INV0] SYNC only when
++	 * this is the FIRST engaged RX port on the FMan. A live sibling keeps
++	 * the FMan controller non-quiescent, so INV0 could never clear and
++	 * asserting it on the 2nd port wedges both (image 2040/2129). The
++	 * vendor never asserts INV0 on an arm path with siblings live. */
++	if (cc_muram_off && fman_cc_engaged_get(port->fm) == 0) {
++		err = fman_fpm_extc_sync(port->fm, &extc, &polls);
++		if (err) {
++			dev_warn(port->dev,
++				 "fman_port: FMFP_EXTC SYNC refused or failed (%d, polls=%u, fmfp_extc=0x%08x)\n",
++				 err, polls, extc);
++			mutex_unlock(&fman->cc_port_lock);
++			return err;
++		}
++		dev_info(port->dev,
++			 "fman_port: FMFP_EXTC SYNC cleared after %u poll(s)\n", polls);
++	}
++
++	/* F-292: account each port only on an arm/disarm transition. */
++	if (cc_muram_off && !port->cc_engaged) {
++		fman_cc_engaged_inc(fman);
++		port->cc_engaged = true;
++	} else if (!cc_muram_off && port->cc_engaged) {
++		fman_cc_engaged_dec(fman);
++		port->cc_engaged = false;
++	}
++
++	/*
++	 * SDK FM_PORT_SetPCD concurrence: for the PRS->KG->CC chain the
++	 * parser-to-KeyGen NIA carries NIA_KG_CC_EN so KeyGen hands the
++	 * frame on to the CC walker.  RMW only when the parser NIA actually
++	 * points at the KeyGen engine.
++	 */
++	rfpne = ioread32be(&port->bmi_regs->rx.fmbm_rfpne);
++	if (port->plcr_attached) {
++		struct fman_pcd *pcd = fman_get_pcd(fman);
++
++		if ((port->plcr_saved_rfpne & 0x007C0000) == NIA_ENG_HWK) {
++			u32 next_nia = port->plcr_saved_rfpne;
++			int uerr = -ENODEV;
++
++			if (cc_muram_off)
++				next_nia |= NIA_KG_CC_EN;
++			else
++				next_nia &= ~NIA_KG_CC_EN;
++			if (pcd)
++				uerr = fman_pcd_plcr_update_next_nia(pcd,
++								     port->port_id,
++								     port->plcr_profile_id,
++								     next_nia);
++			if (uerr) {
++				dev_err(port->dev,
++					"fman_port: policer pass-NIA update failed (%d)\n",
++					uerr);
++				mutex_unlock(&fman->cc_port_lock);
++				return uerr;
++			}
++			port->plcr_saved_rfpne = next_nia;
++		} else if (cc_muram_off) {
++			dev_warn(port->dev,
++				 "fman_port: CC base set but policer pass NIA 0x%08x is not KeyGen\n",
++				 port->plcr_saved_rfpne);
++		}
++	} else if ((rfpne & 0x007C0000) == NIA_ENG_HWK) {
++		if (cc_muram_off)
++			rfpne |= NIA_KG_CC_EN;
++		else
++			rfpne &= ~NIA_KG_CC_EN;
++		iowrite32be(rfpne, &port->bmi_regs->rx.fmbm_rfpne);
++	} else if (cc_muram_off) {
++		dev_warn(port->dev,
++			 "fman_port: CC base set but parser NIA 0x%08x is not KeyGen - CC will not dispatch\n",
++			 rfpne);
++	}
++
++	dev_info(port->dev,
++		 "fman_port: RX coarse-classification base set to MURAM off 0x%x (rfpne 0x%08x)\n",
++		 cc_muram_off, rfpne);
++	mutex_unlock(&fman->cc_port_lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(fman_port_set_cc_base);
++
++/**
++ * fman_port_set_kg_direct_scheme() - address a single KeyGen scheme
++ * directly in fmbm_rfpne (F-162)
++ * @port: the FMan RX port
++ * @scheme_id: physical scheme id (0-31) to address directly
++ *
++ * SDK FM_PORT_SetPCD's PRS_AND_KG_AND_CC case (fm_port.c SetPcd())
++ * ORs NIA_KG_DIRECT | physicalSchemeId into fmbm_rfpne whenever the
++ * port has exactly one (non-match-vector-selected) scheme bound --
++ * this project's CC-graft model exactly. Without this, the KeyGen
++ * falls back to the generic SI/match-vector scheme-selection walk
++ * instead of deterministically using the CC-attached scheme.
++ *
++ * Returns 0 on success, -EINVAL on a NULL/unsupported port type.
++ *
++ * T-M6-8 Option D phase 1h (gap found by ISA-coverage audit): the NIA
++ * encoding (NIA_KG_DIRECT | scheme_id[4:0]) is the same universal FMan
++ * NIA field format used by fmbm_rfpne AND fmbm_ofpne alike -- this was
++ * hardcoded RX-only with no O/H branch, same bug class as
++ * fman_port_set_params_page()'s pre-0190 gap. Extended rather than left
++ * RX-only since an O/H port's CC-attached scheme needs the identical
++ * deterministic-addressing fix.
++ */
++int fman_port_set_kg_direct_scheme(struct fman_port *port, u8 scheme_id)
++{
++	u32 __iomem *fpne;
++	u32 val;
++
++	if (!port)
++		return -EINVAL;
++	if (port->port_type == FMAN_PORT_TYPE_RX)
++		fpne = &port->bmi_regs->rx.fmbm_rfpne;
++	else if (port->port_type == FMAN_PORT_TYPE_OH)
++		fpne = &port->bmi_regs->oh.fmbm_ofpne;
++	else
++		return -EINVAL;
++
++	if (port->port_type == FMAN_PORT_TYPE_RX) {
++		struct fman *fman = port->fm;
++
++		mutex_lock(&fman->cc_port_lock);
++		if (port->plcr_attached) {
++			struct fman_pcd *pcd = fman_get_pcd(fman);
++			int uerr = -ENODEV;
++
++			val = (port->plcr_saved_rfpne & ~0x1Fu) |
++			      NIA_KG_DIRECT | ((u32)scheme_id & 0x1Fu);
++			if (pcd)
++				uerr = fman_pcd_plcr_update_next_nia(pcd,
++								     port->port_id,
++								     port->plcr_profile_id,
++								     val);
++			if (uerr) {
++				mutex_unlock(&fman->cc_port_lock);
++				return uerr;
++			}
++			port->plcr_saved_rfpne = val;
++		} else {
++			val = ioread32be(fpne);
++			val = (val & ~0x1Fu) | NIA_KG_DIRECT |
++			      ((u32)scheme_id & 0x1Fu);
++			iowrite32be(val, fpne);
++		}
++		mutex_unlock(&fman->cc_port_lock);
++	} else {
++		val = ioread32be(fpne);
++		val = (val & ~0x1Fu) | NIA_KG_DIRECT | ((u32)scheme_id & 0x1Fu);
++		iowrite32be(val, fpne);
++	}
++
++	dev_info(port->dev,
++		 "fman_port: KG direct-scheme addressing set, scheme %u (fpne 0x%08x)\n",
++		 scheme_id, val);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(fman_port_set_kg_direct_scheme);
++
++/**
++ * fman_port_clear_kg_direct_scheme() - inverse of
++ * fman_port_set_kg_direct_scheme() (F-162)
++ * @port: the FMan RX or O/H port
++ */
++void fman_port_clear_kg_direct_scheme(struct fman_port *port)
++{
++	u32 __iomem *fpne;
++	u32 val;
++
++	if (!port)
++		return;
++	if (port->port_type == FMAN_PORT_TYPE_RX) {
++		struct fman *fman = port->fm;
++
++		fpne = &port->bmi_regs->rx.fmbm_rfpne;
++		mutex_lock(&fman->cc_port_lock);
++		if (port->plcr_attached) {
++			struct fman_pcd *pcd = fman_get_pcd(fman);
++			u32 next_nia = port->plcr_saved_rfpne &
++				       ~(NIA_KG_DIRECT | 0x1Fu);
++			int uerr = -ENODEV;
++
++			if (pcd)
++				uerr = fman_pcd_plcr_update_next_nia(pcd,
++								     port->port_id,
++								     port->plcr_profile_id,
++								     next_nia);
++			if (!uerr)
++				port->plcr_saved_rfpne = next_nia;
++			else
++				dev_warn(port->dev,
++					 "fman_port: policer direct-scheme clear failed (%d)\n",
++					 uerr);
++		} else {
++			val = ioread32be(fpne);
++			val &= ~(NIA_KG_DIRECT | 0x1Fu);
++			iowrite32be(val, fpne);
++		}
++		mutex_unlock(&fman->cc_port_lock);
++		return;
++	} else if (port->port_type == FMAN_PORT_TYPE_OH) {
++		fpne = &port->bmi_regs->oh.fmbm_ofpne;
++	} else {
++		return;
++	}
++
++	val = ioread32be(fpne);
++	val &= ~(NIA_KG_DIRECT | 0x1Fu);
++	iowrite32be(val, fpne);
++}
++EXPORT_SYMBOL_GPL(fman_port_clear_kg_direct_scheme);
++
++/* Read back the RX routing fields changed by the FE disarm path. */
++int fman_port_verify_fe_detached(struct fman_port *port)
++{
++	struct fman *fman;
++	u32 rccb, rfpne, eff_rfpne = 0, pegnia = 0, peynia = 0;
++	bool attached;
++	int read_rc = 0;
++
++	if (!port || port->port_type != FMAN_PORT_TYPE_RX)
++		return -EINVAL;
++	fman = port->fm;
++	mutex_lock(&fman->cc_port_lock);
++	rccb = ioread32be(&port->bmi_regs->rx.fmbm_rccb);
++	rfpne = ioread32be(&port->bmi_regs->rx.fmbm_rfpne);
++	attached = port->plcr_attached;
++	if (attached) {
++		struct fman_pcd *pcd = fman_get_pcd(fman);
++
++		read_rc = pcd ? fman_pcd_plcr_read_nias(pcd, port->port_id,
++							port->plcr_profile_id,
++							&pegnia, &peynia) :
++			  -ENODEV;
++		eff_rfpne = pegnia & 0x00ffffffU;
++	} else {
++		eff_rfpne = rfpne;
++	}
++	mutex_unlock(&fman->cc_port_lock);
++	if (rccb || read_rc ||
++	    (attached && (rfpne & 0x007c0000U) != NIA_ENG_PLCR) ||
++	    ((eff_rfpne & 0x007c0000U) == NIA_ENG_HWK &&
++	     (eff_rfpne & (NIA_KG_CC_EN | NIA_KG_DIRECT | 0x1fU))) ||
++	    (attached && ((peynia & 0x007c0000U) == NIA_ENG_HWK &&
++	     (peynia & (NIA_KG_CC_EN | NIA_KG_DIRECT | 0x1fU))))) {
++		dev_err(port->dev,
++			"fman_port: FE disarm readback rccb=0x%08x rfpne=0x%08x pegnia=0x%08x peynia=0x%08x rc=%d\n",
++			rccb, rfpne, pegnia, peynia, read_rc);
++		return -EIO;
++	}
++	return 0;
++}
++EXPORT_SYMBOL_GPL(fman_port_verify_fe_detached);
++
++/* F-329 (G10 Phase 4): install a per-port FMPL policer between HWP and
++ * the port's downstream engine (RSS KeyGen or ASK2 CC/ehash) by flipping
++ * fmbm_rfpne to NIA_ENG_PLCR (relative 0 -> FMPL_PMR -> @profile_id) and
++ * programming PEGNIA = VALID | saved_rfpne. */
++int fman_port_plcr_attach(struct fman_port *port, struct fman_pcd *pcd,
++			  u8 profile_id,
++			  const struct fman_pcd_plcr_hw_profile *hw)
++{
++	struct fman *fman;
++	struct fman_pcd_plcr_hw_profile copy;
++	u32 next_nia;
++	int err;
++
++	if (!port || !pcd || !hw || port->port_type != FMAN_PORT_TYPE_RX)
++		return -EINVAL;
++	fman = port->fm;
++	mutex_lock(&fman->cc_port_lock);
++	if (port->plcr_attached && port->plcr_profile_id != profile_id) {
++		mutex_unlock(&fman->cc_port_lock);
++		return -EBUSY;
++	}
++	next_nia = port->plcr_attached ? port->plcr_saved_rfpne :
++		   ioread32be(&port->bmi_regs->rx.fmbm_rfpne);
++	if ((next_nia & 0x007C0000U) == NIA_ENG_PLCR) {
++		mutex_unlock(&fman->cc_port_lock);
++		return -EINVAL;
++	}
++	copy = *hw;
++	copy.next_nia = next_nia;
++	err = fman_pcd_plcr_install(pcd, port->port_id, profile_id, &copy);
++	if (err) {
++		mutex_unlock(&fman->cc_port_lock);
++		return err;
++	}
++	/* Profile + FMPL_PMR + FMPL_GCR are live: now steer HWP -> PLCR. */
++	iowrite32be(NIA_ENG_PLCR, &port->bmi_regs->rx.fmbm_rfpne);
++	port->plcr_attached = true;
++	port->plcr_profile_id = profile_id;
++	port->plcr_saved_rfpne = next_nia;
++	mutex_unlock(&fman->cc_port_lock);
++	dev_info(port->dev,
++		 "fman_port: ingress policer attached (slot %u, pass NIA 0x%08x)\n",
++		 profile_id, next_nia);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(fman_port_plcr_attach);
++
++void fman_port_plcr_detach(struct fman_port *port, struct fman_pcd *pcd)
++{
++	struct fman *fman;
++	u8 prof_id;
++
++	if (!port || !pcd || port->port_type != FMAN_PORT_TYPE_RX)
++		return;
++	fman = port->fm;
++	mutex_lock(&fman->cc_port_lock);
++	if (!port->plcr_attached) {
++		mutex_unlock(&fman->cc_port_lock);
++		return;
++	}
++	/* Restore HWP next-engine FIRST so no new frames enter PLCR, wait
++	 * briefly for any in-flight frame to exit PLCR, then tear down. */
++	iowrite32be(port->plcr_saved_rfpne, &port->bmi_regs->rx.fmbm_rfpne);
++	prof_id = port->plcr_profile_id;
++	port->plcr_attached = false;
++	port->plcr_profile_id = 0;
++	port->plcr_saved_rfpne = 0;
++	usleep_range(200, 500);
++	fman_pcd_plcr_destroy(pcd, port->port_id, prof_id);
++	mutex_unlock(&fman->cc_port_lock);
++	dev_info(port->dev, "fman_port: ingress policer detached (slot %u)\n",
++		 prof_id);
++}
++EXPORT_SYMBOL_GPL(fman_port_plcr_detach);
++
++int fman_port_plcr_read_counters(struct fman_port *port,
++				 struct fman_pcd *pcd,
++				 u32 *green, u32 *yellow, u32 *red)
++{
++	struct fman *fman;
++	u8 prof_id;
++	int err;
++
++	if (!port || !pcd || port->port_type != FMAN_PORT_TYPE_RX)
++		return -EINVAL;
++	fman = port->fm;
++	mutex_lock(&fman->cc_port_lock);
++	if (!port->plcr_attached) {
++		mutex_unlock(&fman->cc_port_lock);
++		return -ENOENT;
++	}
++	prof_id = port->plcr_profile_id;
++	err = fman_pcd_plcr_read_counters(pcd, port->port_id, prof_id,
++					  green, yellow, red);
++	mutex_unlock(&fman->cc_port_lock);
++	return err;
++}
++EXPORT_SYMBOL_GPL(fman_port_plcr_read_counters);
++
++/* F-205 (T-M6-1 Phase 3): parser LCV slots for the hard-parse HXS graph.
++ * Ethernet = slot 0 (universal catch-all), IPv4 = slot 5, IPv6 = slot 6
++ * (silicon-fixed; vendor GetPrsHdrNum). */
++#define FMAN_HWP_HXS_ETH	0
++#define FMAN_HWP_HXS_IPV4	5
++#define FMAN_HWP_HXS_IPV6	6
++
++/**
++ * fman_port_set_lcv_split() - split this RX port's parser LCV so the ETH
++ * (slot 0, catch-all), IPv4 (slot 5) and IPv6 (slot 6) HXS contribute
++ * distinct bits.
++ * @port: the FMan RX port
++ * @catchall_bit: LCV bit ORed by the ETH HXS (slot 0) — present on EVERY
++ *   frame, so a catch-all scheme (mv=catchall_bit) matches non-IP frames
++ *   (ARP, ND, multicast, L2) that would otherwise NO_SCHEME (0x20000000)
++ * @v4_bit: single LCV bit ORed by the IPv4 HXS (e.g. 0x40000000)
++ * @v6_bit: single LCV bit ORed by the IPv6 HXS (e.g. 0x80000000)
++ *
++ * Zeroes every pmda[].lcv, then sets slot0=catchall, slot5=v4, slot6=v6,
++ * and reads back to verify (S6 R10.2). An IPv4 frame's LCV = v4|catchall,
++ * IPv6 = v6|catchall, non-IP = catchall only. DO NOT zero slot 0 — that was
++ * the 2026-08-19 NO_SCHEME/deaf-port root cause. Enables per-family KeyGen
++ * scheme selection via kgse_mv with a catch-all fallback.
++ *
++ * Returns 0 on success, -EINVAL on a NULL/non-RX port, -EIO on readback
++ * mismatch.
++ */
++int fman_port_set_lcv_split(struct fman_port *port, u32 catchall_bit,
++			   u32 v4_bit, u32 v6_bit)
++{
++	struct fman_port_hwp_regs __iomem *regs;
++	int i;
++
++	if (!port || port->port_type != FMAN_PORT_TYPE_RX || !port->hwp_regs)
++		return -EINVAL;
++	regs = port->hwp_regs;
++
++	/* The pmda[].lcv words are hard-parser shadow RAM; they only commit to
++	 * the live parse array while the parser is stopped (PCAC PSTOP/PSTAT).
++	 * Mainline init_hwp() and the vendor SetPcd() both bracket every PMDA
++	 * write this way; writing them live lets the register readback pass
++	 * while the live parse memory silently keeps the old value (root cause
++	 * of the 2026-08-19 'split set but slots 5/6 stay dark' board result).
++	 */
++	stop_port_hwp(port);
++	for (i = 0; i < HWP_HXS_COUNT; i++)
++		iowrite32be(0, &regs->pmda[i].lcv);
++	iowrite32be(catchall_bit, &regs->pmda[FMAN_HWP_HXS_ETH].lcv);
++	iowrite32be(v4_bit, &regs->pmda[FMAN_HWP_HXS_IPV4].lcv);
++	iowrite32be(v6_bit, &regs->pmda[FMAN_HWP_HXS_IPV6].lcv);
++
++	if (ioread32be(&regs->pmda[FMAN_HWP_HXS_ETH].lcv) != catchall_bit ||
++	    ioread32be(&regs->pmda[FMAN_HWP_HXS_IPV4].lcv) != v4_bit ||
++	    ioread32be(&regs->pmda[FMAN_HWP_HXS_IPV6].lcv) != v6_bit) {
++		start_port_hwp(port);
++		dev_err(port->dev,
++			"fman_port: LCV-split readback mismatch (ca=0x%08x v4=0x%08x v6=0x%08x)\n",
++			catchall_bit, v4_bit, v6_bit);
++		return -EIO;
++	}
++	start_port_hwp(port);
++	dev_info(port->dev,
++		 "fman_port: parser LCV split (ETH slot0=0x%08x, IPv4 slot5=0x%08x, IPv6 slot6=0x%08x)\n",
++		 catchall_bit, v4_bit, v6_bit);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(fman_port_set_lcv_split);
++
++/**
++ * fman_port_clear_lcv_split() - restore this RX port's parser LCV to the
++ * mainline default (all HXS lcv = 0xffffffff). Reversibility anchor for
++ * disengage. Readback-verified.
++ * @port: the FMan RX port
++ */
++int fman_port_clear_lcv_split(struct fman_port *port)
++{
++	struct fman_port_hwp_regs __iomem *regs;
++	int i, err, start_err;
++
++	if (!port || port->port_type != FMAN_PORT_TYPE_RX || !port->hwp_regs)
++		return -EINVAL;
++	regs = port->hwp_regs;
++	err = stop_port_hwp(port);
++	if (err)
++		return err;
++	for (i = 0; i < HWP_HXS_COUNT; i++)
++		iowrite32be(0xffffffff, &regs->pmda[i].lcv);
++	for (i = 0; i < HWP_HXS_COUNT; i++) {
++		if (ioread32be(&regs->pmda[i].lcv) != 0xffffffff) {
++			dev_err(port->dev, "fman_port: LCV clear readback mismatch at %d\n", i);
++			err = -EIO;
++			break;
++		}
++	}
++	start_err = start_port_hwp(port);
++	return start_err ? start_err : err;
++}
++EXPORT_SYMBOL_GPL(fman_port_clear_lcv_split);
++
++/**
++ * fman_port_widen_ricp() - F-240(ricp-widen): widen this RX port's BMI
++ * Internal-Context copy window so the host-visible IC copy also
++ * reaches CC_IC_KG_KEY_OFFSET (0x50), which the mainline
++ * pass_prs_result/pass_hash_result/pass_time_stamp triplet (48 B,
++ * ending exactly at offset 0x50) never covers. IC_FROM_INT stays 32
++ * (2 units); IC_SIZE grows from 48 to 96 (6 units) so the copy spans
++ * source [32,128) -- covers the full 46/47-byte dual-lane key.
++ * IC_TO_EXT (ext_buf_offset) is untouched, so probe2/F-239's
++ * existing capture window needs no change.
++ * @port: the FMan RX port (sacrificial test port only)
++ * @saved_ricp: out-param, the pre-widen FMBM_RICP value (pass to
++ *   fman_port_restore_ricp() to undo)
++ *
++ * fmbm_ricp is a plain BMI register, not parser shadow RAM (no
++ * PCAC stop/start bracket exists around it in the mainline init
++ * path) -- direct read-modify-write, S6 R10.2 readback-verified.
++ * NARROW EXPOSURE WINDOW: any real frame received on this port
++ * while widened gets an skb built against dpaa_eth.c's compile-time
++ * DPAA_HWA_SIZE=48 headroom assumption, now wrong by 48 bytes --
++ * restore immediately after the capture.
++ *
++ * Returns 0 on success, -EINVAL on a NULL/non-RX port, -EIO on
++ * readback mismatch (auto-restores the saved value on failure).
++ */
++int fman_port_widen_ricp(struct fman_port *port, u32 *saved_ricp)
++{
++	struct fman_port_rx_bmi_regs __iomem *regs;
++	u32 tmp;
++
++	if (!port || port->port_type != FMAN_PORT_TYPE_RX ||
++	    !port->bmi_regs || !saved_ricp)
++		return -EINVAL;
++	regs = &port->bmi_regs->rx;
++
++	*saved_ricp = ioread32be(&regs->fmbm_ricp);
++
++	tmp = *saved_ricp & (BMI_IC_TO_EXT_MASK << BMI_IC_TO_EXT_SHIFT);
++	tmp |= (2u & BMI_IC_FROM_INT_MASK) << BMI_IC_FROM_INT_SHIFT;
++	tmp |= 6u & BMI_IC_SIZE_MASK;
++	iowrite32be(tmp, &regs->fmbm_ricp);
++
++	if (ioread32be(&regs->fmbm_ricp) != tmp) {
++		iowrite32be(*saved_ricp, &regs->fmbm_ricp);
++		dev_err(port->dev,
++			"fman_port: RICP widen readback mismatch\n");
++		return -EIO;
++	}
++	dev_info(port->dev,
++		 "fman_port: RICP widened for CC-comparator capture (0x%08x -> 0x%08x)\n",
++		 *saved_ricp, tmp);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(fman_port_widen_ricp);
++
++/**
++ * fman_port_restore_ricp() - undo fman_port_widen_ricp().
++ * @port: the FMan RX port
++ * @saved_ricp: the value fman_port_widen_ricp() saved
++ *
++ * Returns 0 on success, -EINVAL on a NULL/non-RX port, -EIO on
++ * readback mismatch.
++ */
++int fman_port_restore_ricp(struct fman_port *port, u32 saved_ricp)
++{
++	struct fman_port_rx_bmi_regs __iomem *regs;
++
++	if (!port || port->port_type != FMAN_PORT_TYPE_RX || !port->bmi_regs)
++		return -EINVAL;
++	regs = &port->bmi_regs->rx;
++
++	iowrite32be(saved_ricp, &regs->fmbm_ricp);
++	if (ioread32be(&regs->fmbm_ricp) != saved_ricp) {
++		dev_err(port->dev,
++			"fman_port: RICP restore readback mismatch\n");
++		return -EIO;
++	}
++	dev_info(port->dev, "fman_port: RICP restored to 0x%08x\n", saved_ricp);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(fman_port_restore_ricp);
++
++/**
++ * fman_port_sp_arm() - F-243(sp-lcv-poc): attach a soft-parser sequence to
++ * this RX port's IPv6 HXS stage (pmda[6].ssa, RM Sec5.9.3/Table 5-324:
++ * bit21=PRS_HDR_SW_PRS_EN, bits[22:31]=2-byte-resolution instruction
++ * index). Same PMDA shadow-RAM class as F-205's pmda[].lcv -- same
++ * stop/write/readback/start bracket.
++ * @port: the FMan RX port (sacrificial test port only)
++ * @ssa_val: the full pmda[6].ssa value to write (caller computes,
++ *   e.g. 0x00000420 for PRS_HDR_SW_PRS_EN | instruction index 0x020)
++ * @saved_ssa: out-param, the pre-arm value (pass to
++ *   fman_port_sp_disarm() to undo)
++ *
++ * Returns 0 on success, -EINVAL on a NULL/non-RX port, -EIO on
++ * readback mismatch (auto-restores the saved value on failure).
++ */
++/* F-245(sp-arm-any-slot): hxs_slot replaces the hardcoded FMAN_HWP_HXS_IPV6. */
++int fman_port_sp_arm(struct fman_port *port, u32 hxs_slot, u32 ssa_val, u32 *saved_ssa)
++{
++	struct fman_port_hwp_regs __iomem *regs;
++
++	if (!port || port->port_type != FMAN_PORT_TYPE_RX || !port->hwp_regs ||
++	    !saved_ssa || hxs_slot >= HWP_HXS_COUNT)
++		return -EINVAL;
++	regs = port->hwp_regs;
++
++	stop_port_hwp(port);
++	*saved_ssa = ioread32be(&regs->pmda[hxs_slot].ssa);
++	iowrite32be(ssa_val, &regs->pmda[hxs_slot].ssa);
++
++	if (ioread32be(&regs->pmda[hxs_slot].ssa) != ssa_val) {
++		iowrite32be(*saved_ssa, &regs->pmda[hxs_slot].ssa);
++		start_port_hwp(port);
++		dev_err(port->dev,
++			"fman_port: SSA arm readback mismatch (slot %u)\n", hxs_slot);
++		return -EIO;
++	}
++	start_port_hwp(port);
++	dev_info(port->dev,
++		 "fman_port: HXS slot %u soft-sequence armed (0x%08x -> 0x%08x)\n",
++		 hxs_slot, *saved_ssa, ssa_val);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(fman_port_sp_arm);
++
++/**
++ * fman_port_sp_disarm() - undo fman_port_sp_arm().
++ * @port: the FMan RX port
++ * @saved_ssa: the value fman_port_sp_arm() saved
++ *
++ * Returns 0 on success, -EINVAL on a NULL/non-RX port, -EIO on
++ * readback mismatch.
++ */
++int fman_port_sp_disarm(struct fman_port *port, u32 hxs_slot, u32 saved_ssa)
++{
++	struct fman_port_hwp_regs __iomem *regs;
++	int err;
++
++	if (!port || (port->port_type != FMAN_PORT_TYPE_RX &&
++		      port->port_type != FMAN_PORT_TYPE_OH) ||	/* F-342 */
++	    !port->hwp_regs || hxs_slot >= HWP_HXS_COUNT)
++		return -EINVAL;
++	regs = port->hwp_regs;
++
++	err = stop_port_hwp(port);
++	if (err) {
++		start_port_hwp(port);
++		return err;
++	}
++	iowrite32be(saved_ssa, &regs->pmda[hxs_slot].ssa);
++	if (ioread32be(&regs->pmda[hxs_slot].ssa) != saved_ssa) {
++		start_port_hwp(port);
++		dev_err(port->dev,
++			"fman_port: SSA disarm readback mismatch\n");
++		return -EIO;
++	}
++	start_port_hwp(port);
++	dev_info(port->dev, "fman_port: HXS slot %u soft-sequence disarmed (0x%08x)\n",
++		 hxs_slot, saved_ssa);	/* F-266 */
++	return 0;
++}
++EXPORT_SYMBOL_GPL(fman_port_sp_disarm);
++
++/*
++ * F-266 (control punt): attach a resident soft-parser routine to one RX
++ * port's HXS stage. Unlike fman_port_sp_arm(), which writes an absolute
++ * value, this changes only SW_PRS_EN and the halfword label and keeps the
++ * slot's other bits (init_hwp() sets TCP/UDP short-pad removal). Undo with
++ * fman_port_sp_disarm(port, hxs_slot, *saved_ssa).
++ *
++ * Returns 0, -EINVAL on a bad port/slot/label, or -EIO on readback mismatch
++ * (the previous value is restored).
++ */
++#define FMAN_PORT_SSA_SW_PRS_EN	0x00000400
++#define FMAN_PORT_SSA_SW_LABEL	0x000003ff
++
++int fman_port_sp_attach(struct fman_port *port, u32 hxs_slot, u32 label,
++			u32 *saved_ssa)
++{
++	struct fman_port_hwp_regs __iomem *regs;
++	u32 old, val;
++	int err;
++
++	if (!port || (port->port_type != FMAN_PORT_TYPE_RX &&
++		      port->port_type != FMAN_PORT_TYPE_OH) ||	/* F-342 */
++	    !port->hwp_regs || !saved_ssa || hxs_slot >= HWP_HXS_COUNT ||
++	    (label & ~FMAN_PORT_SSA_SW_LABEL))
++		return -EINVAL;
++	regs = port->hwp_regs;
++
++	err = stop_port_hwp(port);
++	if (err) {
++		start_port_hwp(port);
++		return err;
++	}
++	old = ioread32be(&regs->pmda[hxs_slot].ssa);
++	val = (old & ~(FMAN_PORT_SSA_SW_PRS_EN | FMAN_PORT_SSA_SW_LABEL)) |
++	      FMAN_PORT_SSA_SW_PRS_EN | label;
++	iowrite32be(val, &regs->pmda[hxs_slot].ssa);
++	if (ioread32be(&regs->pmda[hxs_slot].ssa) != val) {
++		iowrite32be(old, &regs->pmda[hxs_slot].ssa);
++		start_port_hwp(port);
++		dev_err(port->dev,
++			"fman_port: F-266 HXS slot %u attach readback mismatch\n",
++			hxs_slot);
++		return -EIO;
++	}
++	start_port_hwp(port);
++	*saved_ssa = old;
++	dev_info(port->dev,
++		 "fman_port: F-266 HXS slot %u soft parser attached at label 0x%03x (ssa 0x%08x -> 0x%08x)\n",
++		 hxs_slot, label, old, val);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(fman_port_sp_attach);
++
++/**
++ * fman_port_set_oh_cc_base() - arm/disarm an O/H port's CC-tree dispatch
++ * @port: the FMan O/H port
++ * @cc_muram_off: the RAW MURAM byte offset of the CC tree root (same
++ *	  convention as fman_port_set_cc_base()), or 0 to disarm
++ *
++ * ASK2 OH-port re-enqueue infra (dpaa1): O/H equivalent of
++ * fman_port_set_cc_base(), but combines what RX splits across two calls
++ * (fman_port_use_kg_hash() flips fmbm_rfpne to KeyGen, then
++ * fman_port_set_cc_base() ORs in NIA_KG_CC_EN) into one, since O/H has no
++ * existing fman_port_use_kg_hash()-equivalent precedent to reuse and only
++ * this one caller: init_bmi_oh() leaves fmbm_ofpne at plain BMI-enqueue
++ * (NIA_ENG_BMI|NIA_BMI_AC_ENQ_FRAME), and this function is what flips it to
++ * NIA_ENG_HWK|NIA_KG_CC_EN when arming a real CC tree (or back on disarm) --
++ * unconditionally, not via the RMW guard fman_port_set_cc_base() uses,
++ * since there's no third fmbm_ofpne state to preserve here.
++ *
++ * T-M6-8 Option D phase 1h (gap found by ISA-coverage audit): fmbm_occb
++ * is the O/H equivalent of fmbm_rccb -- the SAME class of live,
++ * FM_CTL-controller-walked structure that fman_port_set_cc_base()'s F-168
++ * comment documents RM Sec5.12.14.1's FMFP_EXTC[INV0] SYNC as required
++ * for, before dispatch into it is safe. That barrier was only ever
++ * implemented on the RX path; this mirrors it here (same F-215 sync-gate
++ * discipline, same shared fman_cc_engaged_get/inc/dec counter -- a single
++ * FMan controller instance backs both RX and O/H ports, so the global
++ * INV0 sync and its "only when no live sibling" gating apply identically
++ * regardless of which port type is arming).
++ *
++ * Returns 0 on success, -EINVAL on a NULL or non-O/H port.
++ */
++int fman_port_set_oh_cc_base(struct fman_port *port, u32 cc_muram_off)
++{
++	struct fman *fman;
++	u32 extc;
++	unsigned int polls;
++	int err;
++
++	if (!port || port->port_type != FMAN_PORT_TYPE_OH)
++		return -EINVAL;
++	fman = port->fm;
++	if (!fman) {
++		dev_err(port->dev, "CC port has no FMan owner\n");
++		return -ENODEV;
++	}
++	mutex_lock(&fman->cc_port_lock);
++
++	iowrite32be(cc_muram_off, &port->bmi_regs->oh.fmbm_occb);
++
++	if (cc_muram_off && fman_cc_engaged_get(port->fm) == 0) {
++		err = fman_fpm_extc_sync(port->fm, &extc, &polls);
++		if (err) {
++			dev_warn(port->dev,
++				 "fman_port: O/H FMFP_EXTC SYNC refused or failed (%d, polls=%u, fmfp_extc=0x%08x)\n",
++				 err, polls, extc);
++			mutex_unlock(&fman->cc_port_lock);
++			return err;
++		}
++		dev_info(port->dev,
++			 "fman_port: O/H FMFP_EXTC SYNC cleared after %u poll(s)\n", polls);
++	}
++
++	if (cc_muram_off && !port->cc_engaged) {
++		fman_cc_engaged_inc(fman);
++		port->cc_engaged = true;
++	} else if (!cc_muram_off && port->cc_engaged) {
++		fman_cc_engaged_dec(fman);
++		port->cc_engaged = false;
++	}
++
++	iowrite32be(cc_muram_off ? (NIA_ENG_HWK | NIA_KG_CC_EN) :
++				  (NIA_ENG_BMI | NIA_BMI_AC_ENQ_FRAME),
++		    &port->bmi_regs->oh.fmbm_ofpne);
++
++	dev_info(port->dev,
++		 "fman_port: O/H coarse-classification base set to MURAM off 0x%x\n",
++		 cc_muram_off);
++	mutex_unlock(&fman->cc_port_lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(fman_port_set_oh_cc_base);
++
++/* fman_port_set_silicon_hit_release_mode -- toggle TX confirm bypass */
++int fman_port_set_silicon_hit_release_mode(struct fman_port *port, bool enable)
++{
++	union fman_port_bmi_regs __iomem *regs;
++
++	if (!port)
++		return -EINVAL;
++	if (port->port_type != FMAN_PORT_TYPE_TX)
++		return -EINVAL;
++
++	regs = port->bmi_regs;
++	if (!regs)
++		return -ENODEV;
++
++	if (enable) {
++		port->saved_tcfqid = ioread32be(&regs->tx.fmbm_tcfqid);
++		port->saved_tfene  = ioread32be(&regs->tx.fmbm_tfene);
++		iowrite32be(0xFFFFFF, &regs->tx.fmbm_tcfqid);
++		iowrite32be(NIA_ENG_BMI | NIA_BMI_AC_TX_RELEASE,
++			    &regs->tx.fmbm_tfene);
++	} else {
++		if (port->saved_tcfqid || port->saved_tfene) {
++			iowrite32be(port->saved_tcfqid, &regs->tx.fmbm_tcfqid);
++			iowrite32be(port->saved_tfene,  &regs->tx.fmbm_tfene);
++		}
++	}
++	return 0;
++}
++EXPORT_SYMBOL_GPL(fman_port_set_silicon_hit_release_mode);
++
++/* FM_CTL ctrl-params page field offsets (SDK t_FmPcdCtrlParamsPage) */
++#define FMAN_PP_MISC_OFF	0x40
++#define FMAN_PP_ERRDISC_OFF	0x44
++#define FMAN_PP_MISC_ALWAYS_ON	0x00000100
++
++/**
++ * fman_port_get_params_page() - cached FM_CTL params-page MURAM offset
++ * @port: the FMan RX port
++ *
++ * Returns the MURAM byte offset programmed by a prior
++ * fman_port_set_params_page(), or 0 if the page was never set up
++ * (0 is never a valid page offset - MURAM base hosts the CC trees).
++ */
++u32 fman_port_get_params_page(struct fman_port *port)
++{
++	return port ? port->ctrl_params_page : 0;
++}
++EXPORT_SYMBOL_GPL(fman_port_get_params_page);
++
++/**
++ * fman_port_set_params_page() - program the FM_CTL ctrl-params page (0116)
++ * @port:      the FMan RX or O/H port
++ * @muram_off: MURAM byte offset of the zeroed 256-byte page
++ * @page:      ioremapped virtual address of that page
++ *
++ * SDK port-open equivalent (fm_port.c:2813-2846 on DPAA v1.1):
++ * misc = ALWAYS_ON, errorsDiscardMask = FMBM_RFSDM | FMBM_RFSEM, then
++ * FMBM_RGPR = page offset.  Required by the FM_CTL AC 0x28
++ * PRE_BMI_ENQ_FRAME ucode that every CC result AD exits through on
++ * A006675/SW006 silicon.  Caller zeroes the page.
++ *
++ * T-M6-8 Option D phase 1h: an O/H port arming a CC tree via
++ * fman_port_set_oh_cc_base() needs this same page, since NIA_ENG_HWK|
++ * NIA_KG_CC_EN dispatch also exits through the AC 0x28 ucode -- but the
++ * page setup was only ever wired for RX (fmbm_rfsdm/rfsem/rgpr). The
++ * O/H BMI register set has the exact same fields under different names
++ * (fmbm_ofsdm/ofsem/ogpr, already used elsewhere for O/H bring-up, e.g.
++ * set_oh_dflt_cfg()'s fmbm_ofsdm/ofsem writes) -- this just completes
++ * the RX-only helper to also cover O/H, RX behaviour unchanged.
++ */
++int fman_port_set_params_page(struct fman_port *port, u32 muram_off,
++			      void __iomem *page)
++{
++	u32 sdm, sem;
++
++	if (!port || !page)
++		return -EINVAL;
++
++	if (port->port_type == FMAN_PORT_TYPE_RX) {
++		sdm = ioread32be(&port->bmi_regs->rx.fmbm_rfsdm);
++		sem = ioread32be(&port->bmi_regs->rx.fmbm_rfsem);
++	} else if (port->port_type == FMAN_PORT_TYPE_OH) {
++		sdm = ioread32be(&port->bmi_regs->oh.fmbm_ofsdm);
++		sem = ioread32be(&port->bmi_regs->oh.fmbm_ofsem);
++	} else {
++		return -EINVAL;
++	}
++
++	iowrite32be(FMAN_PP_MISC_ALWAYS_ON,
++		    (u32 __iomem *)((u8 __iomem *)page + FMAN_PP_MISC_OFF));
++	iowrite32be(sdm | sem,
++		    (u32 __iomem *)((u8 __iomem *)page + FMAN_PP_ERRDISC_OFF));
++	if (port->port_type == FMAN_PORT_TYPE_RX)
++		iowrite32be(muram_off, &port->bmi_regs->rx.fmbm_rgpr);
++	else
++		iowrite32be(muram_off, &port->bmi_regs->oh.fmbm_ogpr);
++	port->ctrl_params_page = muram_off;
++
++	dev_info(port->dev,
++		 "fman_port: FM_CTL params page at MURAM off 0x%x (errdisc 0x%08x)\n",
++		 muram_off, sdm | sem);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(fman_port_set_params_page);
++
++/*
++ * F-262: vendor advanced-offload RX-port settings (ASK SDK FM_PORT_SetPCD,
++ * fm_port.c:4843-4880 and 5115-5118): params-page misc |= OFFLOAD_SUPPORT_EN,
++ * FMBM_RCMNE = 0x0e, FMBM_RFENE = 0x22, written in that order; live vendor
++ * ports read 0x40000100 / 0x0e / 0x22 against our 0x100 / 0 / 0x00d40000.
++ * The 210.10.1 IP fragmenter needs them: without, it emits one fragment per
++ * frame and the port RX dies after 11 fragmented frames (silicon,
++ * 2026-10-09). The pre-engage values are saved and restored in reverse on
++ * disengage, so the mainline state returns exactly.
++ */
++#define FMAN_PP_OFFLOAD_SUPPORT_EN	0x40000000
++#define FMAN_ADV_RCMNE			0x0000000e
++#define FMAN_ADV_RFENE			0x00000022
++
++static void fman_port_adv_write(struct fman_port *port, u32 __iomem *misc,
++				u32 m, u32 c, u32 e, bool on)
++{
++	if (on) {
++		iowrite32be(m, misc);
++		iowrite32be(c, &port->bmi_regs->rx.fmbm_rcmne);
++		iowrite32be(e, &port->bmi_regs->rx.fmbm_rfene);
++	} else {
++		iowrite32be(e, &port->bmi_regs->rx.fmbm_rfene);
++		iowrite32be(c, &port->bmi_regs->rx.fmbm_rcmne);
++		iowrite32be(m, misc);
++	}
++}
++
++int fman_port_adv_offload(struct fman_port *port, void __iomem *page, bool on)
++{
++	u32 __iomem *misc;
++	u32 m, c, e;
++	bool ok;
++
++	if (!port || !page || port->port_type != FMAN_PORT_TYPE_RX)
++		return -EINVAL;
++	if (on == port->adv_offload)
++		return 0;
++
++	misc = (u32 __iomem *)((u8 __iomem *)page + FMAN_PP_MISC_OFF);
++	if (on) {
++		port->adv_saved[0] = ioread32be(misc);
++		port->adv_saved[1] = ioread32be(&port->bmi_regs->rx.fmbm_rcmne);
++		port->adv_saved[2] = ioread32be(&port->bmi_regs->rx.fmbm_rfene);
++		m = port->adv_saved[0] | FMAN_PP_OFFLOAD_SUPPORT_EN;
++		c = FMAN_ADV_RCMNE;
++		e = FMAN_ADV_RFENE;
++	} else {
++		m = port->adv_saved[0];
++		c = port->adv_saved[1];
++		e = port->adv_saved[2];
++	}
++	fman_port_adv_write(port, misc, m, c, e, on);
++
++	/* Silicon writes do not report errors: read back and compare. */
++	ok = ioread32be(misc) == m &&
++	     ioread32be(&port->bmi_regs->rx.fmbm_rcmne) == c &&
++	     ioread32be(&port->bmi_regs->rx.fmbm_rfene) == e;
++	if (!ok) {
++		dev_err(port->dev,
++			"fman_port: advanced offload %s readback mismatch (misc 0x%08x/0x%08x rcmne 0x%08x/0x%08x rfene 0x%08x/0x%08x)\n",
++			on ? "on" : "off", ioread32be(misc), m,
++			ioread32be(&port->bmi_regs->rx.fmbm_rcmne), c,
++			ioread32be(&port->bmi_regs->rx.fmbm_rfene), e);
++		if (on)
++			fman_port_adv_write(port, misc, port->adv_saved[0],
++					    port->adv_saved[1],
++					    port->adv_saved[2], false);
++		return -EIO;
++	}
++	port->adv_offload = on;
++	dev_info(port->dev,
++		 "fman_port: advanced offload %s (misc 0x%08x rcmne 0x%08x rfene 0x%08x)\n",
++		 on ? "on" : "off", m, c, e);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(fman_port_adv_offload);
++
++/* F-339-PORT-BEGIN */
++/*
++ * NXP's settings for an O/H port with flow tables: FM_PORT_Init(), FM_PORT_SetPCD(),
++ * FM_PORT_ConfigureMuramPage() and FM_RFSDM_DEFAULT of its SDK. They replace what
++ * init_bmi_oh() and init_qmi() wrote. The port must be disabled; @page is its
++ * FM_CTL parameter page.
++ *
++ * The classifier only marks a frame that the SEC refused (CLS_DISCARD). The discard
++ * mask makes the BMI drop it; with OP_FIX_EN and the page's discard mask the
++ * microcode releases its buffer, which is lost otherwise. EBD in FMBM_OPP is no
++ * substitute: it releases the buffers of good frames as well.
++ */
++int fman_port_oh_adv_offload(struct fman_port *port, void __iomem *page)
++{
++	struct fman_port_oh_bmi_regs __iomem *bmi;
++	u32 __iomem *pp = page;
++	int i;
++
++	if (!port || !page || port->port_type != FMAN_PORT_TYPE_OH)
++		return -EINVAL;
++	bmi = &port->bmi_regs->oh;
++	if (ioread32be(&bmi->fmbm_ocfg) & BMI_PORT_CFG_EN)
++		return -EBUSY;
++	{
++		const struct {
++			u32 __iomem *reg;
++			u32 val;
++		} set[] = {
++			{ pp + FMAN_PP_MISC_OFF / 4, FMAN_PP_MISC_ALWAYS_ON |
++			  FMAN_PP_OFFLOAD_SUPPORT_EN | 0x80000000 },	/* OP_FIX_EN */
++			{ pp + 0x50 / 4, 0x00440000 },		/* after the fetch: parser */
++			{ &port->qmi_regs->fmqm_pndn, 0x00000018 }, /* FM_CTL: PRE_BMI_FETCH_FULL_FRAME */
++			{ &bmi->fmbm_ofne, 0x00000012 },	/* FM_CTL: POST_BMI_FETCH */
++			{ &bmi->fmbm_ofene, 0x00000022 },	/* FM_CTL: POST_BMI_ENQ */
++			{ &bmi->fmbm_ocmne, 0x0000000e },	/* FM_CTL: POP_TO_N_STEP */
++			{ &bmi->fmbm_ofca, 0x820c0000 },	/* ORDER, SYNC, MR = MA | DEAS */
++			{ &bmi->fmbm_ofsdm, 0x010ee3e8 },	/* discard: FM_RFSDM_DEFAULT */
++			{ &bmi->fmbm_ofsem, 0x06600000 },	/* error queue: the rest */
++			{ pp + FMAN_PP_ERRDISC_OFF / 4, 0x076ee3e8 }, /* both */
++			{ pp + 0x48 / 4, 0x010ee3e8 },		/* discardMask: as fmbm_ofsdm */
++			{ &bmi->fmbm_ostc, 0x80000000 },	/* count */
++		};
++
++		for (i = 0; i < ARRAY_SIZE(set); i++)
++			iowrite32be(set[i].val, set[i].reg);
++		for (i = 0; i < ARRAY_SIZE(set); i++) {
++			if (ioread32be(set[i].reg) == set[i].val)
++				continue;
++			dev_err(port->dev, "F-339: O/H setting %d reads 0x%08x, not 0x%08x\n",
++				i, ioread32be(set[i].reg), set[i].val);
++			return -EIO;
++		}
++	}
++	/* F-342: O/H init skips init_hwp(); reset PMDA SSA/LCV while disabled
++	 * so subsequent HXS 12 soft-parser attach starts from clean hardware state. */
++	if (port->hwp_regs)
++		init_hwp(port);
++	return 0;
++}
++
++/* Frames dropped for their status (FMBM_OFFC). */
++u32 fman_port_oh_discards(struct fman_port *port)
++{
++	return port->bmi_regs ? ioread32be(&port->bmi_regs->oh.fmbm_offc) : 0;
++}
++/* F-339-PORT-END */
++
++/**
++ * fman_port_get_total_tnums() - committed + extra task (tnum) count
++ * @port: the FMan RX port
++ *
++ * Used to size the FE internal-buffer pool and management free-list
++ * (arch/fman-fe-ehash.md section 4).  Returns 0 for a NULL port.
++ */
++u8 fman_port_get_total_tnums(struct fman_port *port)
++{
++	return port ? (u8)(port->tasks.num + port->tasks.extra) : 0;
++}
++EXPORT_SYMBOL_GPL(fman_port_get_total_tnums);
++
++/* F-356: FMBM_RCFG[EN] of an RX port; W4-2 never enables a stopped port. */
++bool fman_port_rx_enabled(struct fman_port *port)
++{
++	if (!port || port->port_type != FMAN_PORT_TYPE_RX || !port->bmi_regs)
++		return false;
++	return !!(ioread32be(&port->bmi_regs->rx.fmbm_rcfg) & BMI_PORT_CFG_EN);
++}
++EXPORT_SYMBOL_GPL(fman_port_rx_enabled);
++
++int fman_port_get_bmi_stats(struct fman_port *port,
++			    struct fman_port_bmi_stats *out)
++{
++	if (!port || !out || !port->bmi_regs)
++		return -EINVAL;
++
++	if (port->port_type == FMAN_PORT_TYPE_RX) {
++		struct fman_port_rx_bmi_regs __iomem *rx = &port->bmi_regs->rx;
++
++		out->rx_frames = ioread32be(&rx->fmbm_rfrc);
++		out->rx_bad = ioread32be(&rx->fmbm_rfbc);
++		out->rx_large = ioread32be(&rx->fmbm_rlfc);
++		out->rx_filtered = ioread32be(&rx->fmbm_rffc);
++		out->rx_discard = ioread32be(&rx->fmbm_rfdc);
++		out->rx_dma_err = ioread32be(&rx->fmbm_rfldec);
++		out->rx_out_of_buffers = ioread32be(&rx->fmbm_rodc);
++		/* F-353 */
++		out->rx_stats_en = !!(ioread32be(&rx->fmbm_rstc) & FMBM_RSTC_EN);
++		return 0;
++	}
++
++	if (port->port_type == FMAN_PORT_TYPE_TX) {
++		struct fman_port_tx_bmi_regs __iomem *tx = &port->bmi_regs->tx;
++
++		out->tx_frames = ioread32be(&tx->fmbm_tfrc);
++		out->tx_discard = ioread32be(&tx->fmbm_tfdc);
++		out->tx_len_err = ioread32be(&tx->fmbm_tfledc);
++		out->tx_unsupp_fmt = ioread32be(&tx->fmbm_tfufdc);
++		/* F-353: TSTC[EN] is the same bit 0 as RSTC[EN] */
++		out->tx_stats_en = !!(ioread32be(&tx->fmbm_tstc) & FMBM_RSTC_EN);
++		return 0;
++	}
++
++	return -EOPNOTSUPP;
++}
++EXPORT_SYMBOL_GPL(fman_port_get_bmi_stats);
++
++/**
++ * fman_port_init
++ * @port:	A pointer to a FM Port module.
++ *
++ * Initializes the FM PORT module by defining the software structure and
++ * configuring the hardware registers.
++ *
++ * Return: 0 on success; Error code otherwise.
++ */
++int fman_port_init(struct fman_port *port)
++{
++	struct fman_port_init_params params;
++	struct fman_keygen *keygen;
++	struct fman_port_cfg *cfg;
++	int err;
++
++	if (is_init_done(port->cfg))
++		return -EINVAL;
++
++	err = fman_sp_build_buffer_struct(&port->cfg->int_context,
++					  &port->cfg->buffer_prefix_content,
++					  &port->cfg->buf_margins,
++					  &port->buffer_offsets,
++					  &port->internal_buf_offset);
++	if (err)
++		return err;
++
++	cfg = port->cfg;
++
++	if (port->port_type == FMAN_PORT_TYPE_RX) {
++		/* Call the external Buffer routine which also checks fifo
++		 * size and updates it if necessary
++		 */
++		/* define external buffer pools and pool depletion */
++		err = set_ext_buffer_pools(port);
++		if (err)
++			return err;
++		/* check if the largest external buffer pool is large enough */
++		if (cfg->buf_margins.start_margins + MIN_EXT_BUF_SIZE +
++		    cfg->buf_margins.end_margins >
++		    port->rx_pools_params.largest_buf_size) {
++			dev_err(port->dev, "%s: buf_margins.start_margins (%d) + minimum buf size (64) + buf_margins.end_margins (%d) is larger than maximum external buffer size (%d)\n",
++				__func__, cfg->buf_margins.start_margins,
++				cfg->buf_margins.end_margins,
++				port->rx_pools_params.largest_buf_size);
++			return -EINVAL;
++		}
++	}
++
++	/* Call FM module routine for communicating parameters */
++	memset(&params, 0, sizeof(params));
++	params.port_id = port->port_id;
++	params.port_type = port->port_type;
++	params.port_speed = port->port_speed;
++	params.num_of_tasks = (u8)port->tasks.num;
++	params.num_of_extra_tasks = (u8)port->tasks.extra;
++	params.num_of_open_dmas = (u8)port->open_dmas.num;
++	params.num_of_extra_open_dmas = (u8)port->open_dmas.extra;
++
++	if (port->fifo_bufs.num) {
++		err = verify_size_of_fifo(port);
++		if (err)
++			return err;
++	}
++	params.size_of_fifo = port->fifo_bufs.num;
++	params.extra_size_of_fifo = port->fifo_bufs.extra;
++	params.deq_pipeline_depth = port->cfg->tx_fifo_deq_pipeline_depth;
++	params.max_frame_length = port->max_frame_length;
++
++	err = fman_set_port_params(port->fm, &params);
++	if (err == -EAGAIN && port->port_type == FMAN_PORT_TYPE_RX &&
++	    port->port_speed == 10000 &&
++	    (port->tasks.num > 16 || port->open_dmas.num > 8 ||
++	     port->fifo_bufs.num > 48U * 4U * FMAN_BMI_FIFO_UNITS)) {
++		dev_warn(port->dev,
++			 "10G RX BMI budget exceeded (tasks=%u dmas=%u fifo=%u), falling back to 16/8/48KB\n",
++			 port->tasks.num, port->open_dmas.num,
++			 port->fifo_bufs.num);
++		port->tasks.num = 16;
++		port->open_dmas.num = 8;
++		port->fifo_bufs.num = min_t(u32, port->fifo_bufs.num,
++					    48U * 4U * FMAN_BMI_FIFO_UNITS);
++		params.num_of_tasks = 16;
++		params.num_of_open_dmas = 8;
++		params.size_of_fifo = port->fifo_bufs.num;
++		err = fman_set_port_params(port->fm, &params);
++	}
++	if (err)
++		return err;
++
++	err = init_low_level_driver(port);
++	if (err)
++		return err;
++
++	if (port->cfg->pcd_fqs_count) {
++		keygen = port->dts_params.fman->keygen;
++		err = keygen_port_hashing_init(keygen, port->port_id,
++					       port->cfg->pcd_base_fqid,
++					       port->cfg->pcd_fqs_count);
++		if (err)
++			return err;
++
++		fman_port_use_kg_hash(port, true);
++	}
++
++	kfree(port->cfg);
++	port->cfg = NULL;
++
++	mutex_lock(&fman_port_active_lock);
++	if (!port->active_list_added) {
++		list_add_tail(&port->node, &fman_port_active_list);
++		port->active_list_added = true;
++	}
++	mutex_unlock(&fman_port_active_lock);
++
++	return 0;
++}
++EXPORT_SYMBOL(fman_port_init);
++
++/**
++ * fman_port_cfg_buf_prefix_content
++ * @port:			A pointer to a FM Port module.
++ * @buffer_prefix_content:	A structure of parameters describing
++ *				the structure of the buffer.
++ *				Out parameter:
++ *				Start margin - offset of data from
++ *				start of external buffer.
++ * Defines the structure, size and content of the application buffer.
++ * The prefix, in Tx ports, if 'pass_prs_result', the application should set
++ * a value to their offsets in the prefix of the FM will save the first
++ * 'priv_data_size', than, depending on 'pass_prs_result' and
+  * 'pass_time_stamp', copy parse result and timeStamp, and the packet itself
+  * (in this order), to the application buffer, and to offset.
+  * Calling this routine changes the buffer margins definitions in the internal
+@@ -1580,6 +3340,11 @@ int fman_port_disable(struct fman_port *port)
+ 		bmi_status_reg = &port->bmi_regs->tx.fmbm_tst;
+ 		rx_port = false;
+ 		break;
++	case FMAN_PORT_TYPE_OH:
++		bmi_cfg_reg = &port->bmi_regs->oh.fmbm_ocfg;
++		bmi_status_reg = &port->bmi_regs->oh.fmbm_ost;
++		rx_port = false;
++		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -1618,9 +3383,13 @@ int fman_port_disable(struct fman_port *port)
+ 		failure = true;
+ 	}
+ 
+-	if (failure)
+-		dev_dbg(port->dev, "%s: FMan Port[%d]: BMI or QMI is Busy. Port forced down\n",
+-			__func__,  port->port_id);
++	/* F-274: report the drain timeout (SDK returns -EBUSY); the port is
++	 * forced down but a task may still be in flight. */
++	if (failure) {
++		dev_warn_ratelimited(port->dev, "%s: FMan Port[%d]: BMI or QMI is Busy. Port forced down\n",
++				     __func__,  port->port_id);
++		return -EBUSY;
++	}
+ 
+ 	return 0;
+ }
+@@ -1654,6 +3423,10 @@ int fman_port_enable(struct fman_port *port)
+ 		bmi_cfg_reg = &port->bmi_regs->tx.fmbm_tcfg;
+ 		rx_port = false;
+ 		break;
++	case FMAN_PORT_TYPE_OH:
++		bmi_cfg_reg = &port->bmi_regs->oh.fmbm_ocfg;
++		rx_port = false;
++		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -1672,6 +3445,66 @@ int fman_port_enable(struct fman_port *port)
+ }
+ EXPORT_SYMBOL(fman_port_enable);
+ 
++/*
++ * F-308: change the RX external buffer start margin (FMBM_REBM[BSM]) at
++ * runtime. FMan falls behind when offloaded frames leave at a start that is
++ * not 8-byte aligned, so ask.ko moves a port whose offloaded bytes are mostly
++ * +-4 B VLAN edits from 256 to 260 and back. The margin must be a multiple of
++ * 4, keep the internal context (FMBM_RICP) clear and pass FMan's init rule
++ * start + 64 + end <= smallest pool buffer. The BMI is quiesced around the
++ * write; on a drain timeout the old margin stays. A disabled port is left
++ * disabled. Caller holds RTNL.
++ *
++ * Return: 0, -EINVAL (bad port/margin), -ERANGE (margin does not fit),
++ * -EBUSY (drain timeout, old margin kept) or -EIO (readback mismatch).
++ */
++int fman_port_set_rx_start_margin(struct fman_port *port, u16 margin)
++{
++	u32 ricp, rebm, want, got, min_buf = U32_MAX;
++	unsigned int ic_end, i;
++	bool was_enabled;
++	int err;
++
++	if (!port || port->port_type != FMAN_PORT_TYPE_RX ||
++	    !is_init_done(port->cfg) || (margin & 3) ||
++	    margin > BMI_EXT_BUF_MARG_START_MASK)
++		return -EINVAL;
++
++	ricp = ioread32be(&port->bmi_regs->rx.fmbm_ricp);
++	ic_end = (((ricp >> BMI_IC_TO_EXT_SHIFT) & BMI_IC_TO_EXT_MASK) +
++		  (ricp & BMI_IC_SIZE_MASK)) * 16;
++	for (i = 0; i < port->ext_pools_num && i < FMAN_PORT_MAX_EXT_POOLS_NUM; i++) {
++		u32 bp = ioread32be(&port->bmi_regs->rx.fmbm_ebmpi[i]);
++
++		if (bp & BMI_EXT_BUF_POOL_VALID)
++			min_buf = min_t(u32, min_buf, bp & 0xffff);
++	}
++	rebm = ioread32be(&port->bmi_regs->rx.fmbm_rebm);
++	if (margin < ic_end || min_buf == U32_MAX ||
++	    margin + MIN_EXT_BUF_SIZE + (rebm & BMI_EXT_BUF_MARG_END_MASK) > min_buf)
++		return -ERANGE;
++
++	want = rebm & ~(BMI_EXT_BUF_MARG_START_MASK << BMI_EXT_BUF_MARG_START_SHIFT);
++	want |= (u32)margin << BMI_EXT_BUF_MARG_START_SHIFT;
++	if (want == rebm)
++		return 0;
++
++	was_enabled = ioread32be(&port->bmi_regs->rx.fmbm_rcfg) & BMI_PORT_CFG_EN;
++	if (was_enabled) {
++		err = fman_port_disable(port);
++		if (err) {
++			fman_port_enable(port);
++			return err;
++		}
++	}
++	iowrite32be(want, &port->bmi_regs->rx.fmbm_rebm);
++	got = ioread32be(&port->bmi_regs->rx.fmbm_rebm);
++	if (was_enabled)
++		fman_port_enable(port);
++	return got == want ? 0 : -EIO;
++}
++EXPORT_SYMBOL_GPL(fman_port_set_rx_start_margin);
++
+ /**
+  * fman_port_bind
+  * @dev:		FMan Port OF device pointer
+@@ -1689,18 +3522,57 @@ struct fman_port *fman_port_bind(struct device *dev)
+ EXPORT_SYMBOL(fman_port_bind);
+ 
+ /**
+- * fman_port_get_qman_channel_id
+- * @port:	Pointer to the FMan port devuce
++ * fman_port_get_qman_channel_id
++ * @port:	Pointer to the FMan port devuce
++ *
++ * Get the QMan channel ID for the specific port
++ *
++ * Return: QMan channel ID
++ */
++u32 fman_port_get_qman_channel_id(struct fman_port *port)
++{
++return port->dts_params.qman_channel_id;
++}
++EXPORT_SYMBOL(fman_port_get_qman_channel_id);
++
++/**
++ * fman_port_get_id
++ * @port: Pointer to the FMan port device
++ *
++ * Returns the FMan hardware port id (1..10 on LS1046A: 1G ports 1..8, 10G
++ * ports 9..10), i.e. port->dts_params.id as latched at fman_port_probe().
++ * This is the index the KeyGen port-bind AR register and the policer-profile
++ * record key are addressed by - distinct from the QMan channel id returned by
++ * fman_port_get_qman_channel_id() (a 0x800-range software-portal channel).
++ *
++ * Return: HW port id (1..10)
++ */
++u8 fman_port_get_id(struct fman_port *port)
++{
++	return port->port_id;
++}
++EXPORT_SYMBOL(fman_port_get_id);
++
++/**
++ * fman_port_get_liodn
++ * @port: Pointer to the FMan port device
+  *
+- * Get the QMan channel ID for the specific port
++ * Get the Logical I/O Device Number programmed into PAMU for this port.
++ * The LIODN is read from the parent FMan's per-port LIODN base table,
++ * populated at FMan probe time from device-tree fsl,liodn properties.
+  *
+- * Return: QMan channel ID
++ * Used by the AF_XDP zero-copy flavor module (af_xdp_pool/) to provision
++ * per-attach PAMU window handles via fsl_pamu_window_create() (spec sec 5.3).
++ *
++ * Return: LIODN value, or 0 if @port is NULL or parent FMan not yet bound.
+  */
+-u32 fman_port_get_qman_channel_id(struct fman_port *port)
++u32 fman_port_get_liodn(struct fman_port *port)
+ {
+-	return port->dts_params.qman_channel_id;
++if (!port || !port->dts_params.fman)
++return 0;
++return port->dts_params.fman->liodn_base[port->port_id];
+ }
+-EXPORT_SYMBOL(fman_port_get_qman_channel_id);
++EXPORT_SYMBOL_GPL(fman_port_get_liodn);
+ 
+ /**
+  * fman_port_get_device
+@@ -1818,6 +3690,20 @@ static int fman_port_probe(struct platform_device *of_dev)
+ 			port_speed = 1000;
+ 		port_type = FMAN_PORT_TYPE_RX;
+ 
++	} else if (of_device_is_compatible(port_node, "fsl,fman-v3-port-oh")) {
++		/*
++		 * O/H port: no MAC, no link speed (RM 5.3.1). ASK2 OH-port
++		 * re-enqueue infra (dpaa1) -- probe only creates the
++		 * fman_port object and maps its BMI/QMI/HWP register window;
++		 * no register is written here (see fman_port_probe() below,
++		 * unchanged for this branch). The FMBM_OCFG[EN] bring-up
++		 * sequence (RM 5.5.7.6, 13 steps) is a separate, later
++		 * increment -- this port stays completely inert until that
++		 * lands and is explicitly armed.
++		 */
++		port_type = FMAN_PORT_TYPE_OH;
++		port_speed = 0;
++
+ 	}  else {
+ 		dev_err(port->dev, "%s: Illegal port type\n", __func__);
+ 		err = -EINVAL;
+@@ -1827,7 +3713,7 @@ static int fman_port_probe(struct platform_device *of_dev)
+ 	port->dts_params.type = port_type;
+ 	port->dts_params.speed = port_speed;
+ 
+-	if (port_type == FMAN_PORT_TYPE_TX) {
++	if (port_type == FMAN_PORT_TYPE_TX || port_type == FMAN_PORT_TYPE_OH) {
+ 		u32 qman_channel_id;
+ 
+ 		qman_channel_id = fman_get_qman_channel_id(fman, port_id);
+@@ -1868,6 +3754,40 @@ static int fman_port_probe(struct platform_device *of_dev)
+ 
+ 	dev_set_drvdata(&of_dev->dev, port);
+ 
++	/*
++	 * ASK2 OH-port re-enqueue infra (dpaa1): RX/TX ports join the
++	 * active-port registry (0115, fman_port_active_list) inside
++	 * fman_port_init(), once a netdev consumer has driven them through
++	 * fman_port_config()+fman_port_init(). O/H ports have no such
++	 * consumer -- nothing else will ever call config()/init() for one,
++	 * a debugfs/production caller has to find it FIRST in order to do
++	 * so. Register here at probe time instead, so a probed-but-not-yet-
++	 * brought-up O/H port is still discoverable.
++	 *
++	 * 0181 fix: a "bringup" debugfs call later drives this SAME port
++	 * object through fman_port_config()+fman_port_init(), and
++	 * fman_port_init() unconditionally did its own list_add_tail() (the
++	 * original 0115 RX/TX registration point) with no check for an
++	 * already-linked node. Since port->node is never INIT_LIST_HEAD'd
++	 * (kzalloc leaves ->next/->prev NULL, so list_empty() can't be used
++	 * as the guard), a second list_add_tail() on the same node spliced
++	 * it into fman_port_active_list a second time without unlinking the
++	 * first, corrupting the shared list for EVERY port on the fman
++	 * (silently breaks fman_port_lookup_rx() for real RX ports, e.g.
++	 * ENODEV from fman_cc_tree_install() on a completely unrelated
++	 * physical port -- board-found 2026-09-01 chasing an unrelated VLAN
++	 * offload bug report). port->active_list_added now guards both call
++	 * sites so the node is linked at most once regardless of order.
++	 */
++	if (port_type == FMAN_PORT_TYPE_OH) {
++		mutex_lock(&fman_port_active_lock);
++		if (!port->active_list_added) {
++			list_add_tail(&port->node, &fman_port_active_list);
++			port->active_list_added = true;
++		}
++		mutex_unlock(&fman_port_active_lock);
++	}
++
+ 	return 0;
+ 
+ put_device:
+@@ -1879,11 +3799,716 @@ static int fman_port_probe(struct platform_device *of_dev)
+ 	return err;
+ }
+ 
++/*
++ * ASK2 OH-port re-enqueue infra (dpaa1), phase 1c/1d de-risk tool:
++ * /sys/kernel/debug/fman_port_oh_test/bringup -- hand-arm the ONE call that
++ * exercises phase 1b's dormant code (init_bmi_oh()/set_oh_dflt_cfg()/the
++ * fman_set_port_params() mac_mfl fix) on real silicon for the first time,
++ * decomposed as its own smallest-possible step: fman_port_config()+
++ * fman_port_init() only. FMBM_OCFG[EN] is NOT touched here (stays 0, see
++ * fman_port_oh_enable()) -- a misconfigured-but-disabled port's registers
++ * take no effect, so this step alone is provably as safe as writing static
++ * config to a private per-port page can be, before anything is armed.
++ *
++ * Self-contained in this module rather than routed through fman_pcd.c's
++ * existing per-FMan debugfs tree (cc_test etc.): deliberate choice after
++ * finding this project's own local kernel-source build cache had drifted
++ * into an inconsistent state for those files (unrelated to O/H work) --
++ * a top-level debugfs node here has zero dependency on that tree's exact
++ * current shape.
++ *
++ * Write "bringup <hw_port_id> [target_fqid_hex]" (decimal port id, e.g.
++ * "bringup 4" for hw port 0x04; optional target_fqid_hex feeds
++ * cfg->dflt_fqid/err_fqid -- FMBM_OFQID/FMBM_OEFQID, RM 5.5.7.6 step 6 --
++ * the port's fallback egress once FMBM_OCFG[EN] is later set; omit or 0 for
++ * a dry-run config-only pass with no real target). Do not write it twice
++ * for the same port without a reboot -- fman_port_config() unconditionally
++ * kzalloc's a fresh port->cfg with no double-call guard, so a second call
++ * leaks the first allocation (a few hundred bytes; harmless to hardware,
++ * just untidy) rather than doing anything unsafe.
++ *
++ * Board-tested 2026-09-01 (0178/0179): "bringup 4" with no target_fqid
++ * succeeds cleanly, config()+init() both return 0, no warnings.
++ *
++ * Write "enable <hw_port_id> <0|1>" to call fman_port_oh_enable()
++ * (FMBM_OCFG[EN], RM step 13) -- only meaningful AFTER a successful
++ * "bringup" for the same port (bmi_regs is NULL before fman_port_config()
++ * has run; guarded below by requiring the port to already be registered
++ * with non-NULL bmi_regs, not just probed).
++ */
++static struct fman_port *fman_port_oh_test_lookup(u8 port_id, bool require_configured)
++{
++	struct fman_port *p, *found = NULL;
++
++	mutex_lock(&fman_port_active_lock);
++	list_for_each_entry(p, &fman_port_active_list, node) {
++		if (p->dts_params.id != port_id ||
++		    p->dts_params.type != FMAN_PORT_TYPE_OH)
++			continue;
++		if (require_configured && !p->bmi_regs)
++			continue;
++		found = p;
++		break;
++	}
++	mutex_unlock(&fman_port_active_lock);
++	return found;
++}
++
++static ssize_t fman_port_oh_test_bringup(const char *kbuf, u8 port_id)
++{
++	struct fman_port *port;
++	struct fman_port_params params;
++	u32 fqid = 0;
++	u8 unused_id;
++	int err;
++
++	/* kernel vsscanf doesn't support '%*' assignment suppression with
++	 * the 'hh' length modifier, so re-parse port_id into a throwaway
++	 * rather than skip it. */
++	sscanf(kbuf, "bringup %hhu %x", &unused_id, &fqid);
++
++	port = fman_port_oh_test_lookup(port_id, false);
++	if (!port) {
++		pr_err("fman_port: oh_test bringup 0x%02x: no such O/H port (never probed?)\n",
++		       port_id);
++		return -ENODEV;
++	}
++
++	memset(&params, 0, sizeof(params));
++	params.specific_params.non_rx_params.dflt_fqid = fqid;
++	params.specific_params.non_rx_params.err_fqid = fqid;
++	err = fman_port_config(port, &params);
++	if (err) {
++		pr_err("fman_port: oh_test bringup 0x%02x: fman_port_config() = %d\n",
++		       port_id, err);
++		return err;
++	}
++	err = fman_port_init(port);
++	if (err) {
++		pr_err("fman_port: oh_test bringup 0x%02x: fman_port_init() = %d\n",
++		       port_id, err);
++		return err;
++	}
++
++	pr_info("fman_port: oh_test bringup 0x%02x OK, target_fqid=0x%x (FMBM_OCFG[EN] still 0 -- see enable)\n",
++		port_id, fqid);
++	return 0;
++}
++
++static ssize_t fman_port_oh_test_enable(u8 port_id, unsigned int on)
++{
++	struct fman_port *port;
++	int err;
++
++	port = fman_port_oh_test_lookup(port_id, true);
++	if (!port) {
++		pr_err("fman_port: oh_test enable 0x%02x: not configured yet (run bringup first)\n",
++		       port_id);
++		return -ENODEV;
++	}
++
++	err = fman_port_oh_enable(port, !!on);
++	if (err) {
++		pr_err("fman_port: oh_test enable 0x%02x: fman_port_oh_enable() = %d\n",
++		       port_id, err);
++		return err;
++	}
++
++	pr_info("fman_port: oh_test enable 0x%02x: FMBM_OCFG[EN]=%u\n", port_id, !!on);
++	return 0;
++}
++
++/*
++ * ASK2 OH-port re-enqueue infra (dpaa1), phase 1e: one QMan FQ slot per
++ * O/H hw port id (0x2-0x7). See fman_port_oh_test_sched_fq()/unsched_fq().
++ */
++static struct {
++	struct qman_fq fq;
++	u32 fqid;
++	bool ready;
++} fman_port_oh_input_fq[8];
++
++static ssize_t fman_port_oh_test_sched_fq(u8 port_id)
++{
++	struct fman_port *port;
++	struct qm_mcc_initfq initfq;
++	u32 channel, fqid;
++	int err;
++
++	if (port_id >= ARRAY_SIZE(fman_port_oh_input_fq))
++		return -EINVAL;
++	if (fman_port_oh_input_fq[port_id].ready)
++		return -EBUSY;
++
++	port = fman_port_oh_test_lookup(port_id, true);
++	if (!port) {
++		pr_err("fman_port: oh_test sched_fq 0x%02x: not configured yet (run bringup first)\n",
++		       port_id);
++		return -ENODEV;
++	}
++
++	channel = fman_port_get_qman_channel_id(port);
++	if (!channel) {
++		pr_err("fman_port: oh_test sched_fq 0x%02x: no qman channel id\n",
++		       port_id);
++		return -ENODEV;
++	}
++
++	err = qman_alloc_fqid(&fqid);
++	if (err) {
++		pr_err("fman_port: oh_test sched_fq 0x%02x: qman_alloc_fqid() = %d\n",
++		       port_id, err);
++		return err;
++	}
++
++	memset(&fman_port_oh_input_fq[port_id].fq, 0,
++	       sizeof(fman_port_oh_input_fq[port_id].fq));
++	fman_port_oh_input_fq[port_id].fq.fqid = fqid;
++	err = qman_create_fq(fqid, QMAN_FQ_FLAG_TO_DCPORTAL,
++			      &fman_port_oh_input_fq[port_id].fq);
++	if (err) {
++		qman_release_fqid(fqid);
++		pr_err("fman_port: oh_test sched_fq 0x%02x: qman_create_fq(0x%x) = %d\n",
++		       port_id, fqid, err);
++		return err;
++	}
++
++	memset(&initfq, 0, sizeof(initfq));
++	initfq.we_mask = cpu_to_be16(QM_INITFQ_WE_FQCTRL | QM_INITFQ_WE_DESTWQ);
++	initfq.fqd.fq_ctrl = cpu_to_be16(QM_FQCTRL_PREFERINCACHE);
++	qm_fqd_set_destwq(&initfq.fqd, channel, 0);
++	err = qman_init_fq(&fman_port_oh_input_fq[port_id].fq,
++			    QMAN_INITFQ_FLAG_SCHED, &initfq);
++	if (err) {
++		qman_destroy_fq(&fman_port_oh_input_fq[port_id].fq);
++		qman_release_fqid(fqid);
++		pr_err("fman_port: oh_test sched_fq 0x%02x: qman_init_fq(0x%x) ch=0x%x = %d\n",
++		       port_id, fqid, channel, err);
++		return err;
++	}
++
++	fman_port_oh_input_fq[port_id].fqid = fqid;
++	fman_port_oh_input_fq[port_id].ready = true;
++	pr_info("fman_port: oh_test sched_fq 0x%02x OK, input fqid=0x%x ch=0x%x\n",
++		port_id, fqid, channel);
++	return 0;
++}
++
++static ssize_t fman_port_oh_test_unsched_fq(u8 port_id)
++{
++	u32 fqid;
++
++	if (port_id >= ARRAY_SIZE(fman_port_oh_input_fq))
++		return -EINVAL;
++	if (!fman_port_oh_input_fq[port_id].ready)
++		return -ENODEV;
++
++	fqid = fman_port_oh_input_fq[port_id].fqid;
++	qman_destroy_fq(&fman_port_oh_input_fq[port_id].fq);
++	qman_release_fqid(fqid);
++	fman_port_oh_input_fq[port_id].ready = false;
++	pr_info("fman_port: oh_test unsched_fq 0x%02x: input fqid=0x%x released\n",
++		port_id, fqid);
++	return 0;
++}
++
++/*
++ * ASK2 OH-port re-enqueue infra (dpaa1), phase 1f: close the loop on
++ * phase 1e's input FQ with an actual frame. Two new verbs:
++ *
++ * "capture_init" / "capture_fini" -- create/destroy ONE software-owned
++ * sink FQ (QMAN_FQ_FLAG_NO_ENQUEUE, scheduled on this CPU's own software
++ * portal channel via qman_affine_channel(), with a dqrr callback that
++ * just logs arrivals) completely decoupled from dpaa_eth's own RX FQs.
++ * Deliberately NOT reusing eth3/eth4's live kernel RX default FQID
++ * (0x200/0x300) as the observation point: dpaa_eth's RX handler expects
++ * every buffer arriving on its own FQs to carry its own private
++ * per-buffer bookkeeping (struct dpaa_eth_swbp etc.) at a fixed
++ * dpaa_bp-registered headroom -- handing it a foreign, hand-rolled
++ * buffer from this debug tool would misinterpret that region as driver
++ * state. A fully separate, software-only sink FQ has no such contract:
++ * this file owns 100% of the interpretation of whatever lands in it.
++ *
++ * "inject <hw_port_id>" -- build one minimal frame in a DMA-mapped
++ * buffer and qman_enqueue() it into that port's phase-1e input FQ.
++ * Requires sched_fq to have already run for the port. Does NOT require
++ * capture_init to have run first, but the injected frame's disposition
++ * (dflt_fqid/err_fqid, set by "bringup <port> [target_fqid_hex]") only
++ * lands somewhere observable if capture_init's printed sink fqid was
++ * passed as bringup's target_fqid_hex -- see this patch's commit
++ * message for the full board-test sequence.
++ */
++#define FMAN_PORT_OH_TEST_BPID_INV 0xff
++
++static struct {
++	struct qman_fq fq;
++	u32 fqid;
++	bool ready;
++	atomic_t rx_count;
++} fman_port_oh_capture;
++
++static enum qman_cb_dqrr_result
++fman_port_oh_capture_dqrr(struct qman_portal *portal, struct qman_fq *fq,
++			  const struct qm_dqrr_entry *dqrr, bool sched_napi)
++{
++	const struct qm_fd *fd = &dqrr->fd;
++	int count = atomic_inc_return(&fman_port_oh_capture.rx_count);
++
++	pr_info("fman_port: oh_test capture: frame #%d fqid=0x%x status=0x%x len=%d addr=0x%llx\n",
++		count, qman_fq_fqid(fq), be32_to_cpu(fd->status),
++		qm_fd_get_length(fd), (unsigned long long)qm_fd_addr(fd));
++	return qman_cb_dqrr_consume;
++}
++
++static ssize_t fman_port_oh_test_capture_init(void)
++{
++	struct qm_mcc_initfq initfq;
++	u32 fqid;
++	int err;
++
++	if (fman_port_oh_capture.ready)
++		return -EBUSY;
++
++	err = qman_alloc_fqid(&fqid);
++	if (err) {
++		pr_err("fman_port: oh_test capture_init: qman_alloc_fqid() = %d\n", err);
++		return err;
++	}
++
++	memset(&fman_port_oh_capture.fq, 0, sizeof(fman_port_oh_capture.fq));
++	fman_port_oh_capture.fq.fqid = fqid;
++	fman_port_oh_capture.fq.cb.dqrr = fman_port_oh_capture_dqrr;
++	err = qman_create_fq(fqid, QMAN_FQ_FLAG_NO_ENQUEUE, &fman_port_oh_capture.fq);
++	if (err) {
++		qman_release_fqid(fqid);
++		pr_err("fman_port: oh_test capture_init: qman_create_fq(0x%x) = %d\n",
++		       fqid, err);
++		return err;
++	}
++
++	memset(&initfq, 0, sizeof(initfq));
++	initfq.we_mask = cpu_to_be16(QM_INITFQ_WE_FQCTRL | QM_INITFQ_WE_DESTWQ);
++	initfq.fqd.fq_ctrl = cpu_to_be16(QM_FQCTRL_PREFERINCACHE);
++	qm_fqd_set_destwq(&initfq.fqd, qman_affine_channel(raw_smp_processor_id()), 0);
++	err = qman_init_fq(&fman_port_oh_capture.fq, QMAN_INITFQ_FLAG_SCHED, &initfq);
++	if (err) {
++		qman_destroy_fq(&fman_port_oh_capture.fq);
++		qman_release_fqid(fqid);
++		pr_err("fman_port: oh_test capture_init: qman_init_fq(0x%x) = %d\n",
++		       fqid, err);
++		return err;
++	}
++
++	fman_port_oh_capture.fqid = fqid;
++	atomic_set(&fman_port_oh_capture.rx_count, 0);
++	fman_port_oh_capture.ready = true;
++	pr_info("fman_port: oh_test capture_init OK, sink fqid=0x%x\n", fqid);
++	return 0;
++}
++
++static ssize_t fman_port_oh_test_capture_fini(void)
++{
++	u32 fqid;
++	int err;
++
++	if (!fman_port_oh_capture.ready)
++		return -ENODEV;
++
++	fqid = fman_port_oh_capture.fqid;
++	err = qman_retire_fq(&fman_port_oh_capture.fq, NULL);
++	if (err < 0)
++		pr_err("fman_port: oh_test capture_fini: qman_retire_fq(0x%x) = %d\n",
++		       fqid, err);
++	err = qman_oos_fq(&fman_port_oh_capture.fq);
++	if (err < 0)
++		pr_err("fman_port: oh_test capture_fini: qman_oos_fq(0x%x) = %d\n",
++		       fqid, err);
++	qman_destroy_fq(&fman_port_oh_capture.fq);
++	qman_release_fqid(fqid);
++	fman_port_oh_capture.ready = false;
++	pr_info("fman_port: oh_test capture_fini: sink fqid=0x%x released, saw %d frame(s)\n",
++		fqid, atomic_read(&fman_port_oh_capture.rx_count));
++	return 0;
++}
++
++static ssize_t fman_port_oh_test_inject(u8 port_id)
++{
++	struct fman_port *port;
++	struct qm_fd fd;
++	dma_addr_t addr;
++	u8 *buf;
++	size_t len = 64;
++	int err;
++
++	if (port_id >= ARRAY_SIZE(fman_port_oh_input_fq))
++		return -EINVAL;
++	if (!fman_port_oh_input_fq[port_id].ready) {
++		pr_err("fman_port: oh_test inject 0x%02x: no input FQ (run sched_fq first)\n",
++		       port_id);
++		return -ENODEV;
++	}
++
++	port = fman_port_oh_test_lookup(port_id, true);
++	if (!port)
++		return -ENODEV;
++
++	/*
++	 * Deliberately leaked: this is a one-shot debug tool with no
++	 * completion signal back to this function, so freeing (or
++	 * dma_unmap'ing) this buffer here -- before the O/H port hardware
++	 * has necessarily finished reading it -- would be a genuine
++	 * use-after-free. A 64-byte leak per "inject" call is the accepted
++	 * cost of a manual, one-frame-at-a-time silicon de-risk tool.
++	 */
++	buf = kzalloc(len, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	/*
++	 * Minimal Ethernet header so the hard parser has something to
++	 * chew on: broadcast dst, dummy locally-administered src,
++	 * EtherType 0x0800 (IPv4). Payload left zeroed. Whether this
++	 * parses clean (-> dflt_fqid) or takes a parser gross-error
++	 * (-> err_fqid) is not the point of this test -- "bringup"'s
++	 * target_fqid_hex should point BOTH at the same capture_init sink
++	 * so either outcome is observable.
++	 */
++	memset(buf, 0xff, 6);
++	buf[6] = 0x02;
++	buf[11] = 0x01;
++	buf[12] = 0x08;
++	buf[13] = 0x00;
++
++	addr = dma_map_single(port->dev, buf, len, DMA_TO_DEVICE);
++	if (dma_mapping_error(port->dev, addr)) {
++		kfree(buf);
++		pr_err("fman_port: oh_test inject 0x%02x: dma_map_single() failed\n",
++		       port_id);
++		return -EIO;
++	}
++
++	qm_fd_clear_fd(&fd);
++	fd.bpid = FMAN_PORT_OH_TEST_BPID_INV;
++	qm_fd_set_contig(&fd, 0, len);
++	qm_fd_addr_set64(&fd, addr);
++
++	err = qman_enqueue(&fman_port_oh_input_fq[port_id].fq, &fd);
++	if (err) {
++		pr_err("fman_port: oh_test inject 0x%02x: qman_enqueue() = %d\n",
++		       port_id, err);
++		return err;
++	}
++
++	pr_info("fman_port: oh_test inject 0x%02x OK, input fqid=0x%x addr=0x%llx len=%zu (watch dmesg for oh_test capture)\n",
++		port_id, fman_port_oh_input_fq[port_id].fqid,
++		(unsigned long long)addr, len);
++	return 0;
++}
++
++/*
++ * ASK2 OH-port re-enqueue infra (dpaa1), phase 1g: register + FQ-state
++ * readback, added after phase 1f's "inject" produced a clean NULL result
++ * (qman_enqueue() succeeded but the capture sink never saw the frame, no
++ * wedge). This does not guess at a fix -- it narrows which of three
++ * failure classes actually happened: (a) the O/H port never dequeued the
++ * frame at all (config/EN/channel problem), (b) it dequeued but the
++ * frame vanished downstream (BMI/parser/enqueue problem), or (c) the
++ * "bringup"/"enable"/"sched_fq" register writes did not stick the way
++ * this tool assumes.
++ *
++ * "dump <hw_port_id>" prints:
++ * - a raw readback of the O/H port's own BMI config registers (OCFG,
++ *   OFDNE, OFNE, OFPNE, OFQID, OEFQID, OCCB) -- confirms what's actually
++ *   programmed, not just what "bringup"/"enable" believed they wrote.
++ * - qman_query_fq_np() on the port's phase-1e input FQ (if sched_fq has
++ *   run): frm_cnt/state. If frm_cnt is still 1 after an "inject", the
++ *   O/H port never pulled the frame off its channel at all -- failure
++ *   class (a). If frm_cnt is 0, the port DID dequeue it and the frame
++ *   was lost somewhere after that -- failure class (b).
++ * - the same query on the phase-1f capture sink FQ (if capture_init has
++ *   run), for symmetry (expected empty/0 either way in the NULL-result
++ *   case already observed).
++ */
++static void fman_port_oh_test_dump_fq_np(const char *label, struct qman_fq *fq)
++{
++	struct qm_mcr_queryfq_np np;
++	int err;
++
++	err = qman_query_fq_np(fq, &np);
++	if (err) {
++		pr_info("fman_port: oh_test dump: %s fqid=0x%x query_fq_np() = %d\n",
++			label, qman_fq_fqid(fq), err);
++		return;
++	}
++	pr_info("fman_port: oh_test dump: %s fqid=0x%x state=0x%x frm_cnt=%u byte_cnt=%u\n",
++		label, qman_fq_fqid(fq), np.state, be32_to_cpu((__force __be32)np.frm_cnt) & 0xffffffU,
++		be32_to_cpu((__force __be32)np.byte_cnt));
++}
++
++static ssize_t fman_port_oh_test_dump(u8 port_id)
++{
++	struct fman_port *port;
++	struct fman_port_oh_bmi_regs __iomem *regs;
++
++	if (port_id >= ARRAY_SIZE(fman_port_oh_input_fq))
++		return -EINVAL;
++
++	port = fman_port_oh_test_lookup(port_id, true);
++	if (!port) {
++		pr_err("fman_port: oh_test dump 0x%02x: not configured yet (run bringup first)\n",
++		       port_id);
++		return -ENODEV;
++	}
++
++	regs = &port->bmi_regs->oh;
++	pr_info("fman_port: oh_test dump 0x%02x: OCFG=0x%08x OFDNE=0x%08x OFNE=0x%08x OFPNE=0x%08x OFQID=0x%08x OEFQID=0x%08x OCCB=0x%08x\n",
++		port_id,
++		ioread32be(&regs->fmbm_ocfg), ioread32be(&regs->fmbm_ofdne),
++		ioread32be(&regs->fmbm_ofne), ioread32be(&regs->fmbm_ofpne),
++		ioread32be(&regs->fmbm_ofqid), ioread32be(&regs->fmbm_oefqid),
++		ioread32be(&regs->fmbm_occb));
++
++	if (fman_port_oh_input_fq[port_id].ready)
++		fman_port_oh_test_dump_fq_np("input", &fman_port_oh_input_fq[port_id].fq);
++	else
++		pr_info("fman_port: oh_test dump 0x%02x: input FQ not scheduled (run sched_fq)\n",
++			port_id);
++
++	if (fman_port_oh_capture.ready)
++		fman_port_oh_test_dump_fq_np("capture", &fman_port_oh_capture.fq);
++	else
++		pr_info("fman_port: oh_test dump 0x%02x: capture sink not created (run capture_init)\n",
++			port_id);
++
++	return 0;
++}
++
++/*
++ * T-M6-8 Option D de-risk (phase 1h): "cc_arm <hw_port_id> <fqid_hex>" /
++ * "cc_disarm <hw_port_id>".
++ *
++ * Phase 1g's "dump" verb proved the O/H port genuinely DEQUEUES an injected
++ * frame off its input FQ (state TEN_SCHED->TRU_SCHED, byte_cnt accounted)
++ * but the frame then vanishes before reaching either FMBM_OFQID or
++ * FMBM_OEFQID -- init_bmi_oh()'s plain BMI-enqueue disposition
++ * (fmbm_ofpne = NIA_ENG_BMI|NIA_BMI_AC_ENQ_FRAME) appears to have nowhere
++ * valid to actually deliver the frame without a CC-tree AD target, unlike
++ * an RX port where the same disposition works standalone.
++ *
++ * This verb exercises the untested fix: fman_port_set_oh_cc_base() (patch
++ * 0176, dormant until now) flips fmbm_ofpne to NIA_ENG_HWK|NIA_KG_CC_EN and
++ * points FMBM_OCCB at a minimal CC tree -- here, a zero-key tree whose
++ * MISS slot alone carries a real hardware enqueue-AD to @fqid_hex (see
++ * fman_pcd_cc_hw_spec.miss_fqid: "non-zero = steers ALL non-matching
++ * traffic"), so every frame the O/H port dequeues takes the miss path
++ * straight to the capture sink. No HMTD/NADEN chain -- deliberately the
++ * smallest possible CC-tree presence, isolating "does a CC-tree AD target
++ * unblock O/H delivery at all" from any header-manipulation question.
++ *
++ * Sequence: capture_init -> bringup -> cc_arm <port> <sink_fqid> ->
++ * sched_fq -> inject -> dump (confirm capture sink frm_cnt/byte_cnt moved,
++ * vs phase 1f/1g's confirmed-zero baseline) -> cc_disarm -> unsched_fq ->
++ * enable 0 -> capture_fini.
++ *
++ * gap-fix update: phase 1h's first silicon result (CC-tree AD target
++ * genuinely armed, register readback correct) STILL missed. Root cause
++ * found by an ISA-coverage audit: an O/H port never gets a KeyGen scheme
++ * bound (fman_port_init()'s keygen_port_hashing_init() is gated on
++ * pcd_fqs_count, which O/H bring-up never sets), so routing fmbm_ofpne to
++ * NIA_ENG_HWK had nothing for KeyGen to select. cc_arm now also calls the
++ * new fman_pcd_kg_port_attach_oh_cc() to create+bind a catch-all scheme.
++ */
++#define FMAN_PORT_OH_CC_SCHEME_NONE	0xffU
++static u8 fman_port_oh_cc_scheme[8] = {
++	[0 ... 7] = FMAN_PORT_OH_CC_SCHEME_NONE,
++};
++
++static ssize_t fman_port_oh_test_cc_arm(u8 port_id, u32 fqid)
++{
++	struct fman_pcd_cc_hw_spec *spec;	/* F-362: heap-alloc 5.4 KiB spec */
++	struct fman_pcd *pcd;
++	struct fman_port *port;
++	u32 cc_base;
++	u8 scheme_id;
++	int err;
++
++	if (!fqid)
++		return -EINVAL;
++	if (port_id >= ARRAY_SIZE(fman_port_oh_cc_scheme))
++		return -EINVAL;
++
++	port = fman_port_oh_test_lookup(port_id, true);
++	if (!port) {
++		pr_err("fman_port: oh_test cc_arm 0x%02x: not configured yet (run bringup first)\n",
++		       port_id);
++		return -ENODEV;
++	}
++
++	pcd = fman_get_pcd(port->fm);
++	if (!pcd) {
++		pr_err("fman_port: oh_test cc_arm 0x%02x: no PCD subsystem\n",
++		       port_id);
++		return -ENXIO;
++	}
++
++	spec = kzalloc(sizeof(*spec), GFP_KERNEL);
++	if (!spec)
++		return -ENOMEM;
++	spec->num_keys = 0;
++	spec->miss_qband = 0;
++	spec->miss_fqid = fqid;
++
++	err = fman_pcd_cc_static_install(pcd, port_id, spec);
++	kfree(spec);
++	if (err) {
++		pr_err("fman_port: oh_test cc_arm 0x%02x: fman_pcd_cc_static_install() = %d\n",
++		       port_id, err);
++		return err;
++	}
++	err = fman_pcd_cc_static_get_base(pcd, port_id, &cc_base);
++	if (err) {
++		pr_err("fman_port: oh_test cc_arm 0x%02x: fman_pcd_cc_static_get_base() = %d\n",
++		       port_id, err);
++		goto out_destroy;
++	}
++	err = fman_pcd_port_ensure_params_page(pcd, port);
++	if (err) {
++		pr_err("fman_port: oh_test cc_arm 0x%02x: fman_pcd_port_ensure_params_page() = %d\n",
++		       port_id, err);
++		goto out_destroy;
++	}
++	err = fman_port_set_oh_cc_base(port, cc_base);
++	if (err) {
++		pr_err("fman_port: oh_test cc_arm 0x%02x: fman_port_set_oh_cc_base() = %d\n",
++		       port_id, err);
++		goto out_destroy;
++	}
++
++	err = fman_pcd_kg_port_attach_oh_cc(pcd, port_id, cc_base, &scheme_id);
++	if (err) {
++		pr_err("fman_port: oh_test cc_arm 0x%02x: fman_pcd_kg_port_attach_oh_cc() = %d\n",
++		       port_id, err);
++		goto out_disarm;
++	}
++	fman_port_oh_cc_scheme[port_id] = scheme_id;
++
++	pr_info("fman_port: oh_test cc_arm 0x%02x OK, CC base 0x%x, scheme %u, miss->fqid=0x%x\n",
++		port_id, cc_base, scheme_id, fqid);
++	return 0;
++
++out_disarm:
++	(void)fman_port_set_oh_cc_base(port, 0);
++out_destroy:
++	fman_pcd_cc_static_destroy(pcd, port_id);
++	return err;
++}
++
++static ssize_t fman_port_oh_test_cc_disarm(u8 port_id)
++{
++	struct fman_pcd *pcd;
++	struct fman_port *port;
++	int err;
++
++	if (port_id >= ARRAY_SIZE(fman_port_oh_cc_scheme))
++		return -EINVAL;
++
++	port = fman_port_oh_test_lookup(port_id, true);
++	if (!port) {
++		pr_err("fman_port: oh_test cc_disarm 0x%02x: not configured yet\n",
++		       port_id);
++		return -ENODEV;
++	}
++	pcd = fman_get_pcd(port->fm);
++	if (!pcd)
++		return -ENXIO;
++
++	if (fman_port_oh_cc_scheme[port_id] != FMAN_PORT_OH_CC_SCHEME_NONE) {
++		fman_pcd_kg_port_detach_oh_cc(pcd, fman_port_oh_cc_scheme[port_id]);
++		fman_port_oh_cc_scheme[port_id] = FMAN_PORT_OH_CC_SCHEME_NONE;
++	}
++
++	err = fman_port_set_oh_cc_base(port, 0);
++	fman_pcd_cc_static_destroy(pcd, port_id);
++
++	pr_info("fman_port: oh_test cc_disarm 0x%02x: %s\n",
++		port_id, err ? "fman_port_set_oh_cc_base() failed" : "OK");
++	return err;
++}
++
++static ssize_t fman_port_oh_test_write(struct file *file,
++				       const char __user *buf,
++				       size_t count, loff_t *ppos)
++{
++	char kbuf[32];
++	u8 port_id;
++	unsigned int on;
++	u32 fqid;
++	ssize_t err;
++
++	if (count == 0 || count >= sizeof(kbuf))
++		return -EINVAL;
++	if (copy_from_user(kbuf, buf, count))
++		return -EFAULT;
++	kbuf[count] = '\0';
++	kbuf[strcspn(kbuf, "\n")] = '\0';
++
++	if (sscanf(kbuf, "bringup %hhu", &port_id) == 1)
++		err = fman_port_oh_test_bringup(kbuf, port_id);
++	else if (sscanf(kbuf, "enable %hhu %u", &port_id, &on) == 2)
++		err = fman_port_oh_test_enable(port_id, on);
++	else if (sscanf(kbuf, "sched_fq %hhu", &port_id) == 1)
++		err = fman_port_oh_test_sched_fq(port_id);
++	else if (sscanf(kbuf, "unsched_fq %hhu", &port_id) == 1)
++		err = fman_port_oh_test_unsched_fq(port_id);
++	else if (strcmp(kbuf, "capture_init") == 0)
++		err = fman_port_oh_test_capture_init();
++	else if (strcmp(kbuf, "capture_fini") == 0)
++		err = fman_port_oh_test_capture_fini();
++	else if (sscanf(kbuf, "inject %hhu", &port_id) == 1)
++		err = fman_port_oh_test_inject(port_id);
++	else if (sscanf(kbuf, "dump %hhu", &port_id) == 1)
++		err = fman_port_oh_test_dump(port_id);
++	else if (sscanf(kbuf, "cc_arm %hhu %x", &port_id, &fqid) == 2)
++		err = fman_port_oh_test_cc_arm(port_id, fqid);
++	else if (sscanf(kbuf, "cc_disarm %hhu", &port_id) == 1)
++		err = fman_port_oh_test_cc_disarm(port_id);
++	else
++		return -EINVAL;
++
++	return err ? err : count;
++}
++
++static const struct file_operations fman_port_oh_test_fops = {
++	.owner = THIS_MODULE,
++	.write = fman_port_oh_test_write,
++};
++
++static struct dentry *fman_port_oh_test_dir;
++
++static void fman_port_oh_test_debugfs_init(void)
++{
++	fman_port_oh_test_dir = debugfs_create_dir("fman_port_oh_test", NULL);
++	if (IS_ERR_OR_NULL(fman_port_oh_test_dir)) {
++		fman_port_oh_test_dir = NULL;
++		return;
++	}
++	debugfs_create_file("bringup", 0200, fman_port_oh_test_dir, NULL,
++			    &fman_port_oh_test_fops);
++}
++
+ static const struct of_device_id fman_port_match[] = {
+ 	{.compatible = "fsl,fman-v3-port-rx"},
+ 	{.compatible = "fsl,fman-v2-port-rx"},
+ 	{.compatible = "fsl,fman-v3-port-tx"},
+ 	{.compatible = "fsl,fman-v2-port-tx"},
++	/*
++	 * ASK2 OH-port re-enqueue infra (dpaa1): mainline never bound O/H
++	 * ports (confirmed live 2026-09-01 -- all 6 O/H nodes on this board,
++	 * hw id 0x02-0x07, had no driver attached). This makes them probe
++	 * and register a struct fman_port (inert -- see fman_port_probe()),
++	 * nothing more.
++	 */
++	{.compatible = "fsl,fman-v3-port-oh"},
+ 	{}
+ };
+ 
+@@ -1893,6 +4518,9 @@ static struct platform_driver fman_port_driver = {
+ 	.driver = {
+ 		.name = "fsl-fman-port",
+ 		.of_match_table = fman_port_match,
++		/* F-281: no sysfs unbind; there is no .remove and the MAC/PCD
++		 * keep using the devm-mapped port registers after probe. */
++		.suppress_bind_attrs = true,
+ 	},
+ 	.probe = fman_port_probe,
+ };
+@@ -1907,12 +4535,17 @@ static int __init fman_port_load(void)
+ 	if (err < 0)
+ 		pr_err("Error, platform_driver_register() = %d\n", err);
+ 
++	/* ASK2 OH-port re-enqueue infra (dpaa1): non-fatal if debugfs is
++	 * unavailable, matching fman_pcd.c's own debugfs-root handling. */
++	fman_port_oh_test_debugfs_init();
++
+ 	return err;
+ }
+ module_init(fman_port_load);
+ 
+ static void __exit fman_port_unload(void)
+ {
++	debugfs_remove_recursive(fman_port_oh_test_dir);
+ 	platform_driver_unregister(&fman_port_driver);
+ }
+ module_exit(fman_port_unload);
+diff --git a/drivers/net/ethernet/freescale/fman/fman_port.h b/drivers/net/ethernet/freescale/fman/fman_port.h
+index 4917fe8f0..1b19e36bd 100644
+--- a/drivers/net/ethernet/freescale/fman/fman_port.h
++++ b/drivers/net/ethernet/freescale/fman/fman_port.h
+@@ -122,8 +122,23 @@ int fman_port_disable(struct fman_port *port);
+ 
+ int fman_port_enable(struct fman_port *port);
+ 
++/* F-308: runtime RX start margin (ASK2 adaptive alignment); caller holds RTNL. */
++int fman_port_set_rx_start_margin(struct fman_port *port, u16 margin);
++
+ u32 fman_port_get_qman_channel_id(struct fman_port *port);
+ 
++u8 fman_port_get_id(struct fman_port *port);
++
++/* M3-3 step 7 sub-increment 4 (patch 0102): reprogram a live RX port's
++ * primary BMan pool ID (the WRITE half of true-ZC mechanism 3, spec
++ * sec 6.1.7). The caller MUST fman_port_disable() the port first and
++ * fman_port_enable() it afterwards. DORMANT as of 0102 (exported, no
++ * caller); the productive af_xdp_pool attach call site is the gated
++ * final sub-increment (spec sec 6.1.12).
++ */
++int fman_port_set_rx_bpool(struct fman_port *port, u8 old_bpid, u8 new_bpid,
++			   u16 new_size);
++
+ int fman_port_get_hash_result_offset(struct fman_port *port, u32 *offset);
+ 
+ int fman_port_get_tstamp(struct fman_port *port, const void *data, u64 *tstamp);
+@@ -132,4 +147,139 @@ struct fman_port *fman_port_bind(struct device *dev);
+ 
+ struct device *fman_port_get_device(struct fman_port *port);
+ 
++/*
++ * fman_port_get_liodn - Return the Logical I/O Device Number for this port.
++ *
++ * The LIODN is fixed at boot from the parent FMan's per-port LIODN base table
++ * and is what the FMan port presents to PAMU as the DMA master ID.  Used by
++ * the AF_XDP zero-copy flavor module (drivers/net/ethernet/freescale/dpaa/
++ * af_xdp_pool/) to provision per-attach PAMU window handles via
++ * fsl_pamu_window_create() (spec sec 5.3).  Returns 0 if @port is NULL or
++ * the parent FMan handle is not yet bound (defensive; the AF_XDP path treats
++ * a zero LIODN as a hard failure and bumps xsk_pamu_window_fail).
++ */
++u32 fman_port_get_liodn(struct fman_port *port);
++
++/* M3-3b keystone (patch 0105): set a live RX port's Coarse-Classification
++ * base register fmbm_rccb to the RAW MURAM byte offset of the CC tree root
++ * (patch 0098 fman_pcd_cc_tree.group_off, NO >>4). This is the port->CC
++ * WRITE half of CC steering (spec sec 13); the Parser->KeyGen half is wired
++ * by fman_port_use_kg_hash(). DORMANT as of 0105 (exported, no caller); the
++ * productive call site (ordered FIRST in SetPCD, before the KeyGen CC-mode
++ * scheme bind) is the DUT-gated final sub-increment.
++ */
++int fman_port_set_cc_base(struct fman_port *port, u32 cc_muram_off);
++int fman_port_verify_fe_detached(struct fman_port *port);
++int fman_port_set_silicon_hit_release_mode(struct fman_port *port,
++					   bool enable);
++int fman_port_set_silicon_hit_release_all(struct fman *fm, bool enable);
++
++struct fman_port *fman_port_lookup_rx(struct fman *fm, u8 port_id);
++
++/* F-345: hardware BMI RX/TX statistics snapshot */
++struct fman_port_bmi_stats {
++	u32 rx_frames;
++	u32 rx_bad;
++	u32 rx_large;
++	u32 rx_filtered;
++	u32 rx_discard;
++	u32 rx_dma_err;
++	u32 rx_out_of_buffers;
++	u32 tx_frames;
++	u32 tx_discard;
++	u32 tx_len_err;
++	u32 tx_unsupp_fmt;
++	/* F-353: FMBM_RSTC/FMBM_TSTC[EN]; counters are frozen while clear */
++	bool rx_stats_en;
++	bool tx_stats_en;
++};
++
++int fman_port_get_bmi_stats(struct fman_port *port,
++			    struct fman_port_bmi_stats *out);
++
++/*
++ * ASK2 OH-port re-enqueue infra (dpaa1): mirrors fman_port_lookup_rx() for
++ * O/H ports (FMAN_PORT_TYPE_OH). Returns NULL until the port has both
++ * probed (fsl,fman-v3-port-oh match, fman_port_probe(), patch 0175) AND
++ * been through fman_port_config()+fman_port_init() (patch 0176's
++ * init_bmi_oh()/set_oh_dflt_cfg()) -- neither call site exists yet outside
++ * this driver; the next increment (a cc_test debugfs hand-arm verb) is
++ * what will actually invoke them.
++ */
++struct fman_port *fman_port_lookup_oh(struct fman *fm, u8 port_id);
++
++/*
++ * ASK2 OH-port re-enqueue infra (dpaa1): explicit FMBM_OCFG[EN] arm/disarm
++ * (RM 5.5.7.6 step 13), kept separate from fman_port_init() so a port can
++ * be fully configured-but-dormant before traffic reaches it. Returns
++ * -EINVAL on a NULL or non-O/H port.
++ */
++int fman_port_oh_enable(struct fman_port *port, bool enable);
++/* F-339 */
++struct fman_port *fman_port_oh_prepare(struct fman *fm, u8 port_id, u32 fqid);
++int fman_port_oh_adv_offload(struct fman_port *port, void __iomem *page);
++u32 fman_port_oh_discards(struct fman_port *port);
++
++/*
++ * ASK2 OH-port re-enqueue infra (dpaa1): O/H equivalent of
++ * fman_port_set_cc_base(), arming/disarming CC-tree dispatch on an O/H
++ * port's own PCD instance (fmbm_occb + the fmbm_ofpne KeyGen/CC-EN flip).
++ * Returns -EINVAL on a NULL or non-O/H port.
++ */
++int fman_port_set_oh_cc_base(struct fman_port *port, u32 cc_muram_off);
++
++/* 0116: FM_CTL ctrl-params page (required by CC result-AD NIA AC 0x28) */
++u32 fman_port_get_params_page(struct fman_port *port);
++int fman_port_set_params_page(struct fman_port *port, u32 muram_off,
++			      void __iomem *page);
++/* F-262: vendor advanced-offload RX-port triple (misc, RCMNE, RFENE) */
++int fman_port_adv_offload(struct fman_port *port, void __iomem *page,
++			  bool on);
++
++/* 0123: total task (tnum) count - FE internal-buffer pool sizing */
++u8 fman_port_get_total_tnums(struct fman_port *port);
++bool fman_port_rx_enabled(struct fman_port *port);	/* F-356 */
++
++/* F-162: direct KeyGen scheme addressing in fmbm_rfpne (NIA_KG_DIRECT) */
++int fman_port_set_kg_direct_scheme(struct fman_port *port, u8 scheme_id);
++void fman_port_clear_kg_direct_scheme(struct fman_port *port);
++
++/* F-205: parser LCV split for per-family (IPv4/IPv6) KeyGen scheme select
++ * plus an ETH slot-0 catch-all bit for non-IP frames. */
++int fman_port_set_lcv_split(struct fman_port *port, u32 catchall_bit,
++			   u32 v4_bit, u32 v6_bit);
++int fman_port_clear_lcv_split(struct fman_port *port);
++
++/* F-243(sp-lcv-poc): arm/disarm a sacrificial RX port's IPv6 HXS soft-
++ * sequence attachment (pmda[6].ssa), for the soft-parser LCV-
++ * injection PoC. */
++/* F-245(sp-arm-any-slot): hxs_slot generalizes these from the hardcoded IPv6
++ * slot (6) to any HXS slot (e.g. FMAN_HWP_HXS_ETH=0), for testing
++ * the soft-parser trigger on slots other than IPv6. */
++int fman_port_sp_arm(struct fman_port *port, u32 hxs_slot, u32 ssa_val, u32 *saved_ssa);
++int fman_port_sp_disarm(struct fman_port *port, u32 hxs_slot, u32 saved_ssa);
++/*
++ * F-266: read-modify-write attach of a resident soft-parser routine at
++ * @label (halfwords) to @hxs_slot; detach with fman_port_sp_disarm().
++ */
++int fman_port_sp_attach(struct fman_port *port, u32 hxs_slot, u32 label,
++			u32 *saved_ssa);
++
++/* F-240(ricp-widen): widen/restore a sacrificial RX port's BMI
++ * Internal-Context copy window (FMBM_RICP) to reach
++ * CC_IC_KG_KEY_OFFSET for CC-comparator capture (probe2/F-239). */
++int fman_port_widen_ricp(struct fman_port *port, u32 *saved_ricp);
++int fman_port_restore_ricp(struct fman_port *port, u32 saved_ricp);
++
++/* F-329 (G10 Phase 4): HWP -> PLCR -> downstream RX port policer. */
++struct fman_pcd;
++struct fman_pcd_plcr_hw_profile;
++int fman_port_plcr_attach(struct fman_port *port, struct fman_pcd *pcd,
++			  u8 profile_id,
++			  const struct fman_pcd_plcr_hw_profile *hw);
++void fman_port_plcr_detach(struct fman_port *port, struct fman_pcd *pcd);
++int fman_port_plcr_read_counters(struct fman_port *port,
++				 struct fman_pcd *pcd,
++				 u32 *green, u32 *yellow, u32 *red);
++
+ #endif /* __FMAN_PORT_H */
+diff --git a/drivers/net/ethernet/freescale/fman/mac.c b/drivers/net/ethernet/freescale/fman/mac.c
+index 29c2fa2be..a9b3aab6d 100644
+--- a/drivers/net/ethernet/freescale/fman/mac.c
++++ b/drivers/net/ethernet/freescale/fman/mac.c
+@@ -338,6 +338,8 @@ static struct platform_driver mac_driver = {
+ 	.driver = {
+ 		.name		= KBUILD_MODNAME,
+ 		.of_match_table	= mac_match,
++		/* F-279: mac_remove() unregisters the dpaa-ethernet child. */
++		.suppress_bind_attrs	= true,
+ 	},
+ 	.probe		= mac_probe,
+ 	.remove		= mac_remove,
+diff --git a/drivers/net/ethernet/freescale/fman/mac.h b/drivers/net/ethernet/freescale/fman/mac.h
+index 63c2c5b4f..44f1c78e1 100644
+--- a/drivers/net/ethernet/freescale/fman/mac.h
++++ b/drivers/net/ethernet/freescale/fman/mac.h
+@@ -45,6 +45,7 @@ struct mac_device {
+ 	int (*change_addr)(struct fman_mac *mac_dev, const enet_addr_t *enet_addr);
+ 	int (*set_allmulti)(struct fman_mac *mac_dev, bool enable);
+ 	int (*set_tstamp)(struct fman_mac *mac_dev, bool enable);
++	int (*set_max_frame)(struct fman_mac *mac_dev, u16 max_frame);
+ 	int (*set_exception)(struct fman_mac *mac_dev,
+ 			     enum fman_mac_exceptions exception, bool enable);
+ 	int (*add_hash_mac_addr)(struct fman_mac *mac_dev,
