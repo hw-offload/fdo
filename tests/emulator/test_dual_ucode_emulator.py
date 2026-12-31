@@ -307,20 +307,23 @@ def main():
     parse_fn = None
     if emu_path and os.path.isdir(emu_path):
         sys.path.insert(0, emu_path)
+        emu_crc64 = None
         try:
             from fman_emu.soc import Ls1046a  # type: ignore
             from fman_emu.keygen import crc64 as emu_crc64  # type: ignore
             from fman_emu.parser import parse as emu_parse  # type: ignore
-            assert emu_crc64(b"123456789") == got, "libfdo_core vs fman_emu CRC-64 mismatch!"
             soc = Ls1046a("mono-gateway-dk")
             parse_fn = emu_parse
             # Seed mainline DEFNIA (0x00500002) into emulated FMPL_GCR and enable KeyGen
             soc.write(FMAN_BASE + FMPL_GCR_OFF, (0x00500002).to_bytes(4, "big"))
             soc.write(FMAN_BASE + FMKG_GCR_OFF, (0x80500002).to_bytes(4, "big"))
             mode = "fman_emu.soc.Ls1046a (mono-gateway-dk)"
-        except Exception as exc:
+        except (ImportError, OSError) as exc:
             mode = f"CI-safe mock CCSR (fman_emu fallback: {exc})"
             soc = None
+            emu_crc64 = None
+        if emu_crc64 is not None:
+            assert emu_crc64(b"123456789") == got, "libfdo_core vs fman_emu CRC-64 mismatch!"
 
     reg_bank = {FMPL_GCR_OFF: 0x00500002, FMKG_GCR_OFF: 0x80500002}
     fmpl_pram = [[0] * 16 for _ in range(256)]

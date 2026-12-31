@@ -117,9 +117,12 @@ static int fdo_flow_cache_get(void)
 static void fdo_flow_cache_put(void)
 {
 	mutex_lock(&fdo_flow_cache_lock);
-	if (fdo_flow_cache_refs && --fdo_flow_cache_refs == 0) {
-		kmem_cache_destroy(fdo_flow_cache);
-		fdo_flow_cache = NULL;
+	if (fdo_flow_cache_refs) {
+		fdo_flow_cache_refs--;
+		if (!fdo_flow_cache_refs) {
+			kmem_cache_destroy(fdo_flow_cache);
+			fdo_flow_cache = NULL;
+		}
 	}
 	mutex_unlock(&fdo_flow_cache_lock);
 }
@@ -1186,8 +1189,10 @@ int error = 0;
 /* Phase 1 — collect only. No allocation, no sleeping. */
 rhashtable_walk_enter(&t->rht, &iter);
 rhashtable_walk_start(&iter);
-while (n < FDO_FLOW_FLUSH_BATCH &&
-       (f = rhashtable_walk_next(&iter)) != NULL) {
+while (n < FDO_FLOW_FLUSH_BATCH) {
+f = rhashtable_walk_next(&iter);
+if (!f)
+break;
 if (IS_ERR(f)) {
 if (PTR_ERR(f) == -EAGAIN)
 continue;
@@ -1232,13 +1237,16 @@ removed += freed;
  * break` above). Bound the zero-progress case instead, so a
  * pathological race cannot spin a genl doit handler forever.
  */
-if (!freed && ++stalls >= FDO_FLOW_FLUSH_MAX_STALLS) {
+if (!freed) {
+stalls++;
+if (stalls >= FDO_FLOW_FLUSH_MAX_STALLS) {
 fdo_pr_warn("flow: flush gave up after %u zero-progress passes on '%s' (%d removed)\n",
     stalls, t->tag ? t->tag : "?", removed);
 return error ? error : -EAGAIN;
 }
-if (freed)
+} else {
 stalls = 0;
+}
 }
 
 fdo_pr_dbg("flow: flushed table '%s' (%d entries, hw_backed now %d)\n",

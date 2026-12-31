@@ -58,15 +58,22 @@ jobs:
       - name: Semgrep CE (LS1046A silicon rules + C + Actions)
         run: |
           mkdir -p build/scan
-          python3 -m pip install --quiet semgrep
-          semgrep scan \
-            --config .semgrep/ls1046a.yaml \
-            --config p/c \
-            --config p/github-actions \
-            --exclude linux/substrate \
-            --exclude freebsd/substrate \
-            --sarif --output build/scan/semgrep.sarif \
-            --error
+          docker run --rm \
+            -v "${PWD}:/src" \
+            --workdir /src \
+            -e SEMGREP_SEND_METRICS=off \
+            -e GIT_CONFIG_COUNT=1 \
+            -e GIT_CONFIG_KEY_0=safe.directory \
+            -e GIT_CONFIG_VALUE_0=/src \
+            semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402 \
+            semgrep scan \
+              --config .semgrep/ls1046a.yaml \
+              --config p/c \
+              --config p/github-actions \
+              --exclude linux/substrate \
+              --exclude freebsd/substrate \
+              --sarif --output build/scan/semgrep.sarif \
+              --error
 
       - name: Upload Semgrep SARIF
         if: always() && hashFiles('build/scan/semgrep.sarif') != ''
@@ -132,12 +139,16 @@ jobs:
       - name: Generate compile_commands.json via bear
         run: bear -- make check
 
+      - name: Authenticate with SonarQube Cloud via OIDC (secretless)
+        id: sonar_auth
+        uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1
+        with:
+          sonar-region: us
+
       - name: SonarQube Cloud Scan
-        uses: SonarSource/sonarqube-scan-action@2f77a1ec69fb1d595b06f35ab27e97605bdef703 # v5
-        env:
-          SONAR_HOST_URL: https://sonarqube.us
+        uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9
         with:
           args: >
-            -Dsonar.organization=${{ vars.SONAR_ORGANIZATION || 'vyview' }}
-            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
+            -Dsonar.organization=${{ steps.sonar_auth.outputs.organization || vars.SONAR_ORGANIZATION || 'hw-offload' }}
+            -Dsonar.projectKey=${{ steps.sonar_auth.outputs.project-key || vars.SONAR_PROJECT_KEY }}
             -Dsonar.cfamily.compile-commands=compile_commands.json

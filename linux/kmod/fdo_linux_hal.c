@@ -117,8 +117,8 @@ static int32_t linux_muram_alloc(void *os_ctx, size_t size, size_t align)
 		return FDO_EINVAL;
 
 	off = fdo_substrate_muram_alloc(ctx->fman, size);
-	if (off < 0)
-		return (int32_t)off;
+	if (off > S32_MAX)
+		return FDO_ENOMEM;
 	return (int32_t)off;
 }
 

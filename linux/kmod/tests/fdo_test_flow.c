@@ -512,15 +512,11 @@ static void fdo_flow_test_default_table_unused_until_init(struct kunit *test)
 struct fdo_flow_table *t = fdo_flow_default_table();
 
 /*
- * If fdo_flow_init() has been called by some prior test, the
- * default table will be non-NULL and we just sanity-check it.
- * Either case is correct — what matters is no crash.
+ * Whether fdo_flow_init() has run (non-NULL) or not (NULL), either
+ * result is valid — what matters is no crash.
  */
-if (t) {
+(void)t;
 KUNIT_SUCCEED(test);
-} else {
-KUNIT_SUCCEED(test);
-}
 }
 
 /*

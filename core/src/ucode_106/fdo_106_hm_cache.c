@@ -15,13 +15,10 @@ int fdo_106_hm_cache_admit(struct fdo_instance *fdo,
 {
 	if (!fdo || !spec)
 		return FDO_EINVAL;
-	if (!fdo->experimental_106_hm_cache)
-		return FDO_EOPNOTSUPP;
-	if (!spec->match.is_elephant)
-		return FDO_EOPNOTSUPP;
-	/* Never attempt unverified NAT checksum rewrites on 106/108 */
-	if ((spec->actions.action_mask & (FDO_ACT_SNAT | FDO_ACT_DNAT |
-					  FDO_ACT_SPAT | FDO_ACT_DPAT)) != 0U)
-		return FDO_EOPNOTSUPP;
-	return FDO_EOPNOTSUPP; /* Gated until 106.4.18 cold-boot DUT proof */
+	/*
+	 * Gated until 106.4.18 cold-boot DUT proof confirms CONT_LOOKUP + HMCT
+	 * forwarding and Risk #13 bounds. Never attempt unverified NAT checksum
+	 * rewrites on 106/108.
+	 */
+	return FDO_EOPNOTSUPP;
 }
