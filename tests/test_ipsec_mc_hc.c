@@ -296,6 +296,36 @@ static void test_ipsec_natt_and_oh_frag(void)
 	assert(!fdo_210_ipsec_oh_port_valid(0x08U));
 	assert(fdo_210_ipsec_oh_frag_ctx(0x8100U, 0x8200U, 9U, &frag_ctx) == FDO_OK);
 	assert(frag_ctx.oh_frag && !frag_ctx.frag_disable && frag_ctx.frag_bpid == 9U);
+	assert(fdo_210_ipsec_oh_frag_ctx(0U, 0x8200U, 9U, &frag_ctx) == FDO_EINVAL);
+
+	/* fdo_210_ipsec_validate_spec across all 3 IPsec flow classes */
+	{
+		struct fdo_flow_spec s;
+
+		assert(fdo_210_ipsec_validate_spec(NULL) == FDO_EINVAL);
+		memset(&s, 0, sizeof(s));
+		s.flow_class = FDO_FLOW_IPSEC_OUTBOUND;
+		assert(fdo_210_ipsec_validate_spec(&s) == FDO_EINVAL);
+		s.actions.target_tx_fqid = 0x1234U;
+		assert(fdo_210_ipsec_validate_spec(&s) == FDO_OK);
+
+		memset(&s, 0, sizeof(s));
+		s.flow_class = FDO_FLOW_IPSEC_INBOUND;
+		assert(fdo_210_ipsec_validate_spec(&s) == FDO_EINVAL);
+		s.match.in_xfrm_tag = 7U;
+		assert(fdo_210_ipsec_validate_spec(&s) == FDO_OK);
+
+		memset(&s, 0, sizeof(s));
+		s.flow_class = FDO_FLOW_IPSEC_NATT_IN;
+		assert(fdo_210_ipsec_validate_spec(&s) == FDO_EINVAL);
+		s.match.ip_proto = 17U;
+		assert(fdo_210_ipsec_validate_spec(&s) == FDO_EINVAL);
+		s.actions.target_tx_fqid = 0x5678U;
+		assert(fdo_210_ipsec_validate_spec(&s) == FDO_OK);
+
+		s.flow_class = FDO_FLOW_IPV4_ROUTED;
+		assert(fdo_210_ipsec_validate_spec(&s) == FDO_EINVAL);
+	}
 
 	init_full_mock(&m, &hal);
 	assert(fdo_core_init(&fdo, &hal) == FDO_OK);
@@ -413,6 +443,38 @@ static void test_full_210_backend_lifecycle(void)
 	assert(fdo_core_flow_add(&fdo, &spec, &h) == FDO_OK && h != NULL);
 	assert(fdo_core_flow_stats(&fdo, h, &stats) == FDO_OK);
 	assert(fdo_core_flow_del(&fdo, h) == FDO_OK);
+
+	/* IPv6 routed flow add/del on same port */
+	memset(&spec, 0, sizeof(spec));
+	spec.flow_class = FDO_FLOW_IPV6_ROUTED;
+	spec.match.ingress_hw_port_id = 0x10U;
+	spec.match.addr_family = 6U;
+	spec.match.ip_proto = 17U;
+	spec.match.src_ip.v6[0] = 0x20U;
+	spec.match.dst_ip.v6[0] = 0x20U;
+	spec.match.dst_ip.v6[15] = 2U;
+	spec.match.src_port = 5000U;
+	spec.match.dst_port = 5001U;
+	spec.actions.action_mask = FDO_ACT_DEC_TTL_HLIM | FDO_ACT_REWRITE_L2_MAC;
+	spec.actions.target_tx_fqid = 0x334U;
+	h = NULL;
+	assert(fdo_core_flow_add(&fdo, &spec, &h) == FDO_OK && h != NULL);
+	assert(fdo_core_flow_del(&fdo, h) == FDO_OK);
+
+	/* Duplicate engage rejected; L2 bridge port engage/flow/disengage */
+	assert(fdo_core_port_engage(&fdo, 0x10U, (1U << FDO_FLOW_IPV4_ROUTED)) == FDO_EEXIST);
+	assert(fdo_core_port_engage(&fdo, 0x11U, (1U << FDO_FLOW_L2_BRIDGED)) == FDO_OK);
+	memset(&spec, 0, sizeof(spec));
+	spec.flow_class = FDO_FLOW_L2_BRIDGED;
+	spec.match.ingress_hw_port_id = 0x11U;
+	spec.match.dst_mac[0] = 0x02U;
+	spec.match.dst_mac[5] = 0x01U;
+	spec.actions.target_tx_fqid = 0x335U;
+	h = NULL;
+	assert(fdo_core_flow_add(&fdo, &spec, &h) == FDO_OK && h != NULL);
+	assert(fdo_core_flow_del(&fdo, h) == FDO_OK);
+	assert(fdo_core_port_disengage_s0(&fdo, 0x11U) == FDO_OK);
+	assert(fdo_core_port_disengage_s0(&fdo, 0x11U) == FDO_ENOENT);
 
 	/* W4-2/W4-3 recovery & S0 disengage */
 	assert(fdo_core_port_recover(&fdo, 0x10U) == FDO_OK);
