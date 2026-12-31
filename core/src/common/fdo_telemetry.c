@@ -3,6 +3,7 @@
  * OS-neutral hardware health evaluation and core telemetry collection.
  */
 #include "fdo_core/fdo_telemetry.h"
+#include "fdo_core/fdo_ucode.h"
 
 int fdo_health_collect_core(const struct fdo_instance *fdo,
 			    struct fdo_health_snapshot *out)

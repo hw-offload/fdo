@@ -11,7 +11,14 @@
 #define FDO_CORE_TELEMETRY_H
 
 #include "fdo_types.h"
-#include "fdo_ucode.h"
+#include "fdo_abi.h"
+
+struct fdo_instance;
+
+/* Wire-stable microcode tier values (matching enum fdo_ucode_tier) */
+#define FDO_TELEM_TIER_UNKNOWN        0U
+#define FDO_TELEM_TIER_106_ASSISTED   1U
+#define FDO_TELEM_TIER_210_AUTONOMOUS 2U
 
 enum fdo_health_verdict {
 	FDO_HEALTH_OK       = 0,

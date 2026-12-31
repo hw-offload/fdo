@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "fdo_core/fdo_telemetry.h"
+#include "fdo_core/fdo_ucode.h"
 
 struct mock_ctx {
 	size_t largest_free;

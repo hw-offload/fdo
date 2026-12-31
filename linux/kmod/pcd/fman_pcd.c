@@ -3003,9 +3003,10 @@ static int fman_pcd_frag_pool_bpid(struct fman_pcd *pcd)
 		bman_get_bpid(frag_pool), seeded, FMAN_FRAG_BUF_SIZE,
 		pcd->fe_frag_off);
 out:
-	if (!err)
+	if (!err) {
 		err = bman_get_bpid(frag_pool);
 		WRITE_ONCE(fman_frag_pool_bpid_val, (u8)err);
+	}
 	mutex_unlock(&frag_lock);
 	return err;
 }

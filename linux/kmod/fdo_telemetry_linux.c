@@ -47,8 +47,6 @@ struct fman_port_bmi_stats {
 extern u32  fman_get_fpm_port_status(struct fman *fman, u8 port_id);
 extern u32  fman_get_fpm_task_status(struct fman *fman, u8 tnum);
 extern u8   fman_cc_engaged_get(struct fman *fman);
-extern u8   fman_port_get_total_tnums(struct fman_port *port);
-extern bool fman_port_rx_enabled(struct fman_port *port);
 extern int  fman_port_get_bmi_stats(struct fman_port *port,
 				    struct fman_port_bmi_stats *out);
 
@@ -108,13 +106,14 @@ int fdo_telemetry_get_health_doit(struct sk_buff *skb, struct genl_info *info,
 	struct fman *fm = fdo_hw_get_fman();
 	struct fman_pcd *pcd = fm ? fman_get_pcd(fm) : NULL;
 	struct fman_port *oh;
+	struct fman_pcd_muram_budget mb;
 	struct sk_buff *rep;
 	struct nlattr *nest;
 	void *hdr;
-	u32 muram_total = 0, muram_free = 0, muram_ft = 0;
 
 	memset(&h, 0, sizeof(h));
 	memset(&sub, 0, sizeof(sub));
+	memset(&mb, 0, sizeof(mb));
 
 	if (fdo_get_substrate_info(&sub) == 0) {
 		h.ucode_family      = sub.ucode_family;
@@ -124,9 +123,9 @@ int fdo_telemetry_get_health_doit(struct sk_buff *skb, struct genl_info *info,
 		h.substrate_version = sub.version;
 		h.substrate_flags   = sub.flags;
 		if (sub.ucode_family == 210U)
-			h.ucode_tier = FDO_TIER_210_AUTONOMOUS;
+			h.ucode_tier = FDO_TELEM_TIER_210_AUTONOMOUS;
 		else if (sub.ucode_family == 106U || sub.ucode_family == 108U)
-			h.ucode_tier = FDO_TIER_106_ASSISTED;
+			h.ucode_tier = FDO_TELEM_TIER_106_ASSISTED;
 	}
 
 	if (fm) {
@@ -139,10 +138,11 @@ int fdo_telemetry_get_health_doit(struct sk_buff *skb, struct genl_info *info,
 			h.ipsec_oh_discards = fman_port_oh_discards(oh);
 	}
 
-	(void)fdo_hw_muram_info(&muram_total, &muram_free, &muram_ft);
-	h.muram_total_bytes        = muram_total;
-	h.muram_free_bytes         = muram_free;
-	h.muram_flow_table_bytes   = muram_ft;
+	if (pcd)
+		mb = fman_pcd_get_muram_budget(pcd);
+	h.muram_total_bytes        = (u32)mb.reserved_bytes;
+	h.muram_free_bytes         = (u32)mb.free_bytes;
+	h.muram_flow_table_bytes   = (u32)mb.used_bytes;
 	h.muram_largest_free_bytes = fm ? (u32)fdo_substrate_muram_avail(fm) : 0;
 
 	fman_pcd_get_health_counters(pcd, &pc);

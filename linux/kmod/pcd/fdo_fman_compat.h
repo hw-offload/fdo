@@ -84,7 +84,7 @@ extern int fman_port_enable(struct fman_port *port);
 extern bool fman_port_rx_enabled(struct fman_port *port);
 extern u32 fman_port_get_qman_channel_id(struct fman_port *port);
 extern u32 fman_port_get_default_fqid(struct fman_port *port);
-extern int fman_port_get_total_tnums(struct fman_port *port);
+extern u8 fman_port_get_total_tnums(struct fman_port *port);
 extern u32 fman_port_get_params_page(struct fman_port *port);
 extern int fman_port_set_params_page(struct fman_port *port, u32 muram_off,
 				     void __iomem *page);
