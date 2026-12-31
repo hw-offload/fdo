@@ -16,3 +16,20 @@ __pycache__/
 *.pyc
 tools/fdo-ctl/fdo-ctl
 tests/bin/
+
+# Local tooling, bench notes, and workspace configs (kept local only)
+**/AGENTS.md
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.agents/
+.claude/
+.github/skills/
+.mcp.json
+.clinerules/
+.clinehooks/
+.clineskills/
+.clineworkflows/
+.semcode.db/
+bin/qdrant-reconcile.sh
+tests/qdrant_reconcile.py
