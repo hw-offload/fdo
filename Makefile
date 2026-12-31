@@ -34,7 +34,7 @@ UNIT_TESTS := \
 	test_ehash_stress \
 	test_ipsec_mc_hc
 
-.PHONY: all check check-freestanding test-unit test-asan test-emulator cocci-check libfdo_core fdo-ctl kmod clean
+.PHONY: all check check-freestanding test-unit test-asan test-coverage test-emulator cocci-check libfdo_core fdo-ctl kmod clean
 
 all: check
 
@@ -62,6 +62,19 @@ test-asan:
 		$(CC) $(CFLAGS_ASAN) $(CORE_INC) tests/$$t.c $(CORE_SRCS) -o tests/bin/asan/$$t; \
 		./tests/bin/asan/$$t; \
 	done
+
+test-coverage:
+	@rm -rf build/cov build/gcov && mkdir -p build/cov build/gcov
+	@set -e; for f in $(CORE_SRCS); do \
+		b=$$(basename "$$f" .c); \
+		$(CC) -std=c99 -O0 --coverage -Wall -Wextra -Werror $(CORE_INC) -c "$$f" -o "build/cov/$$b.o"; \
+	done
+	@ar rcs build/cov/libfdo_core.a build/cov/*.o
+	@set -e; for t in $(UNIT_TESTS); do \
+		$(CC) -std=c99 -O0 --coverage -Wall -Wextra -Werror $(CORE_INC) "tests/$$t.c" build/cov/libfdo_core.a -o "build/cov/$$t"; \
+		"./build/cov/$$t"; \
+	done
+	@gcov -o build/cov $(CORE_SRCS) >/dev/null && mv -f *.gcov build/gcov/
 
 test-emulator: build/libfdo_core.so
 	python3 tests/emulator/test_dual_ucode_emulator.py

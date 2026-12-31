@@ -10,8 +10,12 @@
 #include "fdo_core/fdo_210_mc.h"
 #include "fdo_core/fdo_hc.h"
 #include "fdo_core/fdo_keygen.h"
+#include "fdo_core/fdo_soft_parser.h"
 #include "fdo_core/fdo_ucode.h"
 #include "fdo_core/fdo_types.h"
+
+extern bool fdo_cc_key_size_valid(uint8_t key_size);
+extern uint32_t fdo_cc_node_muram_bytes(uint8_t key_size, uint16_t max_keys, bool masked);
 
 struct full_mock {
 	struct fdo_substrate_info sub;
@@ -422,12 +426,51 @@ static void test_full_210_backend_lifecycle(void)
 	assert(m.host_live_allocs == 0);               /* 0 host leaks */
 }
 
+static void test_cc_and_soft_parser(void)
+{
+	struct full_mock m;
+	struct fdo_hal_ops hal;
+	const uint8_t sp_code[8] = { 0x00U, 0x01U, 0x02U, 0x03U, 0xAAU, 0xBBU, 0xCCU, 0xDDU };
+	struct fdo_sp_image img = {
+		.code = sp_code,
+		.code_len = sizeof(sp_code),
+		.load_offset = 0x20U,
+		.lcv_mask = 0x01U,
+	};
+	struct fdo_sp_image bad = img;
+
+	/* RM §5.12 valid CC key sizes (13 is explicitly forbidden — F-150) */
+	assert(fdo_cc_key_size_valid(1U));
+	assert(fdo_cc_key_size_valid(16U));
+	assert(fdo_cc_key_size_valid(56U));
+	assert(!fdo_cc_key_size_valid(0U));
+	assert(!fdo_cc_key_size_valid(13U));
+	assert(fdo_cc_node_muram_bytes(16U, 16U, false) > 0U);
+	assert(fdo_cc_node_muram_bytes(16U, 16U, true) > fdo_cc_node_muram_bytes(16U, 16U, false));
+	assert(fdo_cc_node_muram_bytes(13U, 16U, false) == 0U);
+	assert(fdo_cc_node_muram_bytes(16U, 0U, false) == 0U);
+
+	/* Soft Parser validation + SRAM load */
+	assert(fdo_soft_parser_validate(&img) == FDO_OK);
+	bad.code_len = 3U;
+	assert(fdo_soft_parser_validate(&bad) == FDO_EINVAL);
+	bad = img;
+	bad.load_offset = FDO_SOFT_PARSER_SRAM_BYTES;
+	assert(fdo_soft_parser_validate(&bad) == FDO_ERANGE);
+	assert(fdo_soft_parser_validate(NULL) == FDO_EINVAL);
+
+	init_full_mock(&m, &hal);
+	assert(fdo_soft_parser_load(&hal, &img) == FDO_OK);
+	assert(fdo_soft_parser_load(NULL, &img) == FDO_EINVAL);
+}
+
 int main(void)
 {
 	test_hc_frame_and_f293_latch();
 	test_ipsec_natt_and_oh_frag();
 	test_multicast_f355_encoders();
 	test_full_210_backend_lifecycle();
-	printf("PASS: test_ipsec_mc_hc (F-285 HC, F-293 latch, F-343 NAT-T, F-342 frag, F-355 MC, full 210 S0/S1/S0)\n");
+	test_cc_and_soft_parser();
+	printf("PASS: test_ipsec_mc_hc (F-285 HC, F-293 latch, F-343 NAT-T, F-342 frag, F-355 MC, CC/SP, full 210 S0/S1/S0)\n");
 	return 0;
 }
