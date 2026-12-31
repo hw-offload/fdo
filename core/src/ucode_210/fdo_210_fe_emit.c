@@ -107,7 +107,11 @@ int fdo_210_emit_fe_program(const struct fdo_flow_spec *spec,
 		return FDO_OK;
 	}
 
-	/* F-262: 0x05 PREEMPTIVE_CHECKS (8B) leads when egress_mtu != 0 */
+	/* F-262 / F-344: validate MTU and SEC policer prerequisites fail-closed */
+	if ((m & FDO_ACT_SEC_POLICER) != 0U && act->egress_mtu == 0U)
+		return FDO_EINVAL;
+	if (act->egress_mtu == 0xffffU)
+		return FDO_EINVAL;
 	if ((m & (FDO_ACT_PREEMPT_MTU_FRAG | FDO_ACT_SEC_POLICER)) != 0U &&
 	    act->egress_mtu != 0U) {
 		if ((rc = push_op(out, FDO_OPC_PREEMPTIVE_CHECKS)) != FDO_OK) return rc;
@@ -120,11 +124,14 @@ int fdo_210_emit_fe_program(const struct fdo_flow_spec *spec,
 	 * Any VLAN/PPPoE/tunnel edit emits 0x04 UPDATE_ETH_RX_STATS (4B) ->
 	 * 0x11 STRIP_ETH_HDR (0B) -> 0x12 STRIP_ALL_VLAN_HDRS (12B, with
 	 * real ingress_vid on POP or 0 on untagged push-only). 0x11 NEVER leads.
+	 * Must always be paired with 0x41 INSERT_L2_HDR so Ethernet is rebuilt.
 	 */
 	has_l2_edit = ((m & (FDO_ACT_STRIP_ALL_VLAN | FDO_ACT_PUSH_VLAN |
 			     FDO_ACT_STRIP_PPPOE | FDO_ACT_PUSH_PPPOE |
 			     FDO_ACT_INSERT_L3_TNL)) != 0U);
 	if (has_l2_edit) {
+		if ((m & FDO_ACT_REWRITE_L2_MAC) == 0U)
+			return FDO_EINVAL;
 		if ((m & FDO_ACT_STRIP_ALL_VLAN) && !is_bridge &&
 		    spec->match.ingress_vlan_vid == 0U)
 			return FDO_EINVAL;
@@ -206,8 +213,9 @@ int fdo_210_emit_fe_program(const struct fdo_flow_spec *spec,
 	/* F-358 (W3-3): 0x44 INSERT_L3_HDR (8B + aligned hdr_len) */
 	if (m & FDO_ACT_INSERT_L3_TNL) {
 		size_t aligned;
-		if (act->tnl_type == 0U ||
-		    (act->tnl_hdr_len != 20U && act->tnl_hdr_len != 40U))
+		if ((act->tnl_type == 1U && (act->tnl_hdr_len != 40U || spec->match.addr_family != 4U)) ||
+		    (act->tnl_type == 2U && (act->tnl_hdr_len != 20U || spec->match.addr_family != 6U)) ||
+		    act->tnl_type == 0U || act->tnl_type > 2U)
 			return FDO_EINVAL;
 		aligned = ((8U + (size_t)act->tnl_hdr_len) + 3U) & ~3U;
 		if ((rc = push_op(out, FDO_OPC_INSERT_L3_HDR)) != FDO_OK) return rc;
@@ -239,6 +247,9 @@ int fdo_210_emit_fe_program(const struct fdo_flow_spec *spec,
 		uint16_t tci1 = fdo_get_be16((const uint8_t *)&act->push_vlan_tci);
 		uint16_t tpid1 = fdo_get_be16((const uint8_t *)&act->push_vlan_tpid);
 
+		/* F-354: DSCP->PCP bit 30 is forbidden on 2-tag QinQ push */
+		if (qinq && ctx && ctx->dscp_pcp_map)
+			return FDO_EINVAL;
 		if (ctx && ctx->dscp_pcp_map)
 			ctrl |= (1U << 30);
 		if ((rc = push_op(out, FDO_OPC_INSERT_VLAN_HDR)) != FDO_OK) return rc;
@@ -293,6 +304,18 @@ int fdo_210_emit_fe_program(const struct fdo_flow_spec *spec,
 		/* Seal 8B en_ehash_preempt_op at pre_off */
 		out->params[pre_off + 0U] = (uint8_t)(enq_off - pre_off);
 		out->params[pre_off + 1U] = op_mask;
+	} else if (ctx && ctx->oh_frag && act->egress_mtu != 0U) {
+		/* F-342: bare ENQUEUE_PKT post-SEC frag on O/H 0x05 */
+		fdo_put_be16(&out->params[enq_off + 0U], act->egress_mtu);
+		out->params[enq_off + 3U] = ctx->frag_bpid;
+		fdo_put_be32(&out->params[enq_off + 12U], frag_off);
+	}
+
+	/* F-328: DSCP->FQID lookup on ENQUEUE_PKT word3 */
+	if (ctx && ctx->dscp_fq_map) {
+		if (frag_off == 0U)
+			return FDO_EOPNOTSUPP;
+		fdo_put_be32(&out->params[enq_off + 12U], (0x01U << 24) | frag_off);
 	}
 
 	return FDO_OK;

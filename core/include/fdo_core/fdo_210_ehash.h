@@ -128,7 +128,9 @@ struct fdo_fe_emit_ctx {
 	uint32_t natt_spi_be;  /* Network byte order SPI for F-343 NAT-T inbound */
 	uint8_t  frag_bpid;    /* Fragmentation BMan pool ID (0 = disabled) */
 	bool     dscp_pcp_map; /* F-350 W3-1 DSCP->PCP bit 30 on INSERT_VLAN_HDR */
+	bool     dscp_fq_map;  /* F-328 DSCP->FQID map enable on ENQUEUE_PKT word3 */
 	bool     frag_disable; /* F-342 NXP FRAG_DISABLE (0x08 << 24) */
+	bool     oh_frag;      /* F-342 bare ENQUEUE_PKT post-SEC frag on O/H 0x05 */
 };
 
 struct fdo_fe_program {
@@ -170,6 +172,9 @@ struct fdo_210_port_workspace {
 #define FDO_EHASH_SLOT_FREE         0U
 #define FDO_EHASH_SLOT_ACTIVE       1U
 #define FDO_EHASH_SLOT_QUARANTINED  2U
+#define FDO_EHASH_SLOT_DELETING     3U
+
+#define FDO_EHASH_MAX_SLAB_SLOTS    0x00100000U /* 1M slots ceiling (safe < INT32_MAX & DMA32) */
 
 struct fdo_ehash_flow_meta {
 	uint8_t  state;
@@ -191,7 +196,9 @@ struct fdo_ehash_table {
 	struct fdo_dma_buf buckets_dma;
 	struct fdo_dma_buf rec_slab_dma;
 	struct fdo_dma_buf cu_slab_dma;
-	struct fdo_dma_buf meta_dma; /* Host-accessible index arrays (freestanding) */
+	struct fdo_dma_buf meta_dma;  /* Fallback if hal->host_alloc is NULL */
+	void              *meta_host; /* Preferred host-RAM allocation via hal->host_alloc */
+	size_t             meta_size;
 
 	uint32_t num_buckets;
 	uint16_t bucket_mask;
@@ -295,7 +302,8 @@ int  fdo_210_ehash_flow_insert(const struct fdo_hal_ops *hal,
 			       bool enable_stats, bool natpt_mode,
 			       uint64_t owner_cookie,
 			       uint32_t *out_slot_idx);
-int  fdo_210_ehash_flow_lookup(const struct fdo_ehash_table *tbl,
+int  fdo_210_ehash_flow_lookup(const struct fdo_hal_ops *hal,
+			       const struct fdo_ehash_table *tbl,
 			       const uint8_t *key, uint8_t key_size,
 			       uint32_t *out_slot_idx);
 int  fdo_210_ehash_flow_delete(const struct fdo_hal_ops *hal,

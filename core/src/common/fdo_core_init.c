@@ -2,11 +2,13 @@
 #include "fdo_core/fdo_ucode.h"
 #include "fdo_core/fdo_types.h"
 
-/* Relative offsets within struct fman_port_rx_bmi_regs (fman_port.c:195-209) */
-#define FDO_BMI_RCFG_REL  0x00U
-#define FDO_BMI_RFNE_REL  0x20U
-#define FDO_BMI_RPSO_REL  0x2CU /* Rx Parse Start Offset (DO NOT confuse with RCCB) */
-#define FDO_BMI_RCCB_REL  0x34U /* Rx Coarse Classification Base */
+/* Relative offsets within struct fman_port_rx_bmi_regs vs oh_bmi_regs (fman_port.c:195-318) */
+#define FDO_BMI_CFG_REL     0x00U
+#define FDO_BMI_CFG_EN      0x80000000U
+#define FDO_BMI_RFNE_REL    0x20U /* RX FMBM_RFNE */
+#define FDO_BMI_RCCB_REL    0x34U /* RX FMBM_RCCB (NOT 0x2C RPSO) */
+#define FDO_BMI_OFNE_REL    0x14U /* O/H FMBM_OFNE */
+#define FDO_BMI_OCCB_REL    0x28U /* O/H FMBM_OCCB */
 
 static struct fdo_port_s0_snapshot *find_snap(struct fdo_instance *fdo,
 					      uint8_t hw_port_id, bool create)
@@ -28,7 +30,7 @@ int fdo_s0_capture_port(struct fdo_instance *fdo,
 			const struct fdo_port_hw_info *pinfo)
 {
 	struct fdo_port_s0_snapshot *s;
-	uint32_t base;
+	uint32_t base, fne_rel, ccb_rel;
 
 	if (!fdo || !pinfo || !fdo->hal.ccsr_read32)
 		return FDO_EINVAL;
@@ -40,11 +42,14 @@ int fdo_s0_capture_port(struct fdo_instance *fdo,
 		return FDO_OK; /* Preserve original S0 snapshot on re-engage */
 
 	base = pinfo->port_ccsr_offset;
+	fne_rel = pinfo->is_oh_port ? FDO_BMI_OFNE_REL : FDO_BMI_RFNE_REL;
+	ccb_rel = pinfo->is_oh_port ? FDO_BMI_OCCB_REL : FDO_BMI_RCCB_REL;
 	s->hw_port_id = pinfo->hw_port_id;
+	s->is_oh_port = pinfo->is_oh_port != 0U;
 	s->port_ccsr_offset = base;
-	s->fmbm_rcfg = fdo->hal.ccsr_read32(fdo->hal.os_ctx, base + FDO_BMI_RCFG_REL);
-	s->fmbm_rfne = fdo->hal.ccsr_read32(fdo->hal.os_ctx, base + FDO_BMI_RFNE_REL);
-	s->fmbm_rccb = fdo->hal.ccsr_read32(fdo->hal.os_ctx, base + FDO_BMI_RCCB_REL);
+	s->fmbm_rcfg = fdo->hal.ccsr_read32(fdo->hal.os_ctx, base + FDO_BMI_CFG_REL);
+	s->fmbm_rfne = fdo->hal.ccsr_read32(fdo->hal.os_ctx, base + fne_rel);
+	s->fmbm_rccb = fdo->hal.ccsr_read32(fdo->hal.os_ctx, base + ccb_rel);
 	s->valid = true;
 	return FDO_OK;
 }
@@ -52,7 +57,7 @@ int fdo_s0_capture_port(struct fdo_instance *fdo,
 int fdo_s0_restore_port(struct fdo_instance *fdo, uint8_t hw_port_id)
 {
 	struct fdo_port_s0_snapshot *s;
-	uint32_t base, rb_rfne, rb_rccb;
+	uint32_t base, fne_rel, ccb_rel, rb_rfne, rb_rccb;
 
 	if (!fdo || !fdo->hal.ccsr_write32 || !fdo->hal.ccsr_read32)
 		return FDO_EINVAL;
@@ -62,12 +67,16 @@ int fdo_s0_restore_port(struct fdo_instance *fdo, uint8_t hw_port_id)
 		return FDO_ENOENT;
 
 	base = s->port_ccsr_offset;
-	fdo->hal.ccsr_write32(fdo->hal.os_ctx, base + FDO_BMI_RFNE_REL, s->fmbm_rfne);
-	fdo->hal.ccsr_write32(fdo->hal.os_ctx, base + FDO_BMI_RCCB_REL, s->fmbm_rccb);
-	fdo->hal.ccsr_write32(fdo->hal.os_ctx, base + FDO_BMI_RCFG_REL, s->fmbm_rcfg);
+	fne_rel = s->is_oh_port ? FDO_BMI_OFNE_REL : FDO_BMI_RFNE_REL;
+	ccb_rel = s->is_oh_port ? FDO_BMI_OCCB_REL : FDO_BMI_RCCB_REL;
+	fdo->hal.ccsr_write32(fdo->hal.os_ctx, base + fne_rel, s->fmbm_rfne);
+	fdo->hal.ccsr_write32(fdo->hal.os_ctx, base + ccb_rel, s->fmbm_rccb);
+	/* Keep BMI_PORT_CFG_EN cleared until caller completes INV0 SYNC and port_resume_rx() */
+	fdo->hal.ccsr_write32(fdo->hal.os_ctx, base + FDO_BMI_CFG_REL,
+			      s->fmbm_rcfg & ~FDO_BMI_CFG_EN);
 
-	rb_rfne = fdo->hal.ccsr_read32(fdo->hal.os_ctx, base + FDO_BMI_RFNE_REL);
-	rb_rccb = fdo->hal.ccsr_read32(fdo->hal.os_ctx, base + FDO_BMI_RCCB_REL);
+	rb_rfne = fdo->hal.ccsr_read32(fdo->hal.os_ctx, base + fne_rel);
+	rb_rccb = fdo->hal.ccsr_read32(fdo->hal.os_ctx, base + ccb_rel);
 	if (rb_rfne != s->fmbm_rfne || rb_rccb != s->fmbm_rccb)
 		return FDO_EIO;
 

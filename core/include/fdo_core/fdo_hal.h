@@ -71,6 +71,10 @@ struct fdo_hal_ops {
 	uint64_t (*monotonic_ns)(void *os_ctx);
 	void     (*udelay)(void *os_ctx, uint32_t usec);
 	void     (*log)(void *os_ctx, int level, const char *fmt, ...);
+
+	/* Host-only virtual memory allocator (keeps metadata out of <4 GiB DMA32) */
+	void    *(*host_alloc)(void *os_ctx, size_t size);
+	void     (*host_free)(void *os_ctx, void *ptr, size_t size);
 };
 
 #endif /* FDO_CORE_HAL_H */

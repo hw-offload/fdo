@@ -23,14 +23,39 @@
 
 static uint16_t g_family_id;
 
+static bool attr_ok(const struct nlattr *attr, enum mnl_attr_data_type type)
+{
+	return mnl_attr_validate(attr, type) >= 0;
+}
+
+static bool parse_port_id_u8(const char *s, uint8_t *out)
+{
+	char *end = NULL;
+	unsigned long val;
+
+	if (!s || *s == '\0' || *s == '-' || *s == '+')
+		return false;
+	errno = 0;
+	val = strtoul(s, &end, 0);
+	if (errno != 0 || !end || *end != '\0' || val > 0xffUL)
+		return false;
+	*out = (uint8_t)val;
+	return true;
+}
+
 static int resolve_family_cb(const struct nlmsghdr *nlh, void *data)
 {
 	struct nlattr *attr;
-	struct genlmsghdr *genl = mnl_nlmsg_get_payload(nlh);
+	struct genlmsghdr *genl;
 	uint16_t *fam = data;
 
+	if (mnl_nlmsg_get_payload_len(nlh) < sizeof(*genl))
+		return MNL_CB_ERROR;
+	genl = mnl_nlmsg_get_payload(nlh);
+
 	mnl_attr_for_each(attr, nlh, sizeof(*genl)) {
-		if (mnl_attr_get_type(attr) == CTRL_ATTR_FAMILY_ID)
+		if (mnl_attr_get_type(attr) == CTRL_ATTR_FAMILY_ID &&
+		    attr_ok(attr, MNL_TYPE_U16))
 			*fam = mnl_attr_get_u16(attr);
 	}
 	return MNL_CB_OK;
@@ -85,43 +110,56 @@ static int parse_info_nest(const struct nlattr *nest)
 	mnl_attr_for_each_nested(attr, nest) {
 		switch (mnl_attr_get_type(attr)) {
 		case FDO_INFO_ATTR_DRIVER_VERSION:
-			ver = mnl_attr_get_str(attr);
+			if (attr_ok(attr, MNL_TYPE_NUL_STRING))
+				ver = mnl_attr_get_str(attr);
 			break;
 		case FDO_INFO_ATTR_GENL_VERSION:
-			genl_ver = mnl_attr_get_u32(attr);
+			if (attr_ok(attr, MNL_TYPE_U32))
+				genl_ver = mnl_attr_get_u32(attr);
 			break;
 		case FDO_INFO_ATTR_UCODE_FAMILY:
-			ufam = mnl_attr_get_u16(attr);
+			if (attr_ok(attr, MNL_TYPE_U16))
+				ufam = mnl_attr_get_u16(attr);
 			break;
 		case FDO_INFO_ATTR_UCODE_MAJOR:
-			umaj = mnl_attr_get_u8(attr);
+			if (attr_ok(attr, MNL_TYPE_U8))
+				umaj = mnl_attr_get_u8(attr);
 			break;
 		case FDO_INFO_ATTR_UCODE_MINOR:
-			umin = mnl_attr_get_u8(attr);
+			if (attr_ok(attr, MNL_TYPE_U8))
+				umin = mnl_attr_get_u8(attr);
 			break;
 		case FDO_INFO_ATTR_UCODE_PATCH:
-			upatch = mnl_attr_get_u16(attr);
+			if (attr_ok(attr, MNL_TYPE_U16))
+				upatch = mnl_attr_get_u16(attr);
 			break;
 		case FDO_INFO_ATTR_CAPABILITIES:
-			caps = mnl_attr_get_u64(attr);
+			if (attr_ok(attr, MNL_TYPE_U64))
+				caps = mnl_attr_get_u64(attr);
 			break;
 		case FDO_INFO_ATTR_NUM_FMAN:
-			nfman = mnl_attr_get_u32(attr);
+			if (attr_ok(attr, MNL_TYPE_U32))
+				nfman = mnl_attr_get_u32(attr);
 			break;
 		case FDO_INFO_ATTR_NUM_FLOWS:
-			nflows = mnl_attr_get_u32(attr);
+			if (attr_ok(attr, MNL_TYPE_U32))
+				nflows = mnl_attr_get_u32(attr);
 			break;
 		case FDO_INFO_ATTR_MAX_FLOWS:
-			mflows = mnl_attr_get_u32(attr);
+			if (attr_ok(attr, MNL_TYPE_U32))
+				mflows = mnl_attr_get_u32(attr);
 			break;
 		case FDO_INFO_ATTR_POLICY_EPOCH:
-			epoch = mnl_attr_get_u64(attr);
+			if (attr_ok(attr, MNL_TYPE_U64))
+				epoch = mnl_attr_get_u64(attr);
 			break;
 		case FDO_INFO_ATTR_REVOKE_STATE:
-			rstate = mnl_attr_get_u8(attr);
+			if (attr_ok(attr, MNL_TYPE_U8))
+				rstate = mnl_attr_get_u8(attr);
 			break;
 		case FDO_INFO_ATTR_UNRESOLVED_FLOWS:
-			unres = mnl_attr_get_u32(attr);
+			if (attr_ok(attr, MNL_TYPE_U32))
+				unres = mnl_attr_get_u32(attr);
 			break;
 		default:
 			break;
@@ -146,13 +184,16 @@ static int parse_muram_nest(const struct nlattr *nest)
 	mnl_attr_for_each_nested(attr, nest) {
 		switch (mnl_attr_get_type(attr)) {
 		case FDO_MURAM_ATTR_TOTAL_BYTES:
-			total = mnl_attr_get_u32(attr);
+			if (attr_ok(attr, MNL_TYPE_U32))
+				total = mnl_attr_get_u32(attr);
 			break;
 		case FDO_MURAM_ATTR_FREE_BYTES:
-			free_b = mnl_attr_get_u32(attr);
+			if (attr_ok(attr, MNL_TYPE_U32))
+				free_b = mnl_attr_get_u32(attr);
 			break;
 		case FDO_MURAM_ATTR_FLOW_TABLE_BYTES:
-			flow_b = mnl_attr_get_u32(attr);
+			if (attr_ok(attr, MNL_TYPE_U32))
+				flow_b = mnl_attr_get_u32(attr);
 			break;
 		default:
 			break;
@@ -176,124 +217,185 @@ static void fmt_ip(const void *raw, size_t len, uint16_t l3, char *out, size_t o
 	}
 }
 
-static int parse_flow_nest(const struct nlattr *nest)
+struct flow_accum {
+	uint64_t id, pkts, bytes;
+	uint32_t iif, oif, hw_id;
+	uint16_t l3, sport, dport;
+	uint8_t  l4, offloaded, port_id, nat_flags;
+	const void *src_raw, *dst_raw;
+	size_t src_len, dst_len;
+};
+
+static void parse_flow_attr(const struct nlattr *attr, struct flow_accum *f)
 {
-	struct nlattr *attr;
-	uint64_t id = 0, pkts = 0, bytes = 0;
-	uint32_t iif = 0, oif = 0, hw_id = 0;
-	uint16_t l3 = 0, sport = 0, dport = 0;
-	uint8_t l4 = 0, offloaded = 0, port_id = 0, nat_flags = 0;
+	switch (mnl_attr_get_type(attr)) {
+	case FDO_FLOW_ATTR_ID:
+		if (attr_ok(attr, MNL_TYPE_U64))
+			f->id = mnl_attr_get_u64(attr);
+		break;
+	case FDO_FLOW_ATTR_L3_PROTO:
+		if (attr_ok(attr, MNL_TYPE_U16))
+			f->l3 = mnl_attr_get_u16(attr);
+		break;
+	case FDO_FLOW_ATTR_L4_PROTO:
+		if (attr_ok(attr, MNL_TYPE_U8))
+			f->l4 = mnl_attr_get_u8(attr);
+		break;
+	case FDO_FLOW_ATTR_SRC_IP:
+		f->src_raw = mnl_attr_get_payload(attr);
+		f->src_len = mnl_attr_get_payload_len(attr);
+		break;
+	case FDO_FLOW_ATTR_DST_IP:
+		f->dst_raw = mnl_attr_get_payload(attr);
+		f->dst_len = mnl_attr_get_payload_len(attr);
+		break;
+	case FDO_FLOW_ATTR_SPORT:
+		if (attr_ok(attr, MNL_TYPE_U16))
+			f->sport = ntohs(mnl_attr_get_u16(attr));
+		break;
+	case FDO_FLOW_ATTR_DPORT:
+		if (attr_ok(attr, MNL_TYPE_U16))
+			f->dport = ntohs(mnl_attr_get_u16(attr));
+		break;
+	case FDO_FLOW_ATTR_IIF:
+		if (attr_ok(attr, MNL_TYPE_U32))
+			f->iif = mnl_attr_get_u32(attr);
+		break;
+	case FDO_FLOW_ATTR_OIF:
+		if (attr_ok(attr, MNL_TYPE_U32))
+			f->oif = mnl_attr_get_u32(attr);
+		break;
+	case FDO_FLOW_ATTR_PACKETS:
+		if (attr_ok(attr, MNL_TYPE_U64))
+			f->pkts = mnl_attr_get_u64(attr);
+		break;
+	case FDO_FLOW_ATTR_BYTES:
+		if (attr_ok(attr, MNL_TYPE_U64))
+			f->bytes = mnl_attr_get_u64(attr);
+		break;
+	case FDO_FLOW_ATTR_HW_FLOW_ID:
+		if (attr_ok(attr, MNL_TYPE_U32))
+			f->hw_id = mnl_attr_get_u32(attr);
+		break;
+	case FDO_FLOW_ATTR_OFFLOADED:
+		if (attr_ok(attr, MNL_TYPE_U8))
+			f->offloaded = mnl_attr_get_u8(attr);
+		break;
+	case FDO_FLOW_ATTR_PORT_ID:
+		if (attr_ok(attr, MNL_TYPE_U8))
+			f->port_id = mnl_attr_get_u8(attr);
+		break;
+	case FDO_FLOW_ATTR_NAT_FLAGS:
+		if (attr_ok(attr, MNL_TYPE_U8))
+			f->nat_flags = mnl_attr_get_u8(attr);
+		break;
+	default:
+		break;
+	}
+}
+
+static void print_flow_accum(const struct flow_accum *f)
+{
 	char src_s[INET6_ADDRSTRLEN] = "-";
 	char dst_s[INET6_ADDRSTRLEN] = "-";
-	const void *src_raw = NULL, *dst_raw = NULL;
-	size_t src_len = 0, dst_len = 0;
 
-	mnl_attr_for_each_nested(attr, nest) {
-		switch (mnl_attr_get_type(attr)) {
-		case FDO_FLOW_ATTR_ID:
-			id = mnl_attr_get_u64(attr);
-			break;
-		case FDO_FLOW_ATTR_L3_PROTO:
-			l3 = mnl_attr_get_u16(attr);
-			break;
-		case FDO_FLOW_ATTR_L4_PROTO:
-			l4 = mnl_attr_get_u8(attr);
-			break;
-		case FDO_FLOW_ATTR_SRC_IP:
-			src_raw = mnl_attr_get_payload(attr);
-			src_len = mnl_attr_get_payload_len(attr);
-			break;
-		case FDO_FLOW_ATTR_DST_IP:
-			dst_raw = mnl_attr_get_payload(attr);
-			dst_len = mnl_attr_get_payload_len(attr);
-			break;
-		case FDO_FLOW_ATTR_SPORT:
-			sport = ntohs(mnl_attr_get_u16(attr));
-			break;
-		case FDO_FLOW_ATTR_DPORT:
-			dport = ntohs(mnl_attr_get_u16(attr));
-			break;
-		case FDO_FLOW_ATTR_IIF:
-			iif = mnl_attr_get_u32(attr);
-			break;
-		case FDO_FLOW_ATTR_OIF:
-			oif = mnl_attr_get_u32(attr);
-			break;
-		case FDO_FLOW_ATTR_PACKETS:
-			pkts = mnl_attr_get_u64(attr);
-			break;
-		case FDO_FLOW_ATTR_BYTES:
-			bytes = mnl_attr_get_u64(attr);
-			break;
-		case FDO_FLOW_ATTR_HW_FLOW_ID:
-			hw_id = mnl_attr_get_u32(attr);
-			break;
-		case FDO_FLOW_ATTR_OFFLOADED:
-			offloaded = mnl_attr_get_u8(attr);
-			break;
-		case FDO_FLOW_ATTR_PORT_ID:
-			port_id = mnl_attr_get_u8(attr);
-			break;
-		case FDO_FLOW_ATTR_NAT_FLAGS:
-			nat_flags = mnl_attr_get_u8(attr);
-			break;
-		default:
-			break;
-		}
-	}
-
-	if (src_raw)
-		fmt_ip(src_raw, src_len, l3, src_s, sizeof(src_s));
-	if (dst_raw)
-		fmt_ip(dst_raw, dst_len, l3, dst_s, sizeof(dst_s));
+	if (f->src_raw)
+		fmt_ip(f->src_raw, f->src_len, f->l3, src_s, sizeof(src_s));
+	if (f->dst_raw)
+		fmt_ip(f->dst_raw, f->dst_len, f->l3, dst_s, sizeof(dst_s));
 
 	printf("id=0x%" PRIx64 " hw=%u off=%u port=0x%02x l3=0x%04x l4=%u "
 	       "%s:%u -> %s:%u iif=%u oif=%u pkts=%" PRIu64 " bytes=%" PRIu64 " nat=0x%x\n",
-	       id, hw_id, offloaded, port_id, l3, l4,
-	       src_s, sport, dst_s, dport, iif, oif, pkts, bytes, nat_flags);
+	       f->id, f->hw_id, f->offloaded, f->port_id, f->l3, f->l4,
+	       src_s, f->sport, dst_s, f->dport, f->iif, f->oif,
+	       f->pkts, f->bytes, f->nat_flags);
+}
+
+/* FDO_CMD_DUMP_FLOWS / FDO_CMD_GET_FLOW emit flat top-level FDO_FLOW_ATTR_* */
+static int parse_flow_msg(const struct nlmsghdr *nlh)
+{
+	struct nlattr *attr;
+	struct genlmsghdr *genl;
+	struct flow_accum f;
+
+	if (mnl_nlmsg_get_payload_len(nlh) < sizeof(*genl))
+		return MNL_CB_ERROR;
+	genl = mnl_nlmsg_get_payload(nlh);
+	memset(&f, 0, sizeof(f));
+
+	mnl_attr_for_each(attr, nlh, sizeof(*genl))
+		parse_flow_attr(attr, &f);
+
+	print_flow_accum(&f);
+	return MNL_CB_OK;
+}
+
+static int parse_flow_nest(const struct nlattr *nest)
+{
+	struct nlattr *attr;
+	struct flow_accum f;
+
+	memset(&f, 0, sizeof(f));
+	mnl_attr_for_each_nested(attr, nest)
+		parse_flow_attr(attr, &f);
+	print_flow_accum(&f);
 	return MNL_CB_OK;
 }
 
 static int parse_port_stats_msg(const struct nlmsghdr *nlh)
 {
 	struct nlattr *attr;
-	struct genlmsghdr *genl = mnl_nlmsg_get_payload(nlh);
+	struct genlmsghdr *genl;
 	const char *ifname = "?";
 	uint32_t ifindex = 0;
 	uint64_t hw_rx_p = 0, hw_rx_b = 0, hw_tx_p = 0, hw_tx_b = 0;
 	uint64_t cpu_rx_p = 0, cpu_rx_b = 0, cpu_tx_p = 0, cpu_tx_b = 0;
 
+	if (mnl_nlmsg_get_payload_len(nlh) < sizeof(*genl))
+		return MNL_CB_ERROR;
+	genl = mnl_nlmsg_get_payload(nlh);
+
 	mnl_attr_for_each(attr, nlh, sizeof(*genl)) {
 		switch (mnl_attr_get_type(attr)) {
 		case FDO_PORT_STATS_ATTR_IFINDEX:
-			ifindex = mnl_attr_get_u32(attr);
+			if (attr_ok(attr, MNL_TYPE_U32))
+				ifindex = mnl_attr_get_u32(attr);
 			break;
 		case FDO_PORT_STATS_ATTR_IFNAME:
-			ifname = mnl_attr_get_str(attr);
+			if (attr_ok(attr, MNL_TYPE_NUL_STRING))
+				ifname = mnl_attr_get_str(attr);
 			break;
 		case FDO_PORT_STATS_ATTR_HW_RX_PACKETS:
-			hw_rx_p = mnl_attr_get_u64(attr);
+			if (attr_ok(attr, MNL_TYPE_U64))
+				hw_rx_p = mnl_attr_get_u64(attr);
 			break;
 		case FDO_PORT_STATS_ATTR_HW_RX_BYTES:
-			hw_rx_b = mnl_attr_get_u64(attr);
+			if (attr_ok(attr, MNL_TYPE_U64))
+				hw_rx_b = mnl_attr_get_u64(attr);
 			break;
 		case FDO_PORT_STATS_ATTR_HW_TX_PACKETS:
-			hw_tx_p = mnl_attr_get_u64(attr);
+			if (attr_ok(attr, MNL_TYPE_U64))
+				hw_tx_p = mnl_attr_get_u64(attr);
 			break;
 		case FDO_PORT_STATS_ATTR_HW_TX_BYTES:
-			hw_tx_b = mnl_attr_get_u64(attr);
+			if (attr_ok(attr, MNL_TYPE_U64))
+				hw_tx_b = mnl_attr_get_u64(attr);
 			break;
 		case FDO_PORT_STATS_ATTR_CPU_RX_PACKETS:
-			cpu_rx_p = mnl_attr_get_u64(attr);
+			if (attr_ok(attr, MNL_TYPE_U64))
+				cpu_rx_p = mnl_attr_get_u64(attr);
 			break;
 		case FDO_PORT_STATS_ATTR_CPU_RX_BYTES:
-			cpu_rx_b = mnl_attr_get_u64(attr);
+			if (attr_ok(attr, MNL_TYPE_U64))
+				cpu_rx_b = mnl_attr_get_u64(attr);
 			break;
 		case FDO_PORT_STATS_ATTR_CPU_TX_PACKETS:
-			cpu_tx_p = mnl_attr_get_u64(attr);
+			if (attr_ok(attr, MNL_TYPE_U64))
+				cpu_tx_p = mnl_attr_get_u64(attr);
 			break;
 		case FDO_PORT_STATS_ATTR_CPU_TX_BYTES:
-			cpu_tx_b = mnl_attr_get_u64(attr);
+			if (attr_ok(attr, MNL_TYPE_U64))
+				cpu_tx_b = mnl_attr_get_u64(attr);
 			break;
 		default:
 			break;
@@ -311,11 +413,17 @@ static int parse_port_stats_msg(const struct nlmsghdr *nlh)
 static int reply_cb(const struct nlmsghdr *nlh, void *data)
 {
 	struct nlattr *attr;
-	struct genlmsghdr *genl = mnl_nlmsg_get_payload(nlh);
+	struct genlmsghdr *genl;
 	(void)data;
+
+	if (mnl_nlmsg_get_payload_len(nlh) < sizeof(*genl))
+		return MNL_CB_ERROR;
+	genl = mnl_nlmsg_get_payload(nlh);
 
 	if (genl->cmd == FDO_CMD_GET_PORT_STATS)
 		return parse_port_stats_msg(nlh);
+	if (genl->cmd == FDO_CMD_DUMP_FLOWS || genl->cmd == FDO_CMD_GET_FLOW)
+		return parse_flow_msg(nlh);
 
 	mnl_attr_for_each(attr, nlh, sizeof(*genl)) {
 		switch (mnl_attr_get_type(attr)) {
@@ -382,7 +490,7 @@ static void usage(const char *prog)
 		"  muram                         Query MURAM arena accounting\n"
 		"  flows                         Dump all hardware-offloaded flows\n"
 		"  port-stats                    Dump per-interface HW vs CPU traffic split\n"
-		"  engage <port_id> [v4|v6|both] Engage FMan HW port (hex or decimal)\n"
+		"  engage <port_id> [v4|v6|both] Engage FMan HW port (hex or decimal, 0..255)\n"
 		"  disengage <port_id>           Disengage FMan HW port back to S0\n"
 		"  flush-flows                   Flush all hardware-offloaded flows\n",
 		prog);
@@ -391,6 +499,7 @@ static void usage(const char *prog)
 int main(int argc, char **argv)
 {
 	struct mnl_socket *nl;
+	uint8_t pid;
 	int rc;
 
 	if (argc < 2 || strcmp(argv[1], "-h") == 0 ||
@@ -429,8 +538,12 @@ int main(int argc, char **argv)
 	} else if (strcmp(argv[1], "flush-flows") == 0) {
 		rc = send_cmd(nl, FDO_CMD_FLUSH_FLOWS, NLM_F_ACK, false, 0, false, 0);
 	} else if (strcmp(argv[1], "engage") == 0 && argc >= 3) {
-		unsigned long pid = strtoul(argv[2], NULL, 0);
 		uint8_t fam = FDO_FAM_V4 | FDO_FAM_V6;
+		if (!parse_port_id_u8(argv[2], &pid)) {
+			fprintf(stderr, "fdo-ctl: invalid port_id '%s' (expected 0..255)\n", argv[2]);
+			mnl_socket_close(nl);
+			return 2;
+		}
 		if (argc >= 4) {
 			if (strcmp(argv[3], "v4") == 0)
 				fam = FDO_FAM_V4;
@@ -442,12 +555,14 @@ int main(int argc, char **argv)
 				return 2;
 			}
 		}
-		rc = send_cmd(nl, FDO_CMD_ENGAGE, NLM_F_ACK, true, (uint8_t)pid,
-			      true, fam);
+		rc = send_cmd(nl, FDO_CMD_ENGAGE, NLM_F_ACK, true, pid, true, fam);
 	} else if (strcmp(argv[1], "disengage") == 0 && argc >= 3) {
-		unsigned long pid = strtoul(argv[2], NULL, 0);
-		rc = send_cmd(nl, FDO_CMD_DISENGAGE, NLM_F_ACK, true, (uint8_t)pid,
-			      false, 0);
+		if (!parse_port_id_u8(argv[2], &pid)) {
+			fprintf(stderr, "fdo-ctl: invalid port_id '%s' (expected 0..255)\n", argv[2]);
+			mnl_socket_close(nl);
+			return 2;
+		}
+		rc = send_cmd(nl, FDO_CMD_DISENGAGE, NLM_F_ACK, true, pid, false, 0);
 	} else {
 		usage(argv[0]);
 		mnl_socket_close(nl);

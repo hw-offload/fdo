@@ -177,6 +177,8 @@ FdoHalOps._fields_ = [
     ("monotonic_ns", ctypes.c_void_p),
     ("udelay", ctypes.c_void_p),
     ("log", ctypes.c_void_p),
+    ("host_alloc", ctypes.c_void_p),
+    ("host_free", ctypes.c_void_p),
 ]
 
 

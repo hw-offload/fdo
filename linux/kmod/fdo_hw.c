@@ -1983,8 +1983,9 @@ static void fdo_fq_probe_one(unsigned int slot, u32 ifindex, int set,
 		pr_info("fdo: FQ-PROBE slot=%u ifindex=%u%s fqid=0x%x state=0x%02x frm_cnt=%u byte_cnt=%u fqd_link=0x%x\n",
 			slot, ifindex, tag, fqid,
 			np.state & QM_MCR_NP_STATE_MASK,
-			qm_mcr_np_get(&np, frm_cnt), np.byte_cnt,
-			qm_mcr_np_get(&np, fqd_link));
+			be32_to_cpu(np.frm_cnt) & qm_mcr_frm_cnt_mask,
+			be32_to_cpu(np.byte_cnt),
+			be32_to_cpu(np.fqd_link) & qm_mcr_fqd_link_mask);
 }
 
 static int fdo_fq_probe_set(const char *val, const struct kernel_param *kp)

@@ -7,8 +7,9 @@
 
 #define FDO_SOFT_PARSER_SRAM_BYTES 2048U /* Dedicated 2 KiB SRAM (not MURAM) */
 #define FDO_SOFT_PARSER_BASE_OFF   0x000C7000U
-#define FDO_FMPR_RPIMAC_OFF        (FDO_SOFT_PARSER_BASE_OFF + 0x04U)
+#define FDO_FMPR_RPIMAC_OFF        (FDO_SOFT_PARSER_BASE_OFF + 0x844U)
 #define FDO_FMPR_RPIMAC_EN         (1U << 0)
+#define FDO_FMPR_RPIMAC_PSTAT      (1U << 8)
 
 struct fdo_sp_image {
 	const uint8_t *code;

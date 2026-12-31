@@ -164,6 +164,7 @@ int fdo_210_dscp_fqid_map_write(const struct fdo_hal_ops *hal,
 int fdo_210_int_buf_acquire(const struct fdo_hal_ops *hal,
 			    struct fdo_210_int_buf *ibuf)
 {
+	uint64_t flags;
 	size_t payload_size, raw_size;
 	int32_t raw_off;
 	uint32_t aligned_off, stats_off, frag_off;
@@ -173,10 +174,13 @@ int fdo_210_int_buf_acquire(const struct fdo_hal_ops *hal,
 	if (!hal->muram_alloc || !hal->muram_memset || !hal->muram_memcpy_to)
 		return FDO_EOPNOTSUPP;
 
+	fe_lock(hal, &flags);
 	if (ibuf->refcount > 0U) {
 		ibuf->refcount++;
+		fe_unlock(hal, flags);
 		return FDO_OK;
 	}
+	fe_unlock(hal, flags);
 
 	payload_size = FDO_EHASH_INT_BUF_TOTAL +
 		       FDO_EHASH_STATS_SCRATCH_SIZE +
@@ -207,6 +211,15 @@ int fdo_210_int_buf_acquire(const struct fdo_hal_ops *hal,
 	muram_write_be16(hal, frag_off + 0U, 0x000cU);
 	muram_write_be32(hal, frag_off + 24U, 1U);
 
+	fe_lock(hal, &flags);
+	if (ibuf->refcount > 0U) {
+		/* Concurrent acquirer won; drop our duplicate allocation */
+		ibuf->refcount++;
+		fe_unlock(hal, flags);
+		if (hal->muram_free)
+			hal->muram_free(hal->os_ctx, raw_off, raw_size);
+		return FDO_OK;
+	}
 	ibuf->raw_off = raw_off;
 	ibuf->raw_size = raw_size;
 	ibuf->aligned_off = aligned_off;
@@ -214,19 +227,36 @@ int fdo_210_int_buf_acquire(const struct fdo_hal_ops *hal,
 	ibuf->frag_off = frag_off;
 	ibuf->refcount = 1U;
 	ibuf->pcp_verified = false;
+	fe_unlock(hal, flags);
 	return FDO_OK;
 }
 
 void fdo_210_int_buf_release(const struct fdo_hal_ops *hal,
 			     struct fdo_210_int_buf *ibuf)
 {
-	if (!hal || !ibuf || ibuf->refcount == 0U)
+	uint64_t flags;
+	int32_t raw_off = 0;
+	size_t raw_size = 0U;
+
+	if (!hal || !ibuf)
 		return;
-	if (--ibuf->refcount > 0U)
+
+	fe_lock(hal, &flags);
+	if (ibuf->refcount == 0U) {
+		fe_unlock(hal, flags);
 		return;
-	if (hal->muram_free && ibuf->raw_size > 0U)
-		hal->muram_free(hal->os_ctx, ibuf->raw_off, ibuf->raw_size);
+	}
+	if (--ibuf->refcount > 0U) {
+		fe_unlock(hal, flags);
+		return;
+	}
+	raw_off = ibuf->raw_off;
+	raw_size = ibuf->raw_size;
 	fdo_memzero(ibuf, sizeof(*ibuf));
+	fe_unlock(hal, flags);
+
+	if (hal->muram_free && raw_size > 0U)
+		hal->muram_free(hal->os_ctx, raw_off, raw_size);
 }
 
 /* ── 2. FE descriptors & en_exthash_node MURAM root AD encoders ───────── */
@@ -237,7 +267,7 @@ int fdo_210_encode_exthash_node(uint64_t table_dma, uint8_t key_size,
 {
 	uint32_t ibp, gmo;
 
-	if (!out_ad || key_size == 0U || key_size > 0x3fU || hash_shift > 0x7U ||
+	if (!out_ad || key_size == 0U || key_size > 0x3fU || hash_shift > 6U ||
 	    hash_mask_bits == 0U || hash_mask_bits > 15U)
 		return FDO_EINVAL;
 	if (table_dma >= FDO_FMAN_DMA32_LIMIT || int_buf_off == 0U ||
@@ -300,7 +330,7 @@ int fdo_210_fe_desc_encode(uint32_t type, uint32_t ws_off, uint32_t flags,
 	case FDO_FE_TYPE_TRANSITION:
 		*out_word_cnt = FDO_FE_TRANSITION_SIZE / 4U;
 		if (!next_from_ws)
-			out_words[2] = next_fe_off;
+			out_words[1] = next_fe_off;
 		return FDO_OK;
 	default:
 		return FDO_EINVAL;
@@ -413,6 +443,8 @@ int fdo_210_port_workspace_destroy(const struct fdo_hal_ops *hal,
 		return FDO_EINVAL;
 	if (!hal->muram_memcpy_to || !hal->muram_memcpy_from || !hal->muram_free)
 		return FDO_EOPNOTSUPP;
+	if (!hal->hc_inv0_sync)
+		return FDO_ENODEV; /* F-310: fail closed without INV0 SYNC barrier */
 
 	/* F-291: verify workspace ownership before mutating params page */
 	live_idx = muram_read_be32(hal, ws->params_page_off + FDO_PP_FE_MGMT_IDX_OFF);
@@ -431,11 +463,9 @@ int fdo_210_port_workspace_destroy(const struct fdo_hal_ops *hal,
 	/* F-310: FM_CTL INV0 SYNC barrier before releasing silicon-referenced MURAM */
 	if (hal->dma_wmb)
 		hal->dma_wmb(hal->os_ctx);
-	if (hal->hc_inv0_sync) {
-		rc = hal->hc_inv0_sync(hal->os_ctx);
-		if (rc != FDO_OK)
-			return rc; /* Fail-closed: retain MURAM ownership! */
-	}
+	rc = hal->hc_inv0_sync(hal->os_ctx);
+	if (rc != FDO_OK)
+		return rc; /* Fail-closed: retain MURAM ownership */
 
 	hal->muram_free(hal->os_ctx, ws->mgmt_off, ws->mgmt_size);
 	hal->muram_free(hal->os_ctx, ws->pool_raw_off, ws->pool_raw_size);
@@ -483,10 +513,10 @@ static int ehash_sync_with_retry(const struct fdo_hal_ops *hal,
 	uint32_t attempt;
 	int rc = FDO_OK;
 
+	if (!hal->hc_inv0_sync)
+		return FDO_ENODEV; /* Fail closed: never reclaim live DMA without SYNC */
 	if (hal->dma_wmb)
 		hal->dma_wmb(hal->os_ctx);
-	if (!hal->hc_inv0_sync)
-		return FDO_OK;
 
 	for (attempt = 0U; attempt < FDO_EHASH_SYNC_TRIES; attempt++) {
 		rc = hal->hc_inv0_sync(hal->os_ctx);
@@ -527,9 +557,28 @@ static void ehash_cu_chain_quarantine_locked(struct fdo_ehash_table *tbl, int32_
 	}
 }
 
+static void ehash_write_bucket_head_locked(const struct fdo_hal_ops *hal,
+					   struct fdo_ehash_table *tbl,
+					   uint16_t bucket_idx,
+					   uint64_t next_entry_dma)
+{
+	size_t off = (size_t)bucket_idx * FDO_EHASH_BUCKET_SIZE;
+	uint8_t *slot = (uint8_t *)tbl->buckets_dma.cpu_addr + off;
+
+	/* F-173: order record/CU writes before single atomic 64-bit head store */
+	if (hal->dma_wmb)
+		hal->dma_wmb(hal->os_ctx);
+	fdo_write_be64_atomic(slot, next_entry_dma);
+	fdo_write_be64_atomic(slot + 8U, 0ULL);
+	if (hal->dma_sync_for_device)
+		hal->dma_sync_for_device(hal->os_ctx, &tbl->buckets_dma,
+					 off, FDO_EHASH_BUCKET_SIZE);
+}
+
 /*
  * Rebuild bucket @bucket_idx from tbl->bucket_flow_heads[bucket_idx], optionally
- * excluding @skip_slot, and publish the new head via one 64-bit big-endian store.
+ * excluding @skip_slot (and any FDO_EHASH_SLOT_DELETING slots), and publish the
+ * new head via one atomic 64-bit big-endian store.
  * Returns any replaced CU chain head in *@old_cu_out (caller must SYNC before freeing).
  */
 static int ehash_bucket_publish(const struct fdo_hal_ops *hal,
@@ -544,14 +593,14 @@ static int ehash_bucket_publish(const struct fdo_hal_ops *hal,
 	int32_t new_cu_head = -1, cu_tail = -1;
 	int32_t cu_list_arr[64];
 	uint64_t head_dma = 0ULL;
-	int rc;
 
 	*old_cu_out = -1;
 
 	fe_lock(hal, &flags);
 	cur = tbl->bucket_flow_heads[bucket_idx];
 	while (cur >= 0) {
-		if (cur != skip_slot) {
+		if (cur != skip_slot &&
+		    tbl->flow_meta[cur].state == FDO_EHASH_SLOT_ACTIVE) {
 			only = cur;
 			n++;
 		}
@@ -599,7 +648,8 @@ static int ehash_bucket_publish(const struct fdo_hal_ops *hal,
 		k = 0U;
 		cur = tbl->bucket_flow_heads[bucket_idx];
 		while (cur >= 0) {
-			if (cur != skip_slot) {
+			if (cur != skip_slot &&
+			    tbl->flow_meta[cur].state == FDO_EHASH_SLOT_ACTIVE) {
 				uint32_t rem = n - i * per;
 				uint32_t m = rem < per ? rem : per;
 				uint8_t *node = ehash_cu_va(tbl, (uint32_t)cu_list_arr[i]);
@@ -640,15 +690,7 @@ static int ehash_bucket_publish(const struct fdo_hal_ops *hal,
 		head_dma = ehash_cu_dma(tbl, (uint32_t)cu_list_arr[0]);
 	}
 
-	/* F-173: order record & CU node writes before publishing the bucket head */
-	rc = fdo_210_ehash_bucket_head_write(hal, tbl, bucket_idx, head_dma);
-	if (rc != FDO_OK) {
-		if (new_cu_head >= 0)
-			ehash_cu_chain_free_locked(tbl, new_cu_head);
-		fe_unlock(hal, flags);
-		return rc;
-	}
-
+	ehash_write_bucket_head_locked(hal, tbl, bucket_idx, head_dma);
 	*old_cu_out = tbl->bucket_cu_heads[bucket_idx];
 	tbl->bucket_cu_heads[bucket_idx] = new_cu_head;
 	fe_unlock(hal, flags);
@@ -674,8 +716,11 @@ int fdo_210_ehash_table_create_slab(const struct fdo_hal_ops *hal,
 		return FDO_EINVAL;
 	if (num_buckets - 1U > FDO_EHASH_MASK_MAX)
 		return FDO_ERANGE;
-	if (key_size == 0U || key_size > FDO_EHASH_FLOW_KEY_MAX || hash_shift > 0x7U)
+	if (key_size == 0U || key_size > FDO_EHASH_FLOW_KEY_MAX || hash_shift > 6U)
 		return FDO_EINVAL;
+	if (max_flows > FDO_EHASH_MAX_SLAB_SLOTS ||
+	    max_cu_nodes > FDO_EHASH_MAX_SLAB_SLOTS)
+		return FDO_ERANGE;
 
 	fdo_memzero(out, sizeof(*out));
 	out->free_flow_head = -1;
@@ -726,18 +771,28 @@ int fdo_210_ehash_table_create_slab(const struct fdo_hal_ops *hal,
 		bcu_sz   = (size_t)num_buckets * sizeof(int32_t);
 		fmeta_sz = (size_t)max_flows * sizeof(struct fdo_ehash_flow_meta);
 		cmeta_sz = (size_t)max_cu_nodes * sizeof(struct fdo_ehash_cu_meta);
-		/* Align each sub-array to 8 bytes */
 		bflow_sz = (bflow_sz + 7U) & ~7U;
 		bcu_sz   = (bcu_sz + 7U) & ~7U;
 		fmeta_sz = (fmeta_sz + 7U) & ~7U;
 		meta_bytes = bflow_sz + bcu_sz + fmeta_sz + cmeta_sz;
 
-		rc = hal->dma32_alloc(hal->os_ctx, meta_bytes, 64U, &out->meta_dma);
-		if (rc != FDO_OK)
-			goto err_free;
-		fdo_memzero(out->meta_dma.cpu_addr, meta_bytes);
+		/* Prefer host virtual memory so metadata never consumes <4 GiB DMA32 */
+		if (hal->host_alloc) {
+			out->meta_host = hal->host_alloc(hal->os_ctx, meta_bytes);
+			if (!out->meta_host) {
+				rc = FDO_ENOMEM;
+				goto err_free;
+			}
+			out->meta_size = meta_bytes;
+			mptr = (uint8_t *)out->meta_host;
+		} else {
+			rc = hal->dma32_alloc(hal->os_ctx, meta_bytes, 64U, &out->meta_dma);
+			if (rc != FDO_OK)
+				goto err_free;
+			mptr = (uint8_t *)out->meta_dma.cpu_addr;
+		}
+		fdo_memzero(mptr, meta_bytes);
 
-		mptr = (uint8_t *)out->meta_dma.cpu_addr;
 		out->bucket_flow_heads = (int32_t *)mptr;
 		out->bucket_cu_heads   = (int32_t *)(mptr + bflow_sz);
 		out->flow_meta         = (struct fdo_ehash_flow_meta *)(mptr + bflow_sz + bcu_sz);
@@ -802,6 +857,8 @@ void fdo_210_ehash_table_destroy(const struct fdo_hal_ops *hal,
 {
 	if (!hal || !tbl)
 		return;
+	if (tbl->meta_host && hal->host_free)
+		hal->host_free(hal->os_ctx, tbl->meta_host, tbl->meta_size);
 	if (hal->dma32_free) {
 		if (tbl->meta_dma.cpu_addr)
 			hal->dma32_free(hal->os_ctx, &tbl->meta_dma);
@@ -820,9 +877,6 @@ int fdo_210_ehash_bucket_head_write(const struct fdo_hal_ops *hal,
 				    uint16_t bucket_idx,
 				    uint64_t next_entry_dma)
 {
-	size_t off;
-	uint8_t *slot;
-
 	if (!hal || !tbl || !tbl->buckets_dma.cpu_addr)
 		return FDO_EINVAL;
 	if ((uint32_t)bucket_idx >= tbl->num_buckets)
@@ -830,18 +884,7 @@ int fdo_210_ehash_bucket_head_write(const struct fdo_hal_ops *hal,
 	if (next_entry_dma >= FDO_FMAN_DMA32_LIMIT)
 		return FDO_ERANGE;
 
-	off = (size_t)bucket_idx * FDO_EHASH_BUCKET_SIZE;
-	slot = (uint8_t *)tbl->buckets_dma.cpu_addr + off;
-	if (hal->dma_wmb)
-		hal->dma_wmb(hal->os_ctx);
-	fdo_put_be64(slot, next_entry_dma);
-	fdo_put_be64(slot + 8U, 0ULL);
-
-	if (hal->dma_sync_for_device)
-		hal->dma_sync_for_device(hal->os_ctx, &tbl->buckets_dma,
-					 off, FDO_EHASH_BUCKET_SIZE);
-	if (hal->dma_wmb)
-		hal->dma_wmb(hal->os_ctx);
+	ehash_write_bucket_head_locked(hal, tbl, bucket_idx, next_entry_dma);
 	return FDO_OK;
 }
 
@@ -849,48 +892,83 @@ int fdo_210_ehash_recover(const struct fdo_hal_ops *hal,
 			  struct fdo_ehash_table *tbl)
 {
 	uint64_t flags;
-	int32_t qf, qc;
+	int32_t snap_qf, snap_qc;
+	uint32_t snap_qf_cnt, snap_qc_cnt;
 	int rc;
 
 	if (!hal || !tbl)
 		return FDO_EINVAL;
-	if (!tbl->poisoned)
+
+	/* Snapshot quarantine heads BEFORE SYNC so anything added mid-SYNC is kept */
+	fe_lock(hal, &flags);
+	if (!tbl->poisoned) {
+		fe_unlock(hal, flags);
 		return FDO_OK;
+	}
+	snap_qf = tbl->quar_flow_head;
+	snap_qc = tbl->quar_cu_head;
+	snap_qf_cnt = tbl->quarantined_flow_cnt;
+	snap_qc_cnt = tbl->quarantined_cu_cnt;
+	tbl->quar_flow_head = -1;
+	tbl->quar_cu_head = -1;
+	tbl->quarantined_flow_cnt = 0U;
+	tbl->quarantined_cu_cnt = 0U;
+	fe_unlock(hal, flags);
 
 	rc = ehash_sync_with_retry(hal, tbl);
-	if (rc != FDO_OK)
+	if (rc != FDO_OK) {
+		/* Re-attach snapshotted quarantine items fail-closed */
+		fe_lock(hal, &flags);
+		if (snap_qc >= 0) {
+			int32_t tail = snap_qc;
+			while (tbl->cu_meta[tail].next_in_chain >= 0)
+				tail = tbl->cu_meta[tail].next_in_chain;
+			tbl->cu_meta[tail].next_in_chain = tbl->quar_cu_head;
+			tbl->quar_cu_head = snap_qc;
+			tbl->quarantined_cu_cnt += snap_qc_cnt;
+		}
+		if (snap_qf >= 0) {
+			int32_t tail = snap_qf;
+			while (tbl->flow_meta[tail].next_q >= 0)
+				tail = tbl->flow_meta[tail].next_q;
+			tbl->flow_meta[tail].next_q = tbl->quar_flow_head;
+			tbl->quar_flow_head = snap_qf;
+			tbl->quarantined_flow_cnt += snap_qf_cnt;
+		}
+		tbl->poisoned = true;
+		fe_unlock(hal, flags);
 		return rc;
+	}
 
 	fe_lock(hal, &flags);
-	qc = tbl->quar_cu_head;
-	tbl->quar_cu_head = -1;
-	ehash_cu_chain_free_locked(tbl, qc);
-	tbl->quarantined_cu_cnt = 0U;
+	ehash_cu_chain_free_locked(tbl, snap_qc);
+	while (snap_qf >= 0) {
+		int32_t nxt = tbl->flow_meta[snap_qf].next_q;
 
-	qf = tbl->quar_flow_head;
-	tbl->quar_flow_head = -1;
-	while (qf >= 0) {
-		int32_t nxt = tbl->flow_meta[qf].next_q;
-
-		tbl->flow_meta[qf].state = FDO_EHASH_SLOT_FREE;
-		tbl->flow_meta[qf].next_in_bucket = -1;
-		tbl->flow_meta[qf].next_q = tbl->free_flow_head;
-		tbl->free_flow_head = qf;
-		qf = nxt;
+		tbl->flow_meta[snap_qf].state = FDO_EHASH_SLOT_FREE;
+		tbl->flow_meta[snap_qf].next_in_bucket = -1;
+		tbl->flow_meta[snap_qf].next_q = tbl->free_flow_head;
+		tbl->free_flow_head = snap_qf;
+		snap_qf = nxt;
 	}
-	tbl->quarantined_flow_cnt = 0U;
-	tbl->poisoned = false;
-	tbl->poison_clears++;
+	/* Only clear poisoned if nothing new was quarantined while SYNC ran */
+	if (tbl->quar_flow_head < 0 && tbl->quar_cu_head < 0) {
+		tbl->poisoned = false;
+		tbl->poison_clears++;
+	}
 	fe_unlock(hal, flags);
 	return FDO_OK;
 }
 
-int fdo_210_ehash_flow_lookup(const struct fdo_ehash_table *tbl,
+int fdo_210_ehash_flow_lookup(const struct fdo_hal_ops *hal,
+			      const struct fdo_ehash_table *tbl,
 			      const uint8_t *key, uint8_t key_size,
 			      uint32_t *out_slot_idx)
 {
+	uint64_t flags;
 	uint16_t bidx;
 	int32_t cur;
+	int rc = FDO_ENOENT;
 
 	if (!tbl || !key || !tbl->bucket_flow_heads || tbl->max_flows == 0U)
 		return FDO_EINVAL;
@@ -898,54 +976,49 @@ int fdo_210_ehash_flow_lookup(const struct fdo_ehash_table *tbl,
 		return FDO_EINVAL;
 
 	bidx = fdo_ehash_bucket_index(key, key_size, tbl->hash_shift, tbl->bucket_mask);
-	cur = tbl->bucket_flow_heads[bidx];
-	while (cur >= 0) {
-		const uint8_t *rec_key = ehash_rec_va(tbl, (uint32_t)cur) +
-					 FDO_EHASH_FLOW_KEY_OFF;
-		if (tbl->flow_meta[cur].key_size == key_size &&
-		    fdo_memcmp(rec_key, key, key_size) == 0) {
-			if (out_slot_idx)
-				*out_slot_idx = (uint32_t)cur;
-			return FDO_OK;
-		}
-		cur = tbl->flow_meta[cur].next_in_bucket;
-	}
-	return FDO_ENOENT;
-}
-
-int fdo_210_ehash_flow_delete(const struct fdo_hal_ops *hal,
-			      struct fdo_ehash_table *tbl,
-			      const uint8_t *key, uint8_t key_size)
-{
-	uint64_t flags;
-	uint16_t bidx;
-	int32_t cur, prev = -1, target = -1;
-	int32_t old_cu = -1;
-	int rc;
-
-	if (!hal || !tbl || !key || !tbl->bucket_flow_heads || tbl->max_flows == 0U)
-		return FDO_EINVAL;
-	if (key_size == 0U || key_size != tbl->key_size)
-		return FDO_EINVAL;
-	if (tbl->draining)
-		return FDO_EBUSY;
-
-	rc = fdo_210_ehash_recover(hal, tbl);
-	if (rc != FDO_OK)
-		return rc;
-
-	bidx = fdo_ehash_bucket_index(key, key_size, tbl->hash_shift, tbl->bucket_mask);
 	fe_lock(hal, &flags);
 	cur = tbl->bucket_flow_heads[bidx];
 	while (cur >= 0) {
 		const uint8_t *rec_key = ehash_rec_va(tbl, (uint32_t)cur) +
 					 FDO_EHASH_FLOW_KEY_OFF;
-		if (tbl->flow_meta[cur].key_size == key_size &&
+		if (tbl->flow_meta[cur].state == FDO_EHASH_SLOT_ACTIVE &&
+		    tbl->flow_meta[cur].key_size == key_size &&
 		    fdo_memcmp(rec_key, key, key_size) == 0) {
+			if (out_slot_idx)
+				*out_slot_idx = (uint32_t)cur;
+			rc = FDO_OK;
+			break;
+		}
+		cur = tbl->flow_meta[cur].next_in_bucket;
+	}
+	fe_unlock(hal, flags);
+	return rc;
+}
+
+static int ehash_flow_delete_bidx(const struct fdo_hal_ops *hal,
+				  struct fdo_ehash_table *tbl,
+				  uint16_t bidx, const uint8_t *key,
+				  uint8_t key_size)
+{
+	uint64_t flags;
+	int32_t cur, prev = -1, target = -1;
+	int32_t old_cu = -1;
+	bool unlinked = false;
+	int rc;
+
+	fe_lock(hal, &flags);
+	cur = tbl->bucket_flow_heads[bidx];
+	while (cur >= 0) {
+		const uint8_t *rec_key = ehash_rec_va(tbl, (uint32_t)cur) +
+					 FDO_EHASH_FLOW_KEY_OFF;
+		if (tbl->flow_meta[cur].state == FDO_EHASH_SLOT_ACTIVE &&
+		    tbl->flow_meta[cur].key_size == key_size &&
+		    fdo_memcmp(rec_key, key, key_size) == 0) {
+			/* Atomically claim slot deletion to prevent TOCTOU double-free */
+			tbl->flow_meta[cur].state = FDO_EHASH_SLOT_DELETING;
 			target = cur;
 			break;
 		}
-		prev = cur;
 		cur = tbl->flow_meta[cur].next_in_bucket;
 	}
 	fe_unlock(hal, flags);
@@ -955,16 +1028,15 @@ int fdo_210_ehash_flow_delete(const struct fdo_hal_ops *hal,
 
 	rc = ehash_bucket_publish(hal, tbl, bidx, target, &old_cu);
 	if (rc != FDO_OK) {
-		/* F-269 fallback: take bucket out of hardware so software handles it */
-		(void)fdo_210_ehash_bucket_head_write(hal, tbl, bidx, 0ULL);
+		/* F-269 fallback: take bucket out of hardware under fe_lock */
 		fe_lock(hal, &flags);
+		ehash_write_bucket_head_locked(hal, tbl, bidx, 0ULL);
 		old_cu = tbl->bucket_cu_heads[bidx];
 		tbl->bucket_cu_heads[bidx] = -1;
 		fe_unlock(hal, flags);
 	}
 
 	fe_lock(hal, &flags);
-	/* Re-walk to unlink target cleanly */
 	prev = -1;
 	cur = tbl->bucket_flow_heads[bidx];
 	while (cur >= 0 && cur != target) {
@@ -979,8 +1051,12 @@ int fdo_210_ehash_flow_delete(const struct fdo_hal_ops *hal,
 		tbl->flow_meta[target].next_in_bucket = -1;
 		if (tbl->active_entries > 0U)
 			tbl->active_entries--;
+		unlinked = true;
 	}
 	fe_unlock(hal, flags);
+
+	if (!unlinked)
+		return FDO_ENOENT;
 
 	/* F-254: wait out any in-flight FM_CTL walker before reusing slot or CU nodes */
 	rc = ehash_sync_with_retry(hal, tbl);
@@ -1008,6 +1084,28 @@ int fdo_210_ehash_flow_delete(const struct fdo_hal_ops *hal,
 	return FDO_OK;
 }
 
+int fdo_210_ehash_flow_delete(const struct fdo_hal_ops *hal,
+			      struct fdo_ehash_table *tbl,
+			      const uint8_t *key, uint8_t key_size)
+{
+	uint16_t bidx;
+	int rc;
+
+	if (!hal || !tbl || !key || !tbl->bucket_flow_heads || tbl->max_flows == 0U)
+		return FDO_EINVAL;
+	if (key_size == 0U || key_size != tbl->key_size)
+		return FDO_EINVAL;
+	if (tbl->draining)
+		return FDO_EBUSY;
+
+	rc = fdo_210_ehash_recover(hal, tbl);
+	if (rc != FDO_OK)
+		return rc;
+
+	bidx = fdo_ehash_bucket_index(key, key_size, tbl->hash_shift, tbl->bucket_mask);
+	return ehash_flow_delete_bidx(hal, tbl, bidx, key, key_size);
+}
+
 int fdo_210_ehash_flow_insert(const struct fdo_hal_ops *hal,
 			      struct fdo_ehash_table *tbl,
 			      const uint8_t *key, uint8_t key_size,
@@ -1029,6 +1127,9 @@ int fdo_210_ehash_flow_insert(const struct fdo_hal_ops *hal,
 		return FDO_EINVAL;
 	if (key_size == 0U || key_size != tbl->key_size)
 		return FDO_EINVAL;
+	if (prog->opcode_count > FDO_FE_MAX_OPCODES ||
+	    prog->param_len > FDO_FE_MAX_PARAM_BYTES)
+		return FDO_EINVAL;
 	if (tbl->draining)
 		return FDO_EBUSY;
 
@@ -1044,10 +1145,13 @@ int fdo_210_ehash_flow_insert(const struct fdo_hal_ops *hal,
 	if (fe_ptr_off + 8U > FDO_EHASH_STATS_EXT_OFF)
 		return FDO_ERANGE;
 
-	/* F-219: evict any existing duplicate record for the same key first */
-	rc = fdo_210_ehash_flow_delete(hal, tbl, key, key_size);
-	if (rc != FDO_OK && rc != FDO_ENOENT)
-		return rc;
+	/* Compute CRC-64 bucket once; skip F-219 eviction entirely on empty bucket */
+	bidx = fdo_ehash_bucket_index(key, key_size, tbl->hash_shift, tbl->bucket_mask);
+	if (tbl->bucket_flow_heads[bidx] >= 0) {
+		rc = ehash_flow_delete_bidx(hal, tbl, bidx, key, key_size);
+		if (rc != FDO_OK && rc != FDO_ENOENT)
+			return rc;
+	}
 
 	fe_lock(hal, &flags);
 	slot = tbl->free_flow_head;
@@ -1062,7 +1166,6 @@ int fdo_210_ehash_flow_insert(const struct fdo_hal_ops *hal,
 	tbl->flow_meta[slot].next_q = -1;
 	fe_unlock(hal, flags);
 
-	bidx = fdo_ehash_bucket_index(key, key_size, tbl->hash_shift, tbl->bucket_mask);
 	r = ehash_rec_va(tbl, (uint32_t)slot);
 	rdma = ehash_rec_dma(tbl, (uint32_t)slot);
 	fdo_memzero(r, FDO_EHASH_FLOW_BLK_SIZE);
@@ -1101,15 +1204,27 @@ int fdo_210_ehash_flow_insert(const struct fdo_hal_ops *hal,
 
 	rc = ehash_bucket_publish(hal, tbl, bidx, -1, &old_cu);
 	if (rc != FDO_OK) {
-		/* Roll back bucket insertion and return slot to free list */
+		int32_t cur, prev = -1;
+
+		/* Safe walk-unlink rollback: never clobber concurrent bucket head */
 		fe_lock(hal, &flags);
-		tbl->bucket_flow_heads[bidx] = tbl->flow_meta[slot].next_in_bucket;
+		cur = tbl->bucket_flow_heads[bidx];
+		while (cur >= 0 && cur != slot) {
+			prev = cur;
+			cur = tbl->flow_meta[cur].next_in_bucket;
+		}
+		if (cur == slot) {
+			if (prev < 0)
+				tbl->bucket_flow_heads[bidx] = tbl->flow_meta[slot].next_in_bucket;
+			else
+				tbl->flow_meta[prev].next_in_bucket = tbl->flow_meta[slot].next_in_bucket;
+			if (tbl->active_entries > 0U)
+				tbl->active_entries--;
+		}
 		tbl->flow_meta[slot].state = FDO_EHASH_SLOT_FREE;
 		tbl->flow_meta[slot].next_in_bucket = -1;
 		tbl->flow_meta[slot].next_q = tbl->free_flow_head;
 		tbl->free_flow_head = slot;
-		if (tbl->active_entries > 0U)
-			tbl->active_entries--;
 		fe_unlock(hal, flags);
 		return rc;
 	}
@@ -1146,14 +1261,14 @@ int fdo_210_ehash_flow_read_stats(const struct fdo_hal_ops *hal,
 	if (!tbl->flow_meta || tbl->flow_meta[slot_idx].state != FDO_EHASH_SLOT_ACTIVE)
 		return FDO_ENOENT;
 
-	/* F-314: lock-free hardware writeback readback after dma_rmb() */
+	/* F-314: lock-free single-instruction 64-bit hardware writeback readback */
 	if (hal->dma_rmb)
 		hal->dma_rmb(hal->os_ctx);
 
 	st = ehash_rec_va(tbl, slot_idx) + FDO_EHASH_STATS_EXT_OFF;
 	fdo_memzero(out_stats, sizeof(*out_stats));
-	out_stats->packets = fdo_get_be64(st + 0U);
-	out_stats->bytes = fdo_get_be64(st + 8U);
+	out_stats->packets = fdo_read_be64_atomic(st + 0U);
+	out_stats->bytes = fdo_read_be64_atomic(st + 8U);
 	out_stats->hw_timestamp = fdo_get_be32(st + 16U);
 	if (hal->monotonic_ns)
 		out_stats->last_seen_ns = hal->monotonic_ns(hal->os_ctx);
@@ -1170,17 +1285,19 @@ int fdo_210_ehash_drain(const struct fdo_hal_ops *hal,
 	if (!hal || !tbl || !tbl->buckets_dma.cpu_addr)
 		return FDO_EINVAL;
 
+	fe_lock(hal, &flags);
 	tbl->draining = true;
 	for (i = 0U; i < tbl->num_buckets; i++) {
 		uint8_t *slot = (uint8_t *)tbl->buckets_dma.cpu_addr +
 				(size_t)i * FDO_EHASH_BUCKET_SIZE;
-		fdo_put_be64(slot, 0ULL);
-		fdo_put_be64(slot + 8U, 0ULL);
+		fdo_write_be64_atomic(slot, 0ULL);
+		fdo_write_be64_atomic(slot + 8U, 0ULL);
 	}
 	if (hal->dma_sync_for_device) {
 		hal->dma_sync_for_device(hal->os_ctx, &tbl->buckets_dma, 0U,
 					 (size_t)tbl->num_buckets * FDO_EHASH_BUCKET_SIZE);
 	}
+	fe_unlock(hal, flags);
 
 	rc = ehash_sync_with_retry(hal, tbl);
 	if (rc != FDO_OK) {

@@ -81,9 +81,10 @@ uint64_t fdo_crc64_ecma182(const uint8_t *data, size_t len)
 
 uint16_t fdo_ehash_bucket_from_crc(uint64_t crc, uint8_t shift, uint16_t mask)
 {
-	if (shift > 48U)
-		shift = 48U;
-	return (uint16_t)((crc >> (48U - shift)) & (uint64_t)mask);
+	/* Byte-granular right shift matching en_exthash_node.hash_shift (0..6) */
+	if (shift > 6U)
+		shift = 6U;
+	return (uint16_t)((crc >> ((6U - (uint32_t)shift) << 3)) & (uint64_t)mask);
 }
 
 uint16_t fdo_ehash_bucket_index(const uint8_t *key, size_t key_len,

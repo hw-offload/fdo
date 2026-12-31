@@ -32,7 +32,8 @@ int32_t fdo_muram_alloc_checked(struct fdo_muram_budget *b,
 		}
 	}
 
-	if (b->allocated_bytes + (uint32_t)size > b->reserved_bytes) {
+	if (size > (size_t)b->reserved_bytes ||
+	    b->allocated_bytes > b->reserved_bytes - (uint32_t)size) {
 		b->enomem_count++;
 		return FDO_ENOMEM;
 	}

@@ -143,6 +143,18 @@ static void mock_unlock(void *ctx, uint32_t lock_id, uint64_t flags)
 	hw->lock_depth--;
 }
 
+static void *mock_host_alloc(void *ctx, size_t size)
+{
+	(void)ctx;
+	return calloc(1U, size);
+}
+
+static void mock_host_free(void *ctx, void *ptr, size_t size)
+{
+	(void)ctx; (void)size;
+	free(ptr);
+}
+
 static uint64_t mock_now_ns(void *ctx)
 {
 	(void)ctx;
@@ -210,6 +222,8 @@ int main(void)
 	hal.lock_irqsave = mock_lock;
 	hal.unlock_irqrestore = mock_unlock;
 	hal.monotonic_ns = mock_now_ns;
+	hal.host_alloc = mock_host_alloc;
+	hal.host_free = mock_host_free;
 
 	/* 1. Per-PCD internal buffer pool + F-262 frag header + F-354 PCP + F-328 DSCP */
 	memset(&ibuf, 0, sizeof(ibuf));
@@ -299,6 +313,8 @@ int main(void)
 	assert(fdo_210_ehash_cu_stride(16U) == 16U);
 	assert(fdo_210_ehash_table_create_slab(&hal, 64U, 50U, 0U, 16U, 16U,
 					       ibuf.aligned_off, &tbl) == FDO_OK);
+	/* Verify host-only metadata stayed OUT of <4 GiB DMA32 memory */
+	assert(tbl.meta_host != NULL && tbl.meta_dma.cpu_addr == NULL);
 	assert(tbl.hash_mask_bits == 6U && tbl.bucket_mask == 63U);
 	assert(tbl.ad[1] == (uint32_t)tbl.buckets_dma.dma_addr);
 
@@ -335,7 +351,7 @@ int main(void)
 	assert(fdo_210_ehash_flow_insert(&hal, &tbl, keys[0], 50U, &prog,
 					 0x3300U, 0x2bbU, true, false, 101ULL, &slots[0]) == FDO_OK);
 	assert(tbl.active_entries == 1U);
-	assert(fdo_210_ehash_flow_lookup(&tbl, keys[0], 50U, &lookup_slot) == FDO_OK);
+	assert(fdo_210_ehash_flow_lookup(&hal, &tbl, keys[0], 50U, &lookup_slot) == FDO_OK);
 	assert(lookup_slot == slots[0]);
 
 	/* Insert #2..#5 into bucket 7 -> switches to 2-node F-269 cumulative chain (3 + 2) */

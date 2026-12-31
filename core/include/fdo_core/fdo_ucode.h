@@ -31,6 +31,7 @@ enum fdo_ucode_tier {
 
 struct fdo_port_s0_snapshot {
 	bool     valid;
+	bool     is_oh_port;
 	uint8_t  hw_port_id;
 	uint32_t port_ccsr_offset;
 	uint32_t fmbm_rcfg;

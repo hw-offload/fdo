@@ -9,6 +9,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/ktime.h>
+#include <linux/mm.h>
 #include <linux/printk.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -145,15 +146,17 @@ static int linux_dma32_alloc(void *os_ctx, size_t size, size_t align,
 	struct fdo_linux_hal_ctx *ctx = os_ctx;
 	dma_addr_t dma;
 	void *cpu;
-	(void)align;
 
-	if (!ctx || !ctx->dev || !out)
+	if (!ctx || !ctx->dev || !out || !size || size > FDO_FMAN_DMA32_LIMIT)
+		return FDO_EINVAL;
+	if (align > PAGE_SIZE)
 		return FDO_EINVAL;
 
 	cpu = dma_alloc_coherent(ctx->dev, size, &dma, GFP_KERNEL | GFP_DMA32);
 	if (!cpu)
 		return FDO_ENOMEM;
-	if ((uint64_t)dma + (uint64_t)size > FDO_FMAN_DMA32_LIMIT) {
+	if ((uint64_t)dma > FDO_FMAN_DMA32_LIMIT - (uint64_t)size ||
+	    (align > 1U && ((uint64_t)dma & (align - 1U)) != 0ULL)) {
 		dma_free_coherent(ctx->dev, size, cpu, dma);
 		return FDO_ERANGE;
 	}
@@ -193,13 +196,15 @@ static void linux_dma_sync_for_device(void *os_ctx,
 				      const struct fdo_dma_buf *buf,
 				      size_t off, size_t len)
 {
-	struct fdo_linux_hal_ctx *ctx = os_ctx;
-
-	if (!ctx || !ctx->dev || !buf || !len || off + len > buf->size)
+	(void)os_ctx;
+	/*
+	 * Buffers come from dma_alloc_coherent(); calling dma_sync_single_*
+	 * on coherent mappings violates the Linux DMA API. A dma_wmb() is
+	 * both legal and sufficient on ARM64 coherent FMan mappings.
+	 */
+	if (!buf || !len || off > buf->size || len > buf->size - off)
 		return;
-	dma_sync_single_for_device(ctx->dev,
-				   (dma_addr_t)(buf->dma_addr + off),
-				   len, DMA_TO_DEVICE);
+	dma_wmb();
 }
 
 static int linux_port_get_info(void *os_ctx, uint8_t hw_port_id,
@@ -264,6 +269,7 @@ static int linux_hc_inv0_sync(void *os_ctx)
 
 	if (!ctx || !ctx->fman)
 		return FDO_EINVAL;
+	dma_wmb();
 	return fman_fpm_extc_sync(ctx->fman, &val, &polls);
 }
 
@@ -285,7 +291,12 @@ static int linux_bman_drain_hw_fq(void *os_ctx, uint32_t lfq_hw_fqid)
 		rc = qman_query_fq_np(&fq, &np);
 		if (rc)
 			return rc;
-		if (qm_mcr_np_get(&np, frm_cnt) == 0U)
+		/*
+		 * qman_query_fq_np() copies raw big-endian QMan MCR words.
+		 * Byteswap before masking; without be32_to_cpu(), 1..255
+		 * frames evaluate to 0 on little-endian arm64.
+		 */
+		if ((be32_to_cpu(np.frm_cnt) & qm_mcr_frm_cnt_mask) == 0U)
 			return FDO_OK;
 		udelay(50U);
 	}
@@ -347,6 +358,21 @@ static void linux_log(void *os_ctx, int level, const char *fmt, ...)
 	va_end(args);
 }
 
+static void *linux_host_alloc(void *os_ctx, size_t size)
+{
+	(void)os_ctx;
+	if (!size)
+		return NULL;
+	return kvzalloc(size, GFP_KERNEL);
+}
+
+static void linux_host_free(void *os_ctx, void *ptr, size_t size)
+{
+	(void)os_ctx;
+	(void)size;
+	kvfree(ptr);
+}
+
 static void fdo_linux_hal_bind(struct fdo_hal_ops *ops,
 			       struct fdo_linux_hal_ctx *ctx)
 {
@@ -376,6 +402,8 @@ static void fdo_linux_hal_bind(struct fdo_hal_ops *ops,
 	ops->monotonic_ns        = linux_monotonic_ns;
 	ops->udelay              = linux_udelay;
 	ops->log                 = linux_log;
+	ops->host_alloc          = linux_host_alloc;
+	ops->host_free           = linux_host_free;
 }
 
 struct fdo_linux_core *fdo_linux_core_create(struct fman *fman)

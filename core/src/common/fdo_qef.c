@@ -43,7 +43,7 @@ int fdo_qef_validate_and_parse(const uint8_t *blob, size_t blob_len,
 	magic = fdo_get_be32(blob + 0x04U);
 	if (magic != FDO_QEF_MAGIC_BE32)
 		return FDO_EINVAL;
-	if (hdr_len != (uint32_t)blob_len)
+	if ((uint64_t)hdr_len != (uint64_t)blob_len)
 		return FDO_EINVAL;
 
 	count = blob[0x47U];
@@ -60,8 +60,13 @@ int fdo_qef_validate_and_parse(const uint8_t *blob, size_t blob_len,
 
 	if (code_off < FDO_QEF_CODE_OFFSET || (code_off & 3U) != 0U)
 		return FDO_EINVAL;
-	if (wcount < 48U || wcount > 32768U) /* >= 24-slot vector table, <= IRAM bound */
+	if ((iram_off & 3U) != 0U)
 		return FDO_EINVAL;
+	if (wcount < 48U || wcount > 16384U) /* >= 24-slot vector table, <= 64 KiB IRAM */
+		return FDO_EINVAL;
+	/* Account for 16-byte IRAM burst padding during load_fman_ctrl_code() */
+	if ((uint64_t)iram_off + ((((uint64_t)wcount * 4ULL) + 15ULL) & ~15ULL) > 65536ULL)
+		return FDO_ERANGE;
 	if ((uint64_t)code_off + ((uint64_t)wcount * 4ULL) + 4ULL != (uint64_t)hdr_len)
 		return FDO_EINVAL;
 

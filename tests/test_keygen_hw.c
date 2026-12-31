@@ -152,10 +152,14 @@ int main(void)
 	assert(fdo_kg_hw_read_spc(&hal, 4U, &spc) == FDO_OK);
 	assert(spc == 987654U);
 
-	/* 5. B7a L2 scheme */
+	/* 5. B7a L2 scheme: 16B MACDST|MACSRC|TCI1|ETYPE (0x74000000), ppc=0 */
 	fdo_kg_build_l2_ekfc_scheme(&r, 0x000200U, 0U, FDO_KG_MODE_NIA_AC_CC);
-	assert(r.ekfc == 0xE4000000U);
+	assert(r.ekfc == 0x74000000U && r.ppc == 0U);
 	assert(fdo_kg_hw_write_scheme(&hal, 11U, &r, true, true) == FDO_OK);
+
+	/* 5b. Policer NIA bit 30 preserved in KGSE_MODE */
+	fdo_kg_build_routed_50b_scheme(&r, 0x000100U, 0U, FDO_KG_MODE_NIA_PLCR);
+	assert(r.mode == (FDO_KG_MODE_EN | 0x404C0000U) && r.ppc == 0U);
 
 	/* 6. F-323 cold-boot reset clear + verified readback */
 	assert(fdo_kg_hw_clear_scheme(&hal, 4U) == FDO_OK);

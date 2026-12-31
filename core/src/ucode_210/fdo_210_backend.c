@@ -5,8 +5,9 @@
 #include "fdo_core/fdo_ucode.h"
 #include "fdo_core/fdo_types.h"
 
-/* Exact struct fman_port_rx_bmi_regs offsets (fman_port.c:195-209) */
-#define FDO_210_BMI_RCCB_REL 0x34U /* Rx Coarse Classification Base (NOT 0x2C RPSO) */
+/* Exact struct fman_port_rx_bmi_regs vs oh_bmi_regs offsets (fman_port.c:195-318) */
+#define FDO_210_BMI_RCCB_REL 0x34U /* RX Coarse Classification Base (NOT 0x2C RPSO) */
+#define FDO_210_BMI_OCCB_REL 0x28U /* O/H Coarse Classification Base */
 
 static int ucode_210_init_global(struct fdo_instance *fdo)
 {
@@ -51,10 +52,11 @@ static int ucode_210_port_engage(struct fdo_instance *fdo, uint8_t hw_port_id,
 	 * next_engine dispatches to AC_CC using FMBM_RCCB (0x34) as CC root base.
 	 */
 	if (fdo->hal.ccsr_write32) {
+		uint32_t ccb_rel = pinfo.is_oh_port ? FDO_210_BMI_OCCB_REL : FDO_210_BMI_RCCB_REL;
 		/* Program non-zero MURAM CC root base placeholder (aligned 16B) */
 		uint32_t cc_base = 0x00010000U + ((uint32_t)hw_port_id << 8);
 		fdo->hal.ccsr_write32(fdo->hal.os_ctx,
-				      pinfo.port_ccsr_offset + FDO_210_BMI_RCCB_REL,
+				      pinfo.port_ccsr_offset + ccb_rel,
 				      cc_base);
 	}
 

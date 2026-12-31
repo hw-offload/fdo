@@ -41,9 +41,9 @@
 /* KeyGen scheme mode & NIA constants */
 #define FDO_KG_MODE_EN             0x80000000U /* Scheme Initialized (SI/EN) */
 #define FDO_KG_MODE_NIA_BMI_ENQ    0x00500002U /* BMI direct enqueue */
-#define FDO_KG_MODE_NIA_PLCR       0x004C0000U /* Policer next engine */
+#define FDO_KG_MODE_NIA_PLCR       0x404C0000U /* KG_SCH_MODE_NIA_PLCR | NIA_ENG_PLCR */
 #define FDO_KG_MODE_NIA_AC_CC      0x00000006U /* FM_CTL AC_CC / FE-VM */
-#define FDO_KG_PPC_NO_PNUM_GEN     0x10000000U
+#define FDO_KG_PPC_NONE            0x00000000U /* RM §8.7.4 / F-323: 0 when no policer */
 #define FDO_KG_HC_NO_FQID_GEN      0x80000000U
 #define FDO_KG_VSP_NO_KSPEN        0x80000000U
 
@@ -51,6 +51,7 @@
 #define FDO_KG_KN_PORT_ID          0x80000000U
 #define FDO_KG_KN_MACDST           0x40000000U
 #define FDO_KG_KN_MACSRC           0x20000000U
+#define FDO_KG_KN_TCI1             0x10000000U
 #define FDO_KG_KN_ETYPE            0x04000000U
 #define FDO_KG_KN_IPSRC1           0x00100000U
 #define FDO_KG_KN_IPDST1           0x00080000U

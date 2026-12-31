@@ -231,7 +231,7 @@ void fdo_kg_build_routed_50b_scheme(struct fdo_kg_scheme_regs *r,
 	if (!r)
 		return;
 	fdo_kg_scheme_init_reset(r);
-	r->mode   = FDO_KG_MODE_EN | (next_nia & 0x00FFFFFFU);
+	r->mode   = FDO_KG_MODE_EN | (next_nia & 0x7FFFFFFFU);
 	r->ekfc   = 0U;
 	r->ekdv   = 0U;
 	r->dv0    = 0U;
@@ -240,7 +240,7 @@ void fdo_kg_build_routed_50b_scheme(struct fdo_kg_scheme_regs *r,
 	r->bmcl   = FDO_KG_BMCL_RESET;
 	r->fqb    = default_fqid & 0x00FFFFFFU;
 	r->hc     = 0U;
-	r->ppc    = FDO_KG_PPC_NO_PNUM_GEN;
+	r->ppc    = FDO_KG_PPC_NONE;
 	r->vsp    = FDO_KG_VSP_NO_KSPEN;
 	r->mv     = match_vector;
 	r->gec[0] = FDO_KG_GEC_DUAL_FAMILY;
@@ -253,7 +253,7 @@ void fdo_kg_build_routed_50b_scheme(struct fdo_kg_scheme_regs *r,
 	r->gec[7] = FDO_KG_GEC_DUAL_PPPOE_SID;
 }
 
-/* Build B7a / F-255 L2 bridge scheme (EKFC = PORT_ID|MACDST|MACSRC|ETYPE) */
+/* Build B7a / F-255 16-byte L2 bridge scheme (EKFC = MACDST|MACSRC|TCI1|ETYPE = 0x74000000) */
 void fdo_kg_build_l2_ekfc_scheme(struct fdo_kg_scheme_regs *r,
 				 uint32_t default_fqid,
 				 uint32_t match_vector,
@@ -262,9 +262,9 @@ void fdo_kg_build_l2_ekfc_scheme(struct fdo_kg_scheme_regs *r,
 	if (!r)
 		return;
 	fdo_kg_scheme_init_reset(r);
-	r->mode = FDO_KG_MODE_EN | (next_nia & 0x00FFFFFFU);
-	r->ekfc = FDO_KG_KN_PORT_ID | FDO_KG_KN_MACDST |
-		  FDO_KG_KN_MACSRC  | FDO_KG_KN_ETYPE;
+	r->mode = FDO_KG_MODE_EN | (next_nia & 0x7FFFFFFFU);
+	r->ekfc = FDO_KG_KN_MACDST | FDO_KG_KN_MACSRC |
+		  FDO_KG_KN_TCI1   | FDO_KG_KN_ETYPE;
 	r->ekdv = 0U;
 	r->dv0  = 0U;
 	r->dv1  = 0U;
@@ -272,7 +272,7 @@ void fdo_kg_build_l2_ekfc_scheme(struct fdo_kg_scheme_regs *r,
 	r->bmcl = FDO_KG_BMCL_RESET;
 	r->fqb  = default_fqid & 0x00FFFFFFU;
 	r->hc   = 0U;
-	r->ppc  = FDO_KG_PPC_NO_PNUM_GEN;
+	r->ppc  = FDO_KG_PPC_NONE;
 	r->vsp  = FDO_KG_VSP_NO_KSPEN;
 	r->mv   = match_vector;
 }
@@ -293,6 +293,11 @@ int fdo_kg_hw_write_scheme(const struct fdo_hal_ops *hal, uint8_t scheme_id,
 	kg_regs_to_words(regs, words);
 
 	kg_lock(hal, &flags);
+	/* Wait for FMKG_AR[GO]==0 BEFORE staging FMKG_AWR words */
+	if (kg_wait_ar(hal) != FDO_OK) {
+		kg_unlock(hal, flags);
+		return FDO_EBUSY;
+	}
 	for (i = 0; i < FDO_KG_SCHEME_WORDS; i++)
 		hal->ccsr_write32(hal->os_ctx, FDO_FMKG_AWR_OFF + (i * 4U), words[i]);
 
@@ -309,8 +314,9 @@ int fdo_kg_hw_write_scheme(const struct fdo_hal_ops *hal, uint8_t scheme_id,
 			for (i = 0; i < FDO_KG_SCHEME_WORDS; i++) {
 				rb[i] = hal->ccsr_read32(hal->os_ctx,
 							 FDO_FMKG_AWR_OFF + (i * 4U));
-				if (i == 16U && !update_spc)
-					continue; /* SPC preserved when !update_spc */
+				/* Exclude live kgse_spc (word 16): packet hits can increment it */
+				if (i == 16U)
+					continue;
 				if (rb[i] != words[i]) {
 					rc = FDO_EIO;
 					break;
@@ -381,6 +387,10 @@ int fdo_kg_hw_cls_plan0_passall(const struct fdo_hal_ops *hal, uint8_t hw_port_i
 		return FDO_EINVAL;
 
 	kg_lock(hal, &flags);
+	if (kg_wait_ar(hal) != FDO_OK) {
+		kg_unlock(hal, flags);
+		return FDO_EBUSY;
+	}
 	for (i = 0; i < 8U; i++)
 		hal->ccsr_write32(hal->os_ctx, FDO_FMKG_AWR_OFF + (i * 4U), 0xFFFFFFFFU);
 
@@ -413,6 +423,10 @@ int fdo_kg_hw_port_init_partition(const struct fdo_hal_ops *hal, uint8_t hw_port
 		return FDO_EINVAL;
 
 	kg_lock(hal, &flags);
+	if (kg_wait_ar(hal) != FDO_OK) {
+		kg_unlock(hal, flags);
+		return FDO_EBUSY;
+	}
 	hal->ccsr_write32(hal->os_ctx, FDO_FMKG_AWR_OFF + 0U, schemes_vec);
 	hal->ccsr_write32(hal->os_ctx, FDO_FMKG_AWR_OFF + 4U, cpp);
 	ar = FDO_FMKG_AR_GO | FDO_FMKG_AR_WRITE | FDO_FMKG_AR_SEL_PORT_ENTRY |
