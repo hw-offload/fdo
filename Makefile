@@ -43,11 +43,13 @@ test-unit:
 	$(CC) $(CFLAGS_HOST) $(CORE_INC) tests/test_qef_crc32.c $(CORE_SRCS) -o tests/bin/test_qef_crc32
 	$(CC) $(CFLAGS_HOST) $(CORE_INC) tests/test_dual_ucode.c $(CORE_SRCS) -o tests/bin/test_dual_ucode
 	$(CC) $(CFLAGS_HOST) $(CORE_INC) tests/test_plcr_hw.c $(CORE_SRCS) -o tests/bin/test_plcr_hw
+	$(CC) $(CFLAGS_HOST) $(CORE_INC) tests/test_keygen_hw.c $(CORE_SRCS) -o tests/bin/test_keygen_hw
 	./tests/bin/test_keygen_crc64
 	./tests/bin/test_fe_opcodes
 	./tests/bin/test_qef_crc32
 	./tests/bin/test_dual_ucode
 	./tests/bin/test_plcr_hw
+	./tests/bin/test_keygen_hw
 
 test-emulator: build/libfdo_core.so
 	python3 tests/emulator/test_dual_ucode_emulator.py

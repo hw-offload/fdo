@@ -126,8 +126,10 @@ flowchart LR
   - `fdo_hw_sec_plcr_*` now runs 100% through `fdo_core` (**zero `fman_pcd_plcr_*` imports remain in `fdo.o`**; verified on pristine `6.18.68` with 84/84 imports resolving).
   - Verified by `tests/test_plcr_hw.c` and expanded `tests/emulator/test_dual_ucode_emulator.py` (`Ls1046a` FMPL PAR/PMR lifecycle).
 - [x] **Expand `tools/fdo-ctl`**: added `flows` (`FDO_CMD_DUMP_FLOWS`) and `port-stats` (`FDO_CMD_GET_PORT_STATS`) subcommands in pure C99 (`libmnl`).
+- [x] **Slice 2 — KeyGen (`FMKG_AR`) indirect register engine migrated to freestanding `core/src/common/fdo_keygen.c`:**
+  - Implemented `FMKG_AR` indirect access (`SEL=0` 23-word scheme read/write/verify/SPC/`F-323` cold-boot reset, `SEL=1` `F-214` cls-plan0 pass-all, `SEL=2` MSB-first port partition bind/unbind), `F-259` 50B dual-lane GEC builder, and `B7a`/`F-255` L2 scheme builder.
+  - Verified by `tests/test_keygen_hw.c` AND live packet execution in `tests/emulator/test_dual_ucode_emulator.py` (`fman_emu.soc.Ls1046a` Hard Parser + KeyGen extracts bit-exact 50/50-byte keys & 64-bit CRC-64 digests on real IPv4/TCP and VLAN+IPv6/UDP frames, `SPC=2`, clean `F-323` teardown).
 - [ ] **Migrate remaining `reference-pcd-snapshot/fman_pcd*.c` blocks incrementally into `core/src/`:**
-  - Slice 2: KeyGen indirect register engine (`FMKG_AR` 50B dual-lane GEC, 16B B7a L2, multi-table IRB `F-324`/`F-325`, S0 RSS scheme graft & bit-exact restore).
   - Slice 3: FE internal buffer pool (`33 KiB` + stats scratch `256 B` + `F-262` frag info `288 B`), per-port FM_CTL params page (`+0x54` / `+0x58`), 512-byte DDR flow block slab/pool, bucket chain insert/lookup/unlink with `INV0` SYNC quarantine, lock-free-hash stats (`F-314`), and `X16` timestamps.
   - Slice 4: Inline IPsec O/H `0x05` tables (`W1-1..W1-7`), post-SEC fragmentation (`F-342`), multicast chain (`F-355`), and `W4-2`/`W4-3` port recovery.
 - [ ] **Switch remaining `linux/kmod/fdo_hw.c` / `fdo_flow_offload.c` call sites to `fdo_core_*()`** and **retire `0002-fman-pcd-post-fixup-subsystem.patch`** (~12K+ LOC removed from the kernel patch stack).
