@@ -75,6 +75,6 @@ self_test_rule fdo-lock-balance.cocci \
 run_rule_target fdo-dma32.cocci "$REPO_ROOT/linux/kmod"
 run_rule_target fdo-iomem-no-raw-memops.cocci "$REPO_ROOT/linux/kmod"
 run_rule_target fdo-lock-balance.cocci "$REPO_ROOT/core/src"
-run_rule_target fdo-lock-balance.cocci "$REPO_ROOT/linux/kmod/fdo_linux_hal.c"
+run_rule_target fdo-lock-balance.cocci "$REPO_ROOT/linux/kmod"
 
 [ "$FAIL" -eq 0 ]

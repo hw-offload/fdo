@@ -7,25 +7,40 @@ virtual report
 
 @bad_iomem_field@
 expression base, a, b, off;
-identifier fld =~ "^(muram_base|ccsr_base)$";
 position p;
 @@
 (
-memcpy@p(base->fld, a, b)
+memcpy@p(base->muram_base, a, b)
 |
-memcpy@p(base->fld + off, a, b)
+memcpy@p(base->muram_base + off, a, b)
 |
-memcpy@p(a, base->fld, b)
+memcpy@p(a, base->muram_base, b)
 |
-memcpy@p(a, base->fld + off, b)
+memcpy@p(a, base->muram_base + off, b)
 |
-memset@p(base->fld, a, b)
+memset@p(base->muram_base, a, b)
 |
-memset@p(base->fld + off, a, b)
+memset@p(base->muram_base + off, a, b)
 |
-memcmp@p(base->fld, a, b)
+memcmp@p(base->muram_base, a, b)
 |
-memcmp@p(a, base->fld, b)
+memcmp@p(a, base->muram_base, b)
+|
+memcpy@p(base->ccsr_base, a, b)
+|
+memcpy@p(base->ccsr_base + off, a, b)
+|
+memcpy@p(a, base->ccsr_base, b)
+|
+memcpy@p(a, base->ccsr_base + off, b)
+|
+memset@p(base->ccsr_base, a, b)
+|
+memset@p(base->ccsr_base + off, a, b)
+|
+memcmp@p(base->ccsr_base, a, b)
+|
+memcmp@p(a, base->ccsr_base, b)
 )
 
 @script:python depends on report@
