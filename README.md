@@ -1,3 +1,12 @@
+[![FDO CI](https://github.com/hw-offload/fdo/actions/workflows/ci.yml/badge.svg)](https://github.com/hw-offload/fdo/actions/workflows/ci.yml)
+[![Security and Static Analysis](https://github.com/hw-offload/fdo/actions/workflows/security.yml/badge.svg)](https://github.com/hw-offload/fdo/actions/workflows/security.yml)
+[![DeepSource](https://app.deepsource.com/gh/hw-offload/fdo.svg/?label=active+issues&show_trend=true)](https://app.deepsource.com/gh/hw-offload/fdo/)
+
+[![Quality Gate Status](https://sonarqube.us/api/project_badges/measure?project=hw-offload_fdo&metric=alert_status)](https://sonarqube.us/summary/new_code?id=hw-offload_fdo)
+[![Security Rating](https://sonarqube.us/api/project_badges/measure?project=hw-offload_fdo&metric=security_rating)](https://sonarqube.us/summary/new_code?id=hw-offload_fdo)
+[![Reliability Rating](https://sonarqube.us/api/project_badges/measure?project=hw-offload_fdo&metric=reliability_rating)](https://sonarqube.us/summary/new_code?id=hw-offload_fdo)
+[![Maintainability Rating](https://sonarqube.us/api/project_badges/measure?project=hw-offload_fdo&metric=sqale_rating)](https://sonarqube.us/summary/new_code?id=hw-offload_fdo)
+
 # hw-offload/fdo — Standalone Cross-OS DPAA1 Hardware Offload Stack
 
 FDO (FMan DPAA1 Offload) is a kernel-authoritative hardware offload stack for NXP QorIQ LS1046A / FMan v3 DPAA1 silicon, extracted from `hw-offload/vyos-ls1046a-build` (VyOS Frontier) for multi-OS reuse across:
@@ -20,6 +29,8 @@ FDO (FMan DPAA1 Offload) is a kernel-authoritative hardware offload stack for NX
 
 ```bash
 make check          # freestanding compile + golden unit tests + fdo-ctl C99 build
+make test-asan      # run unit & randomized ehash stress tests under ASan + UBSan
+make cocci-check    # run read-only Coccinelle silicon invariant rules
 make test-emulator  # run Python ctypes bridge against fman-emulator (if installed)
 ```
 
