@@ -152,7 +152,7 @@ make ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" -j"$(nproc)" \
 # 5. Build out-of-tree linux/kmod/fdo.o in sandbox copy (keeps repo tree clean)
 echo "=== Building out-of-tree linux/kmod/fdo.o ==="
 mkdir -p "$WORK_DIR/fdo-src"
-cp -a "$REPO_ROOT/core" "$REPO_ROOT/linux" "$WORK_DIR/fdo-src/"
+cp -a "$REPO_ROOT/core" "$REPO_ROOT/linux" "$REPO_ROOT/uapi" "$WORK_DIR/fdo-src/"
 make -C "$KDIR" M="$WORK_DIR/fdo-src/linux/kmod" \
     ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" CONFIG_NET_FDO=m \
     -j"$(nproc)" fdo.o
