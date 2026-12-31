@@ -1,0 +1,302 @@
+diff --git a/drivers/net/ethernet/freescale/fman/fman.c b/drivers/net/ethernet/freescale/fman/fman.c
+index a7009c9b3..c98cd1c61 100644
+--- a/drivers/net/ethernet/freescale/fman/fman.c
++++ b/drivers/net/ethernet/freescale/fman/fman.c
+@@ -21,6 +21,8 @@
+ #include "fman.h"
+ #include "fman_muram.h"
+ 
++#include <linux/firmware.h>
++#include <linux/fsl/fdo_substrate.h>
+ #include <linux/fsl/fman_pcd.h>
+ #include "fman_keygen.h"
+ 
+@@ -1449,6 +1451,89 @@ static int clear_iram(struct fman *fman)
+ #define QE_FW_UC_COUNT_OFF	104	/* __be32 instruction word count */
+ #define QE_FW_UC_CODE_OFF	108	/* __be32 code byte offset in blob */
+ #define QE_FW_UC_MAJOR_OFF	112	/* u8 major, minor, revision */
++#define QE_FW_COUNT_OFF		0x47
++#define QE_FW_SOC_MODEL_OFF	0x48
++#define QE_FW_SOC_LS1043	0x0413
++#define QE_FW_SOC_LS1046	0x0416
++
++static char *fman_ucode_override = "";
++module_param_named(ucode_override, fman_ucode_override, charp, 0444);
++MODULE_PARM_DESC(ucode_override,
++		 "Optional initramfs QEF filename to override FMan IRAM microcode at boot");
++
++static struct fdo_substrate_info fdo_sub_state = {
++	.magic              = FDO_DPAA1_SUBSTRATE_MAGIC,
++	.version            = FDO_DPAA1_SUBSTRATE_VERSION,
++	.ucode_source       = FDO_UCODE_SRC_NONE,
++	.hc_oh_hw_port_id   = 0x02,
++	.sec_oh_hw_port_id  = 0x05,
++	.rx_priv_data_size  = 128,
++	.rx_buf_start_align = 256,
++	.muram_total_bytes  = 393216,
++	.muram_pcd_reserved = 65536,
++	.flags              = FDO_SUB_CAP_BMAN_HW_RECYCLE_BARRIER |
++			      FDO_SUB_CAP_RX_PARSE_RESULT_PREFIX |
++			      FDO_SUB_CAP_VOLATILE_IRAM_OVERRIDE |
++			      FDO_SUB_CAP_OH_PORTS |
++			      FDO_SUB_CAP_QMAN_CEETM |
++			      FDO_SUB_CAP_CAAM_QI_SHARE |
++			      FDO_SUB_CAP_OFFLOAD_TX_WQ6_CGR |
++			      FDO_SUB_CAP_HC_INV0_SYNC |
++			      FDO_SUB_CAP_ARM64_PFDR_CACHE_CLEAN |
++			      FDO_SUB_CAP_RX_ALIGN_256_ORDER0 |
++			      FDO_SUB_CAP_KG_SCHEME_HANDOFF,
++};
++static bool fdo_sub_ready;
++
++/* U-Boot crc32_no_comp(0, buf, len): reflected poly 0xEDB88320, init 0, no final xor. */
++static u32 fman_qef_crc32_no_comp(const u8 *buf, size_t len)
++{
++	u32 crc = 0;
++	size_t i;
++	int bit;
++
++	for (i = 0; i < len; i++) {
++		crc ^= buf[i];
++		for (bit = 0; bit < 8; bit++)
++			crc = (crc & 1) ? ((crc >> 1) ^ 0xEDB88320U) : (crc >> 1);
++	}
++	return crc;
++}
++
++static bool fman_qef_override_valid(const u8 *blob, size_t len)
++{
++	u32 hdr_len, crc_stored, crc_calc;
++	u16 soc_model;
++
++	if (len < QE_FW_UCODE_OFF + QE_FW_UC_MAJOR_OFF + 8)
++		return false;
++	hdr_len = be32_to_cpup((const __be32 *)blob);
++	if (hdr_len != len)
++		return false;
++	if (blob[QE_FW_MAGIC_OFF] != 'Q' || blob[QE_FW_MAGIC_OFF + 1] != 'E' ||
++	    blob[QE_FW_MAGIC_OFF + 2] != 'F' || blob[QE_FW_MAGIC_OFF + 3] != 1)
++		return false;
++	if (blob[QE_FW_COUNT_OFF] != 1)
++		return false;
++	soc_model = be16_to_cpup((const __be16 *)(blob + QE_FW_SOC_MODEL_OFF));
++	if (soc_model != QE_FW_SOC_LS1043 && soc_model != QE_FW_SOC_LS1046)
++		return false;
++	crc_stored = be32_to_cpup((const __be32 *)(blob + len - 4));
++	crc_calc = fman_qef_crc32_no_comp(blob, len - 4);
++	return crc_stored == crc_calc;
++}
++
++int fdo_get_substrate_info(struct fdo_substrate_info *out)
++{
++	if (!out)
++		return -EINVAL;
++	if (smp_load_acquire(&fdo_sub_ready))
++		*out = fdo_sub_state;
++	else
++		*out = fdo_sub_state;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(fdo_get_substrate_info);
+ 
+ /* Upload the FMan controller (FM_CTL) microcode from the DTB into IRAM.
+  *
+@@ -1473,26 +1558,55 @@ static int load_fman_ctrl_code(struct fman *fman)
+ {
+ 	struct fman_iram_regs __iomem *iram;
+ 	struct device_node *fw_node;
+-	const u8 *blob, *ucode;
++	const struct firmware *fw_override = NULL;
++	const u8 *blob = NULL, *ucode;
+ 	const __be32 *code;
+ 	u32 wcount, code_off, iram_off, size;
+-	int blob_len, i, count, pad_words;
+-
+-	fw_node = of_get_child_by_name(fman->dev->of_node, "fman-firmware");
+-	if (!fw_node) {
+-		dev_warn(fman->dev,
+-			 "%s: no fman-firmware node in DT; FM_CTL microcode not loaded (PCD custom classification unavailable)\n",
+-			 __func__);
+-		return 0;
++	u8 ucode_src = FDO_UCODE_SRC_DT;
++	int blob_len = 0, i, count, pad_words, ret = 0;
++
++	if (fman_ucode_override && fman_ucode_override[0]) {
++		if (request_firmware_direct(&fw_override, fman_ucode_override,
++					    fman->dev) == 0) {
++			if (fman_qef_override_valid(fw_override->data,
++						    fw_override->size)) {
++				blob = fw_override->data;
++				blob_len = (int)fw_override->size;
++				ucode_src = FDO_UCODE_SRC_OVERRIDE;
++				dev_info(fman->dev,
++					 "using volatile IRAM microcode override '%s' (%zu B)\n",
++					 fman_ucode_override, fw_override->size);
++			} else {
++				dev_warn(fman->dev,
++					 "invalid QEF override '%s' (header/CRC failed); falling back to DT\n",
++					 fman_ucode_override);
++				release_firmware(fw_override);
++				fw_override = NULL;
++			}
++		} else {
++			dev_warn(fman->dev,
++				 "QEF override '%s' not found in initramfs; falling back to DT\n",
++				 fman_ucode_override);
++		}
+ 	}
+ 
+-	blob = of_get_property(fw_node, "fsl,firmware", &blob_len);
+-	of_node_put(fw_node);
+-	if (!blob || blob_len < QE_FW_UCODE_OFF + QE_FW_UC_MAJOR_OFF + 4) {
+-		dev_warn(fman->dev,
+-			 "%s: unusable fsl,firmware property (len %d); FM_CTL microcode not loaded\n",
+-			 __func__, blob ? blob_len : -1);
+-		return 0;
++	if (!blob) {
++		fw_node = of_get_child_by_name(fman->dev->of_node, "fman-firmware");
++		if (!fw_node) {
++			dev_warn(fman->dev,
++				 "%s: no fman-firmware node in DT; FM_CTL microcode not loaded (PCD custom classification unavailable)\n",
++				 __func__);
++			return 0;
++		}
++
++		blob = of_get_property(fw_node, "fsl,firmware", &blob_len);
++		of_node_put(fw_node);
++		if (!blob || blob_len < QE_FW_UCODE_OFF + QE_FW_UC_MAJOR_OFF + 4) {
++			dev_warn(fman->dev,
++				 "%s: unusable fsl,firmware property (len %d); FM_CTL microcode not loaded\n",
++				 __func__, blob ? blob_len : -1);
++			return 0;
++		}
+ 	}
+ 
+ 	if (blob[QE_FW_MAGIC_OFF] != 'Q' || blob[QE_FW_MAGIC_OFF + 1] != 'E' ||
+@@ -1530,7 +1644,7 @@ static int load_fman_ctrl_code(struct fman *fman)
+ 	} while ((ioread32be(&iram->iadd) != (IRAM_IADD_AIE | iram_off)) &&
+ 		 --count);
+ 	if (count == 0)
+-		return -EBUSY;
++		{ release_firmware(fw_override); return -EBUSY; }
+ 
+ 	for (i = 0; i < wcount; i++)
+ 		iowrite32be(be32_to_cpup(&code[i]), &iram->idata);
+@@ -1548,7 +1662,7 @@ static int load_fman_ctrl_code(struct fman *fman)
+ 	} while ((ioread32be(&iram->idata) != be32_to_cpup(&code[wcount - 1])) &&
+ 		 --count);
+ 	if (count == 0)
+-		return -EBUSY;
++		{ release_firmware(fw_override); return -EBUSY; }
+ 
+ 	/* Full verify pass before declaring the controllers ready */
+ 	iowrite32be(IRAM_IADD_AIE | iram_off, &iram->iadd);
+@@ -1558,7 +1672,7 @@ static int load_fman_ctrl_code(struct fman *fman)
+ 	} while ((ioread32be(&iram->iadd) != (IRAM_IADD_AIE | iram_off)) &&
+ 		 --count);
+ 	if (count == 0)
+-		return -EBUSY;
++		{ release_firmware(fw_override); return -EBUSY; }
+ 	for (i = 0; i < wcount; i++) {
+ 		u32 word = ioread32be(&iram->idata);
+ 
+@@ -1566,19 +1680,28 @@ static int load_fman_ctrl_code(struct fman *fman)
+ 			dev_err(fman->dev,
+ 				"%s: IRAM verify mismatch at word %d (read 0x%08x expect 0x%08x)\n",
+ 				__func__, i, word, be32_to_cpup(&code[i]));
+-			return -EIO;
++			{ release_firmware(fw_override); return -EIO; }
+ 		}
+ 	}
+ 
+ 	iowrite32be(IRAM_READY, &iram->iready);
+ 	udelay(1000);
+ 
++	fdo_sub_state.ucode_family = ucode[QE_FW_UC_MAJOR_OFF];
++	fdo_sub_state.ucode_major  = ucode[QE_FW_UC_MAJOR_OFF + 1];
++	fdo_sub_state.ucode_minor  = ucode[QE_FW_UC_MAJOR_OFF + 2];
++	fdo_sub_state.ucode_source = ucode_src;
++	smp_store_release(&fdo_sub_ready, true);
++
+ 	dev_info(fman->dev,
+-		 "FM_CTL microcode %u.%u.%u loaded (%u words): %.62s\n",
++		 "FM_CTL microcode %u.%u.%u loaded (%u words, src=%s): %.62s\n",
+ 		 ucode[QE_FW_UC_MAJOR_OFF], ucode[QE_FW_UC_MAJOR_OFF + 1],
+-		 ucode[QE_FW_UC_MAJOR_OFF + 2], wcount, blob + QE_FW_ID_OFF);
++		 ucode[QE_FW_UC_MAJOR_OFF + 2], wcount,
++		 ucode_src == FDO_UCODE_SRC_OVERRIDE ? "override" : "dt",
++		 blob + QE_FW_ID_OFF);
+ 
+-	return 0;
++	release_firmware(fw_override);
++	return ret;
+ }
+ 
+ static u32 get_exception_flag(enum fman_exceptions exception)
+diff --git a/include/linux/fsl/fdo_substrate.h b/include/linux/fsl/fdo_substrate.h
+new file mode 100644
+index 000000000..975946793
+--- /dev/null
++++ b/include/linux/fsl/fdo_substrate.h
+@@ -0,0 +1,61 @@
++/* SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0-or-later */
++/*
++ * DPAA1 FMan substrate ABI handshake exported to out-of-tree fdo.ko.
++ * Wire-compatible with hw-offload/fdo core/include/fdo_core/fdo_abi.h.
++ */
++#ifndef __LINUX_FSL_FDO_SUBSTRATE_H
++#define __LINUX_FSL_FDO_SUBSTRATE_H
++
++#include <linux/types.h>
++
++#define FDO_DPAA1_SUBSTRATE_MAGIC    0x46444F31U /* "FDO1" */
++#define FDO_DPAA1_SUBSTRATE_VERSION  1U
++
++#define FDO_SUB_CAP_BMAN_HW_RECYCLE_BARRIER  (1U << 0)
++#define FDO_SUB_CAP_RX_PARSE_RESULT_PREFIX   (1U << 1)
++#define FDO_SUB_CAP_VOLATILE_IRAM_OVERRIDE   (1U << 2)
++#define FDO_SUB_CAP_OH_PORTS                 (1U << 3)
++#define FDO_SUB_CAP_QMAN_CEETM               (1U << 4)
++#define FDO_SUB_CAP_CAAM_QI_SHARE            (1U << 5)
++#define FDO_SUB_CAP_OFFLOAD_TX_WQ6_CGR       (1U << 6)
++#define FDO_SUB_CAP_HC_INV0_SYNC             (1U << 7)
++#define FDO_SUB_CAP_ARM64_PFDR_CACHE_CLEAN   (1U << 8)
++#define FDO_SUB_CAP_RX_ALIGN_256_ORDER0      (1U << 9)
++#define FDO_SUB_CAP_KG_SCHEME_HANDOFF        (1U << 10)
++
++enum fdo_ucode_source {
++	FDO_UCODE_SRC_NONE     = 0,
++	FDO_UCODE_SRC_DT       = 1,
++	FDO_UCODE_SRC_OVERRIDE = 2,
++};
++
++struct fdo_substrate_info {
++	u32 magic;
++	u32 version;
++
++	/* Active microcode actually uploaded into FMan IRAM */
++	u16 ucode_family;
++	u8  ucode_major;
++	u8  ucode_minor;
++	u8  ucode_source;
++	u8  hc_oh_hw_port_id;
++	u8  sec_oh_hw_port_id;
++	u8  reserved0;
++
++	/* RX buffer geometry */
++	u16 rx_priv_data_size;
++	u16 parse_result_offset;
++	u16 hash_result_offset;
++	u16 rx_buf_start_align;
++
++	/* MURAM geometry */
++	u32 muram_total_bytes;
++	u32 muram_pcd_reserved;
++	u32 muram_pcd_free_bytes;
++	u32 muram_pcd_largest_free;
++	u32 flags;
++};
++
++int fdo_get_substrate_info(struct fdo_substrate_info *out);
++
++#endif /* __LINUX_FSL_FDO_SUBSTRATE_H */

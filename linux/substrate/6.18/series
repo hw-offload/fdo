@@ -1,0 +1,12 @@
+# DPAA1 Offload Substrate Series for Linux 6.18.68 (post-fixup consolidated)
+# Apply with: git apply --3way <patch>
+# Source baseline: vyos-ls1046a-build assembled linux-6.18.68 (0314f5f over be0b1ae)
+0001-fman-core-port-keygen-substrate.patch
+0002-fman-pcd-post-fixup-subsystem.patch
+0003-qbman-pfdr-cache-clean-and-ceetm.patch
+0004-dpaa-ceetm-flavor-caps-headers.patch
+0005-dpaa-eth-offload-tx-wq6-cgr-and-hooks.patch
+0006-caam-qi-esp-sa-offload.patch
+0007-net-xfrm-and-nf-flowtable-offload.patch
+0008-nf-flow-offload-xfrm-interface.patch
+0009-fdo-substrate-abi-and-ucode-override.patch

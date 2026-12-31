@@ -1,0 +1,5759 @@
+diff --git a/drivers/net/ethernet/freescale/dpaa/Kconfig b/drivers/net/ethernet/freescale/dpaa/Kconfig
+index 2b560661c..81fb1d515 100644
+--- a/drivers/net/ethernet/freescale/dpaa/Kconfig
++++ b/drivers/net/ethernet/freescale/dpaa/Kconfig
+@@ -9,3 +9,98 @@ menuconfig FSL_DPAA_ETH
+ 	  supporting the Freescale QorIQ chips.
+ 	  Depends on Freescale Buffer Manager and Queue Manager
+ 	  driver and Frame Manager Driver.
++
++config DPAA_FLAVOR_OPS
++	bool "DPAA: enable flavor ops abstraction (pcd_ops / qmgmt_ops)"
++	depends on FSL_DPAA_ETH
++	default y
++	help
++	  Compile in the dpaa_register_flavor_ops() / dpaa_unregister_flavor_ops()
++	  hooks so an out-of-tree or in-tree flavor module can attach PCD trees
++	  and XSK pool management to dpaa_eth without touching core code.
++	  Safe to leave on: with no flavor module loaded, behaviour is unchanged.
++
++config DPAA_HW_CC_STEERING
++bool "DPAA: FMan PCD capability detection + CC steering stubs (M3-3b)"
++depends on FSL_DPAA_ETH
++default y
++help
++  Compile in the FMan PCD capability layer (dpaa_fman_get_caps,
++  FMAN_CAP_* bits) and the CC-steering stub API
++  (fman_cc_tree_install/add_key/remove_key/destroy) per
++  specs/dpaa1-afxdp-modernization-spec.md sec 3.5 and sec 5.4.
++  All stubs return -ENOTSUPP on mainline ucode 106 and bump
++  the hw_offload_unavailable ethtool counter.  Productive
++  implementations land in follow-up patches; the API is fixed
++  now so downstream consumers can wire calls today.
++  Safe to leave on: zero runtime cost without ucode 210.
++
++
++config DPAA_HW_HM_OFFLOAD
++	bool "DPAA: FMan PCD Header Manipulation stubs (M3-3c)"
++	depends on DPAA_HW_CC_STEERING
++	default y
++	help
++	  Compile in the FMan PCD Header Manipulation (HM) stub API
++	  (fman_hm_node_install / fman_hm_node_destroy /
++	  fman_hm_caps_supported) per
++	  specs/dpaa1-afxdp-modernization-spec.md sec 5.5.
++
++	  HM nodes mutate L2/L3 headers (VLAN push/pop, MAC rewrite,
++	  IPv4/IPv6 NAT, TTL decrement, DSCP rewrite) entirely in
++	  silicon after CC matching and before QMan enqueue, per the
++	  spec sec 5.4 chain ordering (Parser -> CC -> HM -> QMan).
++
++	  All stubs return -ENOTSUPP on builds without ucode 210 and
++	  bump the hw_offload_unavailable ethtool counter. Productive
++	  implementations land in follow-up patches; the API is fixed
++	  now so downstream consumers can wire calls today.
++	  Safe to leave on: zero runtime cost without FMAN_CAP_HM_NODES.
++
++
++config DPAA_HW_POLICER_OFFLOAD
++	bool "DPAA: FMan PCD Policer stubs (M3-3d)"
++	depends on DPAA_HW_CC_STEERING
++	default y
++	help
++	  Compile in the FMan PCD Policer stub API
++	  (fman_policer_install / fman_policer_destroy /
++	  fman_policer_caps_supported) per
++	  specs/dpaa1-afxdp-modernization-spec.md sec 5.6.
++
++	  Policer profiles program the FMan PCD Policer block to do
++	  per-qband or per-flow ingress rate-limit using srTCM/trTCM
++	  colour-aware marking entirely in silicon. Yellow/red drop
++	  decisions are made in FMan; surviving FDs carry colour state
++	  in their status field for downstream PCD steering.
++
++	  All stubs return -ENOTSUPP on builds without ucode 210 and
++	  bump the hw_offload_unavailable ethtool counter. Productive
++	  implementations land in follow-up patches; the API is fixed
++	  now so downstream consumers can wire calls today.
++	  Safe to leave on: zero runtime cost without FMAN_CAP_POLICER_TRTCM.
++
++config DPAA_HW_CEETM
++	bool "DPAA: QMan CEETM hierarchical egress shaper (HTB offload)"
++	depends on FSL_DPAA_ETH && FSL_QMAN_CEETM
++	default y
++	help
++	  Offload the kernel TC_SETUP_QDISC_HTB contract (stock "tc qdisc add
++	  dev ethX root handle 1: htb offload" + "tc class add ... htb rate ...
++	  ceil ...") onto the QMan CEETM hierarchical egress traffic manager.
++
++	  Each HTB leaf class is mapped to its own CEETM class-queue channel on
++	  a shared logical network interface (LNI): the channel dual-rate shaper
++	  is programmed with commit-rate = class rate and excess-rate =
++	  ceil - rate, plus a single strict-priority class queue with a
++	  byte-mode CCG tail-drop. An extra unshaped default channel carries
++	  unclassified traffic.
++
++	  Mapping a sub-portal to an LNI enables CEETM mode on the FMan Tx port,
++	  after which the conventional work-queue egress FQs are no longer
++	  dequeued; the driver therefore steers ALL egress (including the XDP Tx
++	  path) through the CEETM hierarchy until the HTB qdisc is destroyed.
++
++	  Only a flat root->leaf class structure is supported; deeper
++	  hierarchies are rejected with -EOPNOTSUPP. Safe to leave on: with no
++	  HTB offload qdisc installed there is zero datapath cost.
+diff --git a/drivers/net/ethernet/freescale/dpaa/Makefile b/drivers/net/ethernet/freescale/dpaa/Makefile
+index 4f23e7923..95d6cfedd 100644
+--- a/drivers/net/ethernet/freescale/dpaa/Makefile
++++ b/drivers/net/ethernet/freescale/dpaa/Makefile
+@@ -10,4 +10,7 @@ ccflags-y += -I$(FMAN)
+ obj-$(CONFIG_FSL_DPAA_ETH) += fsl_dpa.o
+ 
+ fsl_dpa-objs += dpaa_eth.o dpaa_ethtool.o dpaa_eth_sysfs.o
++fsl_dpa-$(CONFIG_DPAA_FLAVOR_OPS) += dpaa_flavor.o
++fsl_dpa-$(CONFIG_DPAA_HW_CC_STEERING) += dpaa_fman_caps.o
++fsl_dpa-$(CONFIG_DPAA_HW_CEETM) += dpaa_ceetm.o
+ CFLAGS_dpaa_eth.o := -I$(src)
+diff --git a/drivers/net/ethernet/freescale/dpaa/dpaa_ceetm.c b/drivers/net/ethernet/freescale/dpaa/dpaa_ceetm.c
+new file mode 100644
+index 000000000..515408ef8
+--- /dev/null
++++ b/drivers/net/ethernet/freescale/dpaa/dpaa_ceetm.c
+@@ -0,0 +1,3244 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR BSD-3-Clause)
++/*
++ * DPAA1 Ethernet -- QMan CEETM HTB-offload egress shaper consumer.
++ *
++ * Bridges the kernel TC_SETUP_QDISC_HTB offload contract (stock
++ * "tc qdisc add ... htb offload") to the QMan CEETM hierarchical egress
++ * traffic manager exported by <soc/fsl/qman.h>.
++ *
++ * G10 Phase 1 + Phase 2 (ASK2 + SW shared 2-level CEETM HQoS):
++ *   - Supports both 1-level (root -> per-class CEETM channel) and 2-level
++ *     (root -> inner CEETM channel -> up to 8 strict-priority CQs 0..7)
++ *     HTB trees via TC_HTB_LEAF_ALLOC_QUEUE, TC_HTB_LEAF_TO_INNER,
++ *     TC_HTB_NODE_MODIFY, and TC_HTB_LEAF_DEL / TC_HTB_LEAF_DEL_LAST.
++ *   - Each CEETM CQ binds TWO LFQIDs via QMan's N:1 LFQMT/DCT mapping:
++ *       * @lfq (context_a 0x1a00000080000000, ern=dpaa_ceetm_ern) for
++ *         kernel software TX (dpaa_xmit, fd->bpid=0xff, confirmed).
++ *       * @hw_lfq (context_a 0x9a000000c0000000, EBD=1, no TX-confirm)
++ *         for ASK2 FMan FE ENQUEUE_PKT hardware forwarding.
++ *     Both feed the exact same hardware CQ, frame-mode CCGR, channel shaper,
++ *     and LNI, eliminating bypass, double shaping, and F-227 confirm/ERN
++ *     confusion.
++ *   - Symmetric SW/HW class steering: skb->priority / skb->mark (SW) and
++ *     ct->mark (ASK2 HW via dpaa_ceetm_offload_egress_fqid) decode HTB minor
++ *     classids identically, falling back to defcls when unmarked or unknown.
++ *   - Frame-mode CCGR tail-drop bounded below half the port's RX BMan pool
++ *     and below DPAA_CEETM_MAX_PORT_FRAMES (512), rebalanced on leaf add/del
++ *     and MTU changes (closing byte-mode RX pool starvation, bug A337).
++ *   - Synchronous ASK2 PRE/POST egress notifications under RTNL + SRCU
++ *     (dpaa_fo_notify_egress_change), CQ CR/ER disable before FD-reclaiming
++ *     CQ pop, qman_ceetm_drain_ern() + synchronize_rcu() before freeing fq,
++ *     and retain-on-fault quarantine on quiesce/drain failure.
++ */
++
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/netdevice.h>
++#include <linux/rtnetlink.h>
++#include <linux/slab.h>
++#include <linux/delay.h>
++#include <linux/jiffies.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
++#include <linux/if_vlan.h>
++#include <net/dsfield.h>
++#include <net/flow_dissector.h>
++#include <net/flow_offload.h>
++#include <net/pkt_cls.h>
++#include <net/red.h>
++#include <soc/fsl/qman.h>
++#include <linux/fsl/fman_pcd.h>
++
++#include "fman.h"
++#include "fman_port.h"
++
++void dpaa_wgfp_egress_deactivate(struct net_device *dev);
++void __weak dpaa_wgfp_egress_deactivate(struct net_device *dev) {}
++#include "mac.h"
++#include "dpaa_eth.h"
++#include "dpaa_fman_caps.h"
++#include "dpaa_ceetm.h"
++
++/* G10 Phase 3 DSCP->CEETM forward helpers (implemented at end of file). */
++static u32 dpaa_ceetm_dscp_sw_minor_lookup(struct net_device *net_dev,
++					   const struct sk_buff *skb);
++static void dpaa_ceetm_dscp_resync(struct net_device *net_dev);
++static void dpaa_ceetm_dscp_teardown_pre(struct net_device *net_dev);
++static void dpaa_ceetm_dscp_teardown_post(struct net_device *net_dev,
++					  bool quiesce_ok);
++
++/* Sub-portal id is the low 5 bits of the FMan Tx port's QMan channel. */
++#define DPAA_CEETM_SP_MASK		0x1f
++/* QMan channels below this boundary belong to FMan DCP0 (LS1046A only). */
++#define DPAA_CEETM_DCP0_MAX_CHANNEL	0x80f
++/* Maximum CEETM channels per port (QMan Rev 3.2.1 exposes 32 SoC-wide). */
++#define DPAA_CEETM_MAX_CHANS		32
++/* Strict-priority CQs per CEETM channel (0 = highest, 7 = lowest). */
++#define DPAA_CEETM_MAX_CQ_PRIO		8
++/* Grouped WBFS CQs per CEETM channel (combined Group A: CQs 8..15). */
++#define DPAA_CEETM_WBFS_START		8
++#define DPAA_CEETM_MAX_CQ_TOTAL		16
++/* Place combined 8-CQ WBFS Group A below strict CQs 0..6 and above CQ 7. */
++#define DPAA_CEETM_WBFS_PRIO_A		6
++#define DPAA_CEETM_WBFS_MASK		0xff00U
++
++/*
++ * Silicon-proven LFQ dequeue-context-A values:
++ *   - DPAA_CEETM_CONTEXT_A: confirmed SW TX (dpaa_xmit, fd->bpid == 0xff).
++ *   - DPAA_CEETM_HW_CONTEXT_A: no-confirm BMan-dealloc HW TX (F-199/F-316,
++ *     OVOM=1, A2V=1, A0V=1, B0V=0, EBD=1) for ASK2 FE ENQUEUE_PKT.
++ */
++#define DPAA_CEETM_CONTEXT_A		0x1a00000080000000ULL
++#define DPAA_CEETM_HW_CONTEXT_A		0x9a000000c0000000ULL
++
++/* Frame-mode CCGR budgeting (G10 / A337 safety): cap per-port total CEETM
++ * queue depth at <= min(half RX BMan pool at current MTU, 512 frames) so two
++ * shaped ports cannot exhaust XSFDRs or starve the ingress BMan pool. */
++#define DPAA_CEETM_MAX_PORT_FRAMES	512U
++#define DPAA_CEETM_MIN_CQ_FRAMES	16U
++#define DPAA_CEETM_PARKED_FRAMES	1U
++/* Match dpaa_eth.c BMan constants (private to dpaa_eth.c). */
++#ifndef FSL_DPAA_BPID_INV
++#define FSL_DPAA_BPID_INV		0xff
++#endif
++#ifndef FSL_DPAA_ETH_MAX_BUF_COUNT
++#define FSL_DPAA_ETH_MAX_BUF_COUNT	1280
++#endif
++/* Default strict-priority CQ index for single-level channel leaves. */
++#define DPAA_CEETM_CQ_PRIO		0
++
++/* LNI shaper overhead accounting length (Mono CDX CEETM_DEFA_OAL) */
++#define DPAA_CEETM_LNI_OAL		24
++/* Token bucket limit in bytes (Mono CDX CEETM_DEFA_BSIZE) */
++#define DPAA_CEETM_BSIZE		0x2000
++/*
++ * Shaper rate for the default channel: 10 Gbps, >= every LS1046A port's
++ * line rate so it imposes no real limit. A true CEETM "unshaped" channel
++ * (CS=1, infinite CR/ER) never dequeues on this silicon, so the default
++ * channel is built as a shaped channel at this rate (the proven leaf path).
++ */
++#define DPAA_CEETM_DEFAULT_RATE_BPS	10000000000ULL
++
++/**
++ * struct dpaa_ceetm_chan - one CEETM channel and its dual-rate shaper
++ * @channel: the claimed QMan CEETM channel under the port LNI
++ * @classid: HTB minor of the root-level class owning this channel (0 for def)
++ * @cq_mask: bitmask of claimed CQs (bits 0..7 strict, bits 8..15 WBFS Group A)
++ * @live_cq_mask: bitmask of live (non-quarantined) CQs on this channel
++ * @active_cqs: number of active leaves attached to this channel
++ * @shaped: true if the channel dual-rate shaper is enabled
++ * @is_inner: true once TC_HTB_LEAF_TO_INNER promoted this channel to inner
++ * @wbfs_group_cfg: true once combined WBFS Group A has been programmed on @channel
++ * @quarantined: true if any CQ on this channel failed teardown/drain
++ */
++struct dpaa_ceetm_chan {
++	struct qm_ceetm_channel *channel;
++	u32 classid;
++	u16 cq_mask;
++	u16 live_cq_mask;
++	u8 active_cqs;
++	bool shaped;
++	bool is_inner;
++	bool wbfs_group_cfg;
++	bool quarantined;
++};
++
++/* Frame-mode WRED constants (G10 Phase 5a; QMan CCGR Pn/SA wire bounds). */
++#define DPAA_CEETM_WRED_MAXP_UNITS	256U
++#define DPAA_CEETM_WRED_SA_MAX		127U
++#define DPAA_CEETM_RED_FRAME_OVERHEAD	(ETH_HLEN + ETH_FCS_LEN + VLAN_HLEN)
++
++/**
++ * struct dpaa_ceetm_class - one CEETM class queue (CQ 0..7) and its two LFQs
++ * @chan: owning CEETM channel (1-level own channel or 2-level parent channel)
++ * @cq_prio: CQ index (0..7 strict-priority, or 8..15 WBFS Group A) on @chan
++ * @is_wbfs: true if this leaf uses a grouped WBFS CQ (8..15) rather than strict
++ * @wbfs_weight: configured WBFS scheduler weight (1..248 when @is_wbfs, else 0)
++ * @ccg: frame-mode class congestion group (tail-drop / WRED) at @cq_prio
++ * @cq: strict-priority class queue at @cq_prio
++ * @lfq: logical frame queue for software TX (dpaa_xmit, confirmed)
++ * @hw_lfq: logical frame queue for ASK2 HW FE ENQUEUE_PKT (no-confirm, EBD=1)
++ * @fq: enqueue/ERN handle created on @lfq
++ * @net_dev: owning netdev, recovered by the ERN callback via container_of
++ * @classid: TC_H_MIN(classid) of this HTB leaf (0 for the default channel)
++ * @used: published last; gates both dpaa_xmit and ASK2 offload lookups
++ * @quarantined: true if teardown quiesce or CQ drain failed (retain-on-fault)
++ * @red_active: true while an offloaded frame-mode RED qdisc owns this CQ's CCG
++ * @red_displaced: true during tc qdisc replace while old RED awaits DESTROY
++ * @red_handle: active offloaded RED qdisc handle
++ * @red_displaced_handle: prior RED qdisc handle displaced by replace
++ * @red_min: requested RED min threshold in bytes
++ * @red_max: requested RED max threshold in bytes
++ * @red_prob: requested RED max_P (0..2^32-1)
++ * @red_limit: requested RED hard limit in bytes
++ * @red_displaced_min: displaced RED min threshold in bytes
++ * @red_displaced_max: displaced RED max threshold in bytes
++ * @red_displaced_prob: displaced RED max_P
++ * @red_displaced_limit: displaced RED hard limit in bytes
++ * @red_soft_pending_handle: handle of a rejected leaf RED pending graft/destroy
++ */
++struct dpaa_ceetm_class {
++	struct dpaa_ceetm_chan *chan;
++	u8 cq_prio;
++	bool is_wbfs;
++	u32 wbfs_weight;
++	struct qm_ceetm_ccg *ccg;
++	struct qm_ceetm_cq *cq;
++	struct qm_ceetm_lfq *lfq;
++	struct qm_ceetm_lfq *hw_lfq;
++	struct qman_fq fq;
++	struct net_device *net_dev;
++	u32 classid;
++	bool used;
++	bool quarantined;
++	bool red_active;
++	bool red_displaced;
++	u32 red_handle;
++	u32 red_displaced_handle;
++	u32 red_min;
++	u32 red_max;
++	u32 red_prob;
++	u32 red_limit;
++	u32 red_displaced_min;
++	u32 red_displaced_max;
++	u32 red_displaced_prob;
++	u32 red_displaced_limit;
++	u32 red_soft_pending_handle;
++};
++
++/**
++ * struct dpaa_ceetm - per-port CEETM HTB-offload state
++ * @sp: the claimed CEETM sub-portal
++ * @lni: the claimed CEETM logical network interface
++ * @base_txq: dpaa_max_num_txqs() snapshot; leaf Tx queues start here
++ * @prev_real_txqs: real_num_tx_queues before HTB create, restored on destroy
++ * @htb_maj: major of the installed HTB qdisc handle (TC_H_MAJ(handle) >> 16)
++ * @defcls: TC_H_MIN of the HTB default class; 0 when no default is configured
++ * @def_chan: backing channel for the fallback default class
++ * @def: fallback default CQ for unclassified / WQ-queue SW traffic
++ * @chans: root-level CEETM channels (each either a 1-level leaf or 2-level inner)
++ * @leaf: per-leaf-class CQs, indexed by (Tx queue - base_txq)
++ */
++struct dpaa_ceetm {
++	struct qm_ceetm_sp *sp;
++	struct qm_ceetm_lni *lni;
++	unsigned int base_txq;
++	unsigned int prev_real_txqs;
++	u32 htb_maj;
++	u32 defcls;
++	struct dpaa_ceetm_chan def_chan;
++	struct dpaa_ceetm_class def;
++	struct dpaa_ceetm_chan chans[DPAA_CEETM_MAX_CHANS];
++	struct dpaa_ceetm_class leaf[DPAA_CEETM_MAX_TXQS];
++};
++
++/*
++ * Software-ERN handler for CEETM tail-drop rejections. Runs in QMan portal /
++ * NAPI context (no sleeping). Mirrors egress_ern(): bump the per-CPU Tx drop
++ * counters and release the frame's buffers.
++ */
++static void dpaa_ceetm_ern(struct qman_portal *portal, struct qman_fq *fq,
++			   const union qm_mr_entry *msg)
++{
++	struct dpaa_ceetm_class *cls = container_of(fq, struct dpaa_ceetm_class,
++						    fq);
++	struct net_device *net_dev = cls->net_dev;
++	const struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct dpaa_percpu_priv *percpu_priv;
++	const struct qm_fd *fd = &msg->ern.fd;
++	struct sk_buff *skb;
++
++	percpu_priv = this_cpu_ptr(priv->percpu_priv);
++	percpu_priv->stats.tx_dropped++;
++	percpu_priv->stats.tx_fifo_errors++;
++	count_ern(percpu_priv, msg);
++
++	if (unlikely(fd->bpid != FSL_DPAA_BPID_INV)) {
++		dpaa_fd_release(net_dev, fd);
++		return;
++	}
++	skb = dpaa_cleanup_tx_fd(priv, fd, false);
++	if (skb)
++		dev_kfree_skb_any(skb);
++}
++
++/* Program the CEETM credit-update prescaler once per boot (rtnl-serialised). */
++static void dpaa_ceetm_prescaler_once(enum qm_dc_portal dcp)
++{
++	static bool done;
++
++	if (done)
++		return;
++	if (!qman_ceetm_set_prescaler(dcp))
++		done = true;
++}
++
++/* Compute per-port frame-mode CEETM queue budget bounded by half the port's
++ * RX BMan pool at @mtu (matching F-316 S/G buffer math) and capped at
++ * DPAA_CEETM_MAX_PORT_FRAMES so concurrent shaped ports cannot exhaust XSFDRs. */
++static u32 dpaa_ceetm_port_frame_budget(const struct dpaa_priv *priv,
++					unsigned int mtu)
++{
++	u64 bp_size, first_cap, max_frame, bufs_per_frame, pool_bufs, pool_cap;
++	u32 mtu_eff = max_t(u32, mtu, ETH_DATA_LEN);
++
++	bp_size = priv->dpaa_bp ? priv->dpaa_bp->size : 0;
++	if (!bp_size)
++		bp_size = 3584;
++	first_cap = bp_size > priv->rx_headroom ?
++		    bp_size - priv->rx_headroom : bp_size;
++	max_frame = (u64)mtu_eff + ETH_HLEN + ETH_FCS_LEN + 2 * VLAN_HLEN;
++	if (max_frame <= first_cap)
++		bufs_per_frame = 1;
++	else
++		bufs_per_frame = 2 + DIV_ROUND_UP(max_frame - first_cap, bp_size);
++
++	pool_bufs = (u64)(priv->dpaa_bp && priv->dpaa_bp->config_count ?
++			  priv->dpaa_bp->config_count :
++			  FSL_DPAA_ETH_MAX_BUF_COUNT) * num_possible_cpus();
++	pool_cap = max_t(u64, pool_bufs / 2 / bufs_per_frame, 1);
++
++	return (u32)min_t(u64, pool_cap, DPAA_CEETM_MAX_PORT_FRAMES);
++}
++
++static unsigned int dpaa_ceetm_active_cqs(const struct dpaa_ceetm *ceetm)
++{
++	unsigned int n = 0;
++	int i;
++
++	if (ceetm->def.cq && !ceetm->def.quarantined)
++		n++;
++	for (i = 0; i < DPAA_CEETM_MAX_TXQS; i++)
++		if (ceetm->leaf[i].cq && !ceetm->leaf[i].quarantined)
++			n++;
++	return n;
++}
++
++static int dpaa_ceetm_set_ccg_frames(struct qm_ceetm_ccg *ccg, u32 frames)
++{
++	struct qm_ceetm_ccg_params ccgp;
++
++	memset(&ccgp, 0, sizeof(ccgp));
++	ccgp.mode = 1;		/* count frames (A337 / G10) */
++	ccgp.td_en = 1;		/* enable tail-drop */
++	ccgp.td_mode = 1;	/* threshold-based tail-drop */
++	ccgp.oal = 0;
++	qm_cgr_cs_thres_set64(&ccgp.td_thres, frames, 0);
++	/* Explicitly clear WRED enables so plain tail-drop / quarantine never
++	 * retains a prior curve on this CCG. */
++	return qman_ceetm_ccg_set(ccg,
++				  QM_CCGR_WE_MODE | QM_CCGR_WE_TD_EN |
++				  QM_CCGR_WE_TD_MODE | QM_CCGR_WE_TD_THRES |
++				  QM_CCGR_WE_OAL |
++				  QM_CCGR_WE_WR_EN_G | QM_CCGR_WE_WR_EN_Y |
++				  QM_CCGR_WE_WR_EN_R, &ccgp);
++}
++
++static u32 dpaa_ceetm_wred_maxp(u32 probability)
++{
++	u32 maxp = (u32)(((u64)probability * DPAA_CEETM_WRED_MAXP_UNITS) >> 32);
++
++	if (maxp < 4U)
++		maxp = 4U;
++	if (maxp > DPAA_CEETM_WRED_MAXP_UNITS)
++		maxp = DPAA_CEETM_WRED_MAXP_UNITS;
++	return maxp & ~3U;
++}
++
++static u32 dpaa_ceetm_wred_min_band(u32 probability)
++{
++	return max_t(u32, 2U,
++		     DIV_ROUND_UP(dpaa_ceetm_wred_maxp(probability),
++				  DPAA_CEETM_WRED_SA_MAX));
++}
++
++/* Encode QMan CCGR WR_PARM_{G,Y,R}:
++ *   MA[24-31], Mn[19-23], SA[12-18], Sn[6-11], Pn[0-5] (big-endian wire word).
++ *   MaxTH = MA * 2^Mn, Slope = SA / 2^Sn (SA in [64..127]), MaxP = 4*(Pn+1). */
++static void dpaa_ceetm_wred_encode_parm(u32 min_frames, u32 max_frames,
++					u32 probability,
++					struct qm_cgr_wr_parm *parm)
++{
++	u32 maxp = dpaa_ceetm_wred_maxp(probability);
++	u32 pn = (maxp / 4U) - 1U;
++	u32 ma = max_frames;
++	u32 mn = 0;
++	u32 maxth, span;
++	u64 num = maxp;
++	u64 sa;
++	u32 sn = 0;
++	u32 host_word;
++
++	while (ma > 0xffU && mn < 0x1fU) {
++		ma >>= 1;
++		mn++;
++	}
++	if (ma > 0xffU)
++		ma = 0xffU;
++
++	maxth = ma << mn;
++	span = maxth > min_frames ? maxth - min_frames : 1U;
++
++	while (sn < 40U && num < 64ULL * span) {
++		num <<= 1;
++		sn++;
++	}
++	sa = div64_u64(num, span);
++	if (sa < 64ULL)
++		sa = 64ULL;
++	if (sa > DPAA_CEETM_WRED_SA_MAX)
++		sa = DPAA_CEETM_WRED_SA_MAX;
++
++	host_word = ((ma & 0xffU) << 24) |
++		    ((mn & 0x1fU) << 19) |
++		    (((u32)sa & 0x7fU) << 12) |
++		    ((sn & 0x3fU) << 6) |
++		    (pn & 0x3fU);
++	parm->word = cpu_to_be32(host_word);
++}
++
++static u32 dpaa_ceetm_red_frame_bytes(unsigned int mtu)
++{
++	return min_t(unsigned int, mtu ? mtu : ETH_DATA_LEN, ETH_DATA_LEN) +
++	       DPAA_CEETM_RED_FRAME_OVERHEAD;
++}
++
++static int dpaa_ceetm_set_ccg_wred(struct dpaa_ceetm_class *cls, u32 share,
++				   unsigned int mtu)
++{
++	struct qm_ceetm_ccg_params ccgp;
++	u32 frame_bytes = dpaa_ceetm_red_frame_bytes(mtu);
++	u32 want = max_t(u32, cls->red_limit / frame_bytes, 1U);
++	u32 depth = min_t(u32, want, max_t(u32, share, 1U));
++	u64 lo = cls->red_min / frame_bytes;
++	u64 hi = cls->red_max / frame_bytes;
++	u32 min_band = dpaa_ceetm_wred_min_band(cls->red_prob);
++
++	if (!cls->ccg || !cls->red_limit || !cls->red_max ||
++	    cls->red_max <= cls->red_min)
++		return -EINVAL;
++
++	if (depth < want) {
++		lo = div64_u64(lo * depth, want);
++		hi = div64_u64(hi * depth, want);
++	}
++	if (lo >= depth)
++		lo = depth - 1U;
++	hi = max_t(u64, hi, lo + min_band);
++
++	memset(&ccgp, 0, sizeof(ccgp));
++	ccgp.mode = 1;		/* frame mode only (A337 safety) */
++	ccgp.td_en = 1;
++	ccgp.td_mode = 1;
++	ccgp.oal = 0;
++	qm_cgr_cs_thres_set64(&ccgp.td_thres, depth, 0);
++
++	dpaa_ceetm_wred_encode_parm((u32)lo, (u32)hi, cls->red_prob,
++				    &ccgp.wr_parm_g);
++	ccgp.wr_parm_y = ccgp.wr_parm_g;
++	ccgp.wr_parm_r = ccgp.wr_parm_g;
++	ccgp.wr_en_g = 1;
++	ccgp.wr_en_y = 1;
++	ccgp.wr_en_r = 1;
++
++	return qman_ceetm_ccg_set(cls->ccg,
++				  QM_CCGR_WE_MODE | QM_CCGR_WE_TD_EN |
++				  QM_CCGR_WE_TD_MODE | QM_CCGR_WE_TD_THRES |
++				  QM_CCGR_WE_OAL |
++				  QM_CCGR_WE_WR_EN_G | QM_CCGR_WE_WR_EN_Y |
++				  QM_CCGR_WE_WR_EN_R |
++				  QM_CCGR_WE_WR_PARM_G | QM_CCGR_WE_WR_PARM_Y |
++				  QM_CCGR_WE_WR_PARM_R, &ccgp);
++}
++
++static void dpaa_ceetm_clear_red_state(struct dpaa_ceetm_class *cls)
++{
++	smp_store_release(&cls->red_active, false);
++	WRITE_ONCE(cls->red_handle, 0);
++	cls->red_displaced = false;
++	cls->red_displaced_handle = 0;
++}
++
++static void dpaa_ceetm_red_sync_ask(struct net_device *net_dev,
++				    bool withdraw_hw);
++
++/* Rebalance frame-mode CCGR limits (and active WRED curves) across all active
++ * (non-quarantined) CQs. Returns true if any RED leaf was demoted on HW error. */
++static bool dpaa_ceetm_rebalance_ccgs(struct dpaa_priv *priv,
++				      struct dpaa_ceetm *ceetm,
++				      unsigned int mtu)
++{
++	unsigned int n = dpaa_ceetm_active_cqs(ceetm);
++	bool demoted = false;
++	u32 budget, share;
++	int i;
++
++	if (!n)
++		return false;
++	budget = dpaa_ceetm_port_frame_budget(priv, mtu);
++	/* Clamp at 1 (not MIN_CQ_FRAMES) so an MTU increase never pushes the
++	 * aggregate per-port depth above the half-RX-pool / XSFDR budget. */
++	share = max_t(u32, budget / n, 1U);
++
++	if (ceetm->def.ccg && !ceetm->def.quarantined)
++		dpaa_ceetm_set_ccg_frames(ceetm->def.ccg, share);
++	for (i = 0; i < DPAA_CEETM_MAX_TXQS; i++) {
++		struct dpaa_ceetm_class *cls = &ceetm->leaf[i];
++
++		if (!cls->ccg || cls->quarantined)
++			continue;
++		if (cls->red_active) {
++			u32 old_handle = cls->red_handle;
++
++			if (dpaa_ceetm_set_ccg_wred(cls, share, mtu)) {
++				dpaa_ceetm_clear_red_state(cls);
++				WRITE_ONCE(cls->red_soft_pending_handle,
++					   old_handle);
++				dpaa_ceetm_set_ccg_frames(cls->ccg, share);
++				demoted = true;
++				if (cls->net_dev)
++					netdev_warn(cls->net_dev,
++						    "CEETM: WRED rebalance failed on class 0x%x; reverted to tail-drop\n",
++						    cls->classid);
++			}
++		} else {
++			dpaa_ceetm_set_ccg_frames(cls->ccg, share);
++		}
++	}
++	return demoted;
++}
++
++void dpaa_ceetm_update_mtu(struct dpaa_priv *priv, unsigned int mtu)
++{
++	struct dpaa_ceetm *ceetm;
++
++	ASSERT_RTNL();
++	ceetm = priv->ceetm;
++	if (!ceetm)
++		return;
++	if (dpaa_ceetm_rebalance_ccgs(priv, ceetm, mtu))
++		dpaa_ceetm_red_sync_ask(priv->net_dev, true);
++}
++
++/* Decode an HTB classid or mark (either major:minor matching ceetm->htb_maj,
++ * or minor-only with upper 16 bits zero) into the HTB minor classid. */
++static u32 dpaa_ceetm_decode_classid(const struct dpaa_ceetm *ceetm, u32 raw)
++{
++	if (!raw)
++		return 0;
++	if (TC_H_MAJ(raw)) {
++		if ((TC_H_MAJ(raw) >> 16) != ceetm->htb_maj)
++			return 0;
++		return TC_H_MIN(raw);
++	}
++	return TC_H_MIN(raw);
++}
++
++/* Find the leaf slot owning @classid (TC_H_MIN form), or -1 (RTNL callers). */
++static int dpaa_ceetm_find_slot(const struct dpaa_ceetm *ceetm, u32 classid)
++{
++	int i;
++
++	for (i = 0; i < DPAA_CEETM_MAX_TXQS; i++)
++		if (ceetm->leaf[i].cq && !ceetm->leaf[i].quarantined &&
++		    ceetm->leaf[i].classid == classid)
++			return i;
++	return -1;
++}
++
++/* Lockless hot-path lookup: acquire @used FIRST so classid/quarantined/hw_lfq
++ * reads are properly ordered against RTNL publication on ARM64. */
++static int dpaa_ceetm_find_live_slot(const struct dpaa_ceetm *ceetm,
++				     u32 classid)
++{
++	int i;
++
++	for (i = 0; i < DPAA_CEETM_MAX_TXQS; i++) {
++		if (!smp_load_acquire(&ceetm->leaf[i].used))
++			continue;
++		if (READ_ONCE(ceetm->leaf[i].quarantined))
++			continue;
++		if (READ_ONCE(ceetm->leaf[i].classid) == classid)
++			return i;
++	}
++	return -1;
++}
++
++/* Find an inner (2-level) channel owning @classid (TC_H_MIN form), or NULL. */
++static struct dpaa_ceetm_chan *dpaa_ceetm_find_inner_chan(struct dpaa_ceetm *ceetm,
++							  u32 classid)
++{
++	int i;
++
++	for (i = 0; i < DPAA_CEETM_MAX_CHANS; i++)
++		if (ceetm->chans[i].channel && ceetm->chans[i].is_inner &&
++		    ceetm->chans[i].classid == classid)
++			return &ceetm->chans[i];
++	return NULL;
++}
++
++/* Deterministic SW 5-tuple hash using the exact same dpaa_ceetm_flow_hash_5tuple()
++ * helper as ask_hw_flow_key_hash(), so unmarked flows stay on the identical WBFS
++ * CQ across SW->HW offload handoff (zero reordering on transition). */
++static u32 dpaa_ceetm_skb_flow_hash(const struct sk_buff *skb)
++{
++	struct flow_keys keys;
++
++	/* Use STOP_BEFORE_ENCAP (not STOP_AT_FLOW_LABEL) so IPv6 packets with
++	 * non-zero flow labels still dissect L4 ports, matching ask_hw.c. */
++	if (!skb_flow_dissect_flow_keys(skb, &keys,
++					FLOW_DISSECTOR_F_STOP_BEFORE_ENCAP))
++		return 0;
++
++	if (keys.control.addr_type == FLOW_DISSECTOR_KEY_IPV4_ADDRS)
++		return dpaa_ceetm_flow_hash_5tuple(4, keys.basic.ip_proto,
++						   &keys.addrs.v4addrs.src,
++						   &keys.addrs.v4addrs.dst,
++						   keys.ports.src,
++						   keys.ports.dst);
++	if (keys.control.addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS)
++		return dpaa_ceetm_flow_hash_5tuple(6, keys.basic.ip_proto,
++						   &keys.addrs.v6addrs.src,
++						   &keys.addrs.v6addrs.dst,
++						   keys.ports.src,
++						   keys.ports.dst);
++	return 0;
++}
++
++/* Lockless equal-weight WBFS sibling selector (G10 Phase 5b).
++ * Opt-in only (priv->ceetm_wbfs_hash == true via sysfs ceetm_wbfs_hash):
++ * by default equal-weight tenant WBFS classes stay strictly isolated.
++ * When opted in and an unmarked flow falls back to a WBFS @def_slot on an
++ * inner channel, spread deterministically across all live, non-quarantined
++ * WBFS leaves on that channel matching @def_slot's weight. */
++static int dpaa_ceetm_pick_wbfs_slot(const struct dpaa_priv *priv,
++				     const struct dpaa_ceetm *ceetm,
++				     int def_slot, u32 flow_hash)
++{
++	struct dpaa_ceetm_chan *target_chan;
++	int by_cq[DPAA_CEETM_MAX_CQ_TOTAL - DPAA_CEETM_WBFS_START];
++	int pool[DPAA_CEETM_MAX_CQ_TOTAL - DPAA_CEETM_WBFS_START];
++	u32 weight;
++	int i, n_pool = 0;
++
++	if (!priv || !READ_ONCE(priv->ceetm_wbfs_hash))
++		return def_slot;
++	if (def_slot < 0 || def_slot >= DPAA_CEETM_MAX_TXQS)
++		return def_slot;
++	if (!READ_ONCE(ceetm->leaf[def_slot].is_wbfs))
++		return def_slot;
++	target_chan = READ_ONCE(ceetm->leaf[def_slot].chan);
++	weight = READ_ONCE(ceetm->leaf[def_slot].wbfs_weight);
++	if (!target_chan || !READ_ONCE(target_chan->is_inner) || !weight)
++		return def_slot;
++
++	for (i = 0; i < ARRAY_SIZE(by_cq); i++)
++		by_cq[i] = -1;
++
++	for (i = 0; i < DPAA_CEETM_MAX_TXQS; i++) {
++		u8 cq;
++
++		if (!smp_load_acquire(&ceetm->leaf[i].used))
++			continue;
++		if (READ_ONCE(ceetm->leaf[i].quarantined))
++			continue;
++		if (!READ_ONCE(ceetm->leaf[i].is_wbfs))
++			continue;
++		if (READ_ONCE(ceetm->leaf[i].chan) != target_chan)
++			continue;
++		if (READ_ONCE(ceetm->leaf[i].wbfs_weight) != weight)
++			continue;
++		cq = READ_ONCE(ceetm->leaf[i].cq_prio);
++		if (cq >= DPAA_CEETM_WBFS_START && cq < DPAA_CEETM_MAX_CQ_TOTAL)
++			by_cq[cq - DPAA_CEETM_WBFS_START] = i;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(by_cq); i++)
++		if (by_cq[i] >= 0)
++			pool[n_pool++] = by_cq[i];
++
++	if (n_pool <= 1)
++		return def_slot;
++	return pool[flow_hash % (u32)n_pool];
++}
++
++/*
++ * ndo_select_queue: steer an HTB-offloaded class to its leaf Tx queue.
++ * Matches skb->priority first (skbedit / nft meta priority), then skb->mark
++ * (symmetric with ASK2 HW ct->mark steering), then DSCP map, then ceetm->defcls
++ * (spreading across equal-weight WBFS siblings when ceetm_wbfs_hash is enabled,
++ * using the exact same 5-tuple hash as ASK2 HW).
++ */
++u16 dpaa_ceetm_select_queue(struct net_device *net_dev, struct sk_buff *skb,
++			    struct net_device *sb_dev)
++{
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct dpaa_ceetm *ceetm = smp_load_acquire(&priv->ceetm);
++	unsigned int direct;
++	u32 classid;
++	u16 txq;
++	int slot = -1;
++
++	if (likely(!ceetm))
++		return netdev_pick_tx(net_dev, skb, NULL);
++
++	classid = dpaa_ceetm_decode_classid(ceetm, skb->priority);
++	if (classid)
++		slot = dpaa_ceetm_find_live_slot(ceetm, classid);
++	if (slot < 0 && skb->mark) {
++		classid = dpaa_ceetm_decode_classid(ceetm, skb->mark);
++		if (classid)
++			slot = dpaa_ceetm_find_live_slot(ceetm, classid);
++	}
++	if (slot < 0) {
++		classid = dpaa_ceetm_dscp_sw_minor_lookup(net_dev, skb);
++		if (classid)
++			slot = dpaa_ceetm_find_live_slot(ceetm, classid);
++	}
++	if (slot < 0 && ceetm->defcls) {
++		slot = dpaa_ceetm_find_live_slot(ceetm, ceetm->defcls);
++		if (slot >= 0 && READ_ONCE(priv->ceetm_wbfs_hash))
++			slot = dpaa_ceetm_pick_wbfs_slot(
++				priv, ceetm, slot,
++				dpaa_ceetm_skb_flow_hash(skb));
++	}
++
++	if (slot >= 0)
++		return ceetm->base_txq + slot;
++
++	/* sch_htb installs direct qdiscs only on [0 .. prev_real_txqs - 1]
++	 * and noop_qdisc on [prev_real_txqs .. base_txq - 1]; fold within the
++	 * direct range so fallback traffic is never silently dropped. */
++	direct = ceetm->prev_real_txqs ? ceetm->prev_real_txqs : 1;
++	txq = netdev_pick_tx(net_dev, skb, NULL);
++	if (txq >= direct)
++		txq %= direct;
++	return txq;
++}
++
++/*
++ * Pop every descriptor remaining in @cls->cq and explicitly release its
++ * buffer (skb cleanup for bpid==0xff, dpaa_fd_release for real BMan pools).
++ */
++static int dpaa_ceetm_drain_and_release_cq(struct dpaa_ceetm_class *cls)
++{
++	struct net_device *net_dev = cls->net_dev;
++	const struct dpaa_priv *priv = net_dev ? netdev_priv(net_dev) : NULL;
++	unsigned long deadline = jiffies + msecs_to_jiffies(1000);
++	struct qm_fd fd;
++	int rc;
++
++	if (!cls->cq)
++		return 0;
++
++	for (;;) {
++		rc = qman_ceetm_cq_pop(cls->cq, &fd);
++		if (rc == 0)
++			return 0;
++		if (rc == 1) {
++			if (fd.bpid != FSL_DPAA_BPID_INV) {
++				dpaa_fd_release(net_dev, &fd);
++			} else if (priv) {
++				struct sk_buff *skb;
++
++				skb = dpaa_cleanup_tx_fd(priv, &fd, false);
++				if (skb)
++					dev_kfree_skb_any(skb);
++			}
++			if (time_after_eq(jiffies, deadline))
++				return -ETIMEDOUT;
++			continue;
++		}
++		if (time_after_eq(jiffies, deadline))
++			return rc < 0 ? rc : -ETIMEDOUT;
++		if (rc != -EAGAIN)
++			return rc;
++		usleep_range(1000, 2000);
++	}
++}
++
++static void dpaa_ceetm_quarantine_class(struct dpaa_ceetm_class *cls,
++					const char *reason)
++{
++	smp_store_release(&cls->used, false);
++	WRITE_ONCE(cls->quarantined, true);
++	dpaa_ceetm_clear_red_state(cls);
++	WRITE_ONCE(cls->red_soft_pending_handle, 0);
++	if (cls->chan) {
++		cls->chan->live_cq_mask &= ~BIT(cls->cq_prio);
++		cls->chan->quarantined = true;
++	}
++	if (cls->ccg)
++		dpaa_ceetm_set_ccg_frames(cls->ccg, DPAA_CEETM_PARKED_FRAMES);
++	if (cls->net_dev)
++		netdev_err(cls->net_dev,
++			   "CEETM: quarantining class 0x%x ch %u cq %u (%s); retaining channel/LFQIDs\n",
++			   cls->classid,
++			   (cls->chan && cls->chan->channel) ?
++			   cls->chan->channel->idx : 0,
++			   cls->cq_prio, reason);
++}
++
++static int dpaa_ceetm_parse_rates(const struct tc_htb_qopt_offload *opt,
++				  u64 *rate_bps, u64 *ceil_bps)
++{
++	struct qm_ceetm_rate tr;
++	u64 excess_bps;
++	int err;
++
++	if (check_mul_overflow(opt->rate, 8ULL, rate_bps) ||
++	    check_mul_overflow(opt->ceil, 8ULL, ceil_bps)) {
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "CEETM shaper rate exceeds 64-bit bps");
++		return -ERANGE;
++	}
++	excess_bps = *ceil_bps > *rate_bps ? *ceil_bps - *rate_bps : 0;
++	err = qman_ceetm_bps2tokenrate(*rate_bps, &tr, 0);
++	if (!err)
++		err = qman_ceetm_bps2tokenrate(excess_bps, &tr, 0);
++	if (err) {
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "CEETM shaper rate exceeds hardware token-rate ceiling");
++		return err;
++	}
++	return 0;
++}
++
++static int dpaa_ceetm_chan_set_rates(struct net_device *net_dev,
++				     struct dpaa_ceetm_chan *ch,
++				     u64 rate_bps, u64 ceil_bps)
++{
++	u16 burst = net_dev->mtu;
++	int err;
++
++	err = qman_ceetm_channel_set_commit_rate_bps(ch->channel, rate_bps,
++						     burst);
++	if (err)
++		return err;
++	return qman_ceetm_channel_set_excess_rate_bps(ch->channel,
++				ceil_bps > rate_bps ? ceil_bps - rate_bps : 0,
++				burst);
++}
++
++static int dpaa_ceetm_chan_build(struct net_device *net_dev,
++				 struct dpaa_ceetm *ceetm,
++				 struct dpaa_ceetm_chan *ch,
++				 u32 classid, u64 rate_bps, u64 ceil_bps)
++{
++	int err;
++
++	err = qman_ceetm_channel_claim(&ch->channel, ceetm->lni);
++	if (err) {
++		netdev_err(net_dev, "CEETM channel claim failed: %d\n", err);
++		return err;
++	}
++
++	err = qman_ceetm_channel_enable_shaper(ch->channel, 1);
++	if (err)
++		goto err_release_channel;
++	ch->shaped = true;
++
++	err = dpaa_ceetm_chan_set_rates(net_dev, ch, rate_bps, ceil_bps);
++	if (err)
++		goto err_disable_shaper;
++
++	ch->classid = classid;
++	ch->cq_mask = 0;
++	ch->live_cq_mask = 0;
++	ch->active_cqs = 0;
++	ch->is_inner = false;
++	ch->wbfs_group_cfg = false;
++	ch->quarantined = false;
++	return 0;
++
++err_disable_shaper:
++	qman_ceetm_channel_disable_shaper(ch->channel);
++	ch->shaped = false;
++err_release_channel:
++	if (qman_ceetm_channel_release(ch->channel))
++		ch->quarantined = true;
++	else
++		ch->channel = NULL;
++	return err;
++}
++
++static void dpaa_ceetm_chan_destroy(struct dpaa_ceetm_chan *ch)
++{
++	if (!ch || !ch->channel || ch->quarantined || ch->active_cqs)
++		return;
++	if (ch->shaped) {
++		qman_ceetm_channel_disable_shaper(ch->channel);
++		ch->shaped = false;
++	}
++	if (qman_ceetm_channel_release(ch->channel)) {
++		ch->quarantined = true;
++		return;
++	}
++	ch->channel = NULL;
++	ch->classid = 0;
++	ch->cq_mask = 0;
++	ch->live_cq_mask = 0;
++	ch->is_inner = false;
++	ch->wbfs_group_cfg = false;
++}
++
++static int dpaa_ceetm_alloc_wbfs_cq(const struct dpaa_ceetm_chan *ch)
++{
++	int cq;
++
++	for (cq = DPAA_CEETM_WBFS_START; cq < DPAA_CEETM_MAX_CQ_TOTAL; cq++)
++		if (!(ch->cq_mask & BIT(cq)))
++			return cq;
++	return -ENOSPC;
++}
++
++/*
++ * Build one CQ (strict-priority 0..7 or WBFS Group A 8..15), frame-mode CCG,
++ * and TWO LFQs (lfq for SW dpaa_xmit and hw_lfq for ASK2 FE ENQUEUE_PKT) on @ch.
++ */
++static int dpaa_ceetm_cq_build(struct net_device *net_dev,
++			       struct dpaa_ceetm_chan *ch,
++			       struct dpaa_ceetm_class *cls,
++			       u8 cq_prio, bool is_wbfs, u32 wbfs_weight,
++			       u32 ccg_frames)
++{
++	struct qm_ceetm_weight_code wc = { 0, 0 };
++	bool had_wbfs = (ch->cq_mask & DPAA_CEETM_WBFS_MASK) != 0;
++	int err;
++
++	if (is_wbfs) {
++		if (cq_prio < DPAA_CEETM_WBFS_START ||
++		    cq_prio >= DPAA_CEETM_MAX_CQ_TOTAL)
++			return -EINVAL;
++		err = qman_ceetm_ratio2wbfs(wbfs_weight, 1, &wc, 0);
++		if (err)
++			return err;
++	} else if (cq_prio >= DPAA_CEETM_MAX_CQ_PRIO) {
++		return -EINVAL;
++	}
++	if (ch->cq_mask & BIT(cq_prio))
++		return -EEXIST;
++
++	if (is_wbfs && !ch->wbfs_group_cfg) {
++		err = qman_ceetm_channel_set_group(ch->channel, 0,
++						   DPAA_CEETM_WBFS_PRIO_A,
++						   DPAA_CEETM_WBFS_PRIO_A);
++		if (err)
++			return err;
++	}
++
++	err = qman_ceetm_ccg_claim(&cls->ccg, ch->channel, cq_prio);
++	if (err)
++		return err;
++
++	err = dpaa_ceetm_set_ccg_frames(cls->ccg, ccg_frames);
++	if (err)
++		goto err_release_ccg;
++
++	if (is_wbfs)
++		err = qman_ceetm_cq_claim_A(&cls->cq, ch->channel, cq_prio,
++					    cls->ccg);
++	else
++		err = qman_ceetm_cq_claim(&cls->cq, ch->channel, cq_prio,
++					  cls->ccg);
++	if (err)
++		goto err_release_ccg;
++
++	if (is_wbfs) {
++		err = qman_ceetm_set_queue_weight(cls->cq, &wc);
++		if (err)
++			goto err_release_cq;
++		err = qman_ceetm_channel_set_group_cr_eligibility(ch->channel,
++								  0, 1);
++		if (err)
++			goto err_release_cq;
++		err = qman_ceetm_channel_set_group_er_eligibility(ch->channel,
++								  0, 1);
++		if (err)
++			goto err_disable_elig;
++	} else {
++		err = qman_ceetm_channel_set_cq_cr_eligibility(ch->channel,
++							       cq_prio, 1);
++		if (err)
++			goto err_release_cq;
++		err = qman_ceetm_channel_set_cq_er_eligibility(ch->channel,
++							       cq_prio, 1);
++		if (err)
++			goto err_disable_elig;
++	}
++
++	/* LFQ #1: software TX (dpaa_xmit, confirmed skb/XDP path). */
++	err = qman_ceetm_lfq_claim(&cls->lfq, cls->cq);
++	if (err)
++		goto err_disable_elig;
++
++	err = qman_ceetm_lfq_set_context(cls->lfq, DPAA_CEETM_CONTEXT_A, 0);
++	if (err)
++		goto err_release_lfq;
++
++	cls->lfq->ern = dpaa_ceetm_ern;
++	cls->net_dev = net_dev;
++
++	err = qman_ceetm_create_fq(cls->lfq, &cls->fq);
++	if (err)
++		goto err_release_lfq;
++
++	/* LFQ #2: ASK2 hardware offload TX (FMan FE ENQUEUE_PKT, no-confirm,
++	 * EBD=1) feeding the exact same CQ, frame-mode CCGR, and shaper. */
++	err = qman_ceetm_lfq_claim(&cls->hw_lfq, cls->cq);
++	if (err)
++		goto err_destroy_fq;
++
++	err = qman_ceetm_lfq_set_context(cls->hw_lfq,
++					 DPAA_CEETM_HW_CONTEXT_A, 0);
++	if (err)
++		goto err_release_hw_lfq;
++
++	WRITE_ONCE(cls->chan, ch);
++	WRITE_ONCE(cls->cq_prio, cq_prio);
++	WRITE_ONCE(cls->is_wbfs, is_wbfs);
++	WRITE_ONCE(cls->wbfs_weight, is_wbfs ? wbfs_weight : 0);
++	if (is_wbfs)
++		ch->wbfs_group_cfg = true;
++	ch->cq_mask |= BIT(cq_prio);
++	ch->live_cq_mask |= BIT(cq_prio);
++	ch->active_cqs++;
++	return 0;
++
++err_release_hw_lfq:
++	qman_ceetm_lfq_release(cls->hw_lfq);
++	cls->hw_lfq = NULL;
++err_destroy_fq:
++	qman_ceetm_destroy_fq(&cls->fq);
++err_release_lfq:
++	qman_ceetm_lfq_release(cls->lfq);
++	cls->lfq = NULL;
++err_disable_elig:
++	if (is_wbfs) {
++		if (!had_wbfs) {
++			qman_ceetm_channel_set_group_cr_eligibility(ch->channel,
++								    0, 0);
++			qman_ceetm_channel_set_group_er_eligibility(ch->channel,
++								    0, 0);
++		}
++	} else {
++		qman_ceetm_channel_set_cq_cr_eligibility(ch->channel,
++							 cq_prio, 0);
++		qman_ceetm_channel_set_cq_er_eligibility(ch->channel,
++							 cq_prio, 0);
++	}
++err_release_cq:
++	qman_ceetm_cq_release(cls->cq);
++	cls->cq = NULL;
++err_release_ccg:
++	qman_ceetm_ccg_release(cls->ccg);
++	cls->ccg = NULL;
++	return err;
++}
++
++/* Wait briefly for DCP0 to drain a departing non-last WBFS CQ naturally so
++ * sibling WBFS CQs are not stalled during normal leaf deletion. */
++static int dpaa_ceetm_wait_cq_empty(struct qm_ceetm_cq *cq, unsigned int ms)
++{
++	unsigned long deadline = jiffies + msecs_to_jiffies(ms);
++	u32 frm_cnt = 1;
++	int err;
++
++	for (;;) {
++		err = qman_ceetm_cq_get_frm_cnt(cq, &frm_cnt);
++		if (err)
++			return err;
++		if (!frm_cnt)
++			return 0;
++		if (time_after_eq(jiffies, deadline))
++			return -ETIMEDOUT;
++		usleep_range(50, 100);
++	}
++}
++
++/* Release a CQ/LFQ pair (and optionally its owning channel if now empty).
++ * Returns true if quarantined. */
++static bool dpaa_ceetm_destroy_class(struct dpaa_ceetm_class *cls,
++				     bool force_quarantine,
++				     bool release_empty_chan,
++				     bool tearing_down)
++{
++	struct dpaa_ceetm_chan *ch = cls->chan;
++	bool is_wbfs = cls->is_wbfs;
++	bool last_wbfs = is_wbfs && ch &&
++			 (tearing_down ||
++			  ((ch->live_cq_mask & DPAA_CEETM_WBFS_MASK) ==
++			   BIT(cls->cq_prio)));
++	int drain_rc = 0;
++
++	if (!cls->cq && !ch)
++		return false;
++	if (cls->quarantined)
++		return true;
++	if (force_quarantine) {
++		dpaa_ceetm_quarantine_class(cls, "offload quiesce incomplete");
++		return true;
++	}
++
++	/* Flush remote-portal EQCRs + pending SW ERNs BEFORE checking/draining
++	 * the CQ so no late in-flight EQCR enqueue lands in cls->cq after we
++	 * observe it empty (P1-2 fix). */
++	if (cls->lfq)
++		qman_ceetm_drain_ern();
++
++	/* Stop DCP0 dequeues on this CQ before popping remaining frames so
++	 * CQ_PEEK_POP_XFDRREAD does not contend with active prefetch/dequeue.
++	 * For a non-last WBFS CQ, Group A eligibility belongs to surviving
++	 * siblings too: park CCG and let DCP0 drain naturally first, falling
++	 * back to a brief Group A pause + pop only if frames remain. */
++	if (cls->cq && ch && ch->channel) {
++		if (!is_wbfs) {
++			qman_ceetm_channel_set_cq_cr_eligibility(ch->channel,
++								 cls->cq_prio,
++								 0);
++			qman_ceetm_channel_set_cq_er_eligibility(ch->channel,
++								 cls->cq_prio,
++								 0);
++			drain_rc = dpaa_ceetm_drain_and_release_cq(cls);
++		} else if (last_wbfs) {
++			if (!tearing_down) {
++				int er_rc = qman_ceetm_channel_set_group_cr_eligibility(
++						ch->channel, 0, 0);
++				er_rc |= qman_ceetm_channel_set_group_er_eligibility(
++						ch->channel, 0, 0);
++				if (er_rc)
++					drain_rc = -EIO;
++			}
++			if (!drain_rc)
++				drain_rc = dpaa_ceetm_drain_and_release_cq(cls);
++		} else {
++			if (cls->ccg)
++				dpaa_ceetm_set_ccg_frames(cls->ccg,
++						DPAA_CEETM_PARKED_FRAMES);
++			if (dpaa_ceetm_wait_cq_empty(cls->cq, 50)) {
++				int dis_rc, ena_rc;
++
++				dis_rc = qman_ceetm_channel_set_group_cr_eligibility(
++					ch->channel, 0, 0);
++				dis_rc |= qman_ceetm_channel_set_group_er_eligibility(
++					ch->channel, 0, 0);
++				if (dis_rc) {
++					drain_rc = -EIO;
++				} else {
++					drain_rc = dpaa_ceetm_drain_and_release_cq(cls);
++				}
++				ena_rc = qman_ceetm_channel_set_group_cr_eligibility(
++					ch->channel, 0, 1);
++				ena_rc |= qman_ceetm_channel_set_group_er_eligibility(
++					ch->channel, 0, 1);
++				if (ena_rc) {
++					ch->quarantined = true;
++					drain_rc = -EIO;
++				}
++			}
++		}
++	}
++
++	if (drain_rc) {
++		dpaa_ceetm_quarantine_class(cls, "CQ drain failed");
++		return true;
++	}
++
++	if (is_wbfs && cls->cq) {
++		struct qm_ceetm_weight_code def_wc = { 0, 0 };
++
++		qman_ceetm_set_queue_weight(cls->cq, &def_wc);
++	}
++
++	if (cls->hw_lfq) {
++		struct qm_ceetm_lfq *hw_lfq = cls->hw_lfq;
++
++		WRITE_ONCE(cls->hw_lfq, NULL);
++		qman_ceetm_lfq_release(hw_lfq);
++	}
++	if (cls->lfq) {
++		/* Drain any residual MR/SW-ERNs before clearing fq_table[fq->idx],
++		 * then wait an RCU grace period before freeing/reusing cls. */
++		qman_ceetm_drain_ern();
++		qman_ceetm_destroy_fq(&cls->fq);
++		synchronize_rcu();
++		qman_ceetm_lfq_release(cls->lfq);
++		cls->lfq = NULL;
++	}
++	if (cls->cq) {
++		/* CQ is already verified empty/drained above; never invoke
++		 * unbounded CQ_PEEK_POP while Group A may be active on siblings. */
++		qman_ceetm_cq_release_drained(cls->cq);
++		cls->cq = NULL;
++	}
++	if (cls->ccg) {
++		qman_ceetm_ccg_release(cls->ccg);
++		cls->ccg = NULL;
++	}
++	if (ch) {
++		ch->cq_mask &= ~BIT(cls->cq_prio);
++		ch->live_cq_mask &= ~BIT(cls->cq_prio);
++		if (!(ch->cq_mask & DPAA_CEETM_WBFS_MASK))
++			ch->wbfs_group_cfg = false;
++		if (ch->active_cqs)
++			ch->active_cqs--;
++		if (release_empty_chan && ch->active_cqs == 0 && !ch->quarantined)
++			dpaa_ceetm_chan_destroy(ch);
++	}
++	WRITE_ONCE(cls->chan, NULL);
++	WRITE_ONCE(cls->cq_prio, 0);
++	WRITE_ONCE(cls->is_wbfs, false);
++	WRITE_ONCE(cls->wbfs_weight, 0);
++	dpaa_ceetm_clear_red_state(cls);
++	WRITE_ONCE(cls->red_soft_pending_handle, 0);
++	smp_store_release(&cls->used, false);
++	WRITE_ONCE(cls->classid, 0);
++	return false;
++}
++
++static struct dpaa_ceetm_chan *dpaa_ceetm_alloc_chan(struct dpaa_ceetm *ceetm)
++{
++	int i;
++
++	for (i = 0; i < DPAA_CEETM_MAX_CHANS; i++)
++		if (!ceetm->chans[i].channel && !ceetm->chans[i].quarantined)
++			return &ceetm->chans[i];
++	return NULL;
++}
++
++void dpaa_ceetm_teardown(struct dpaa_priv *priv)
++{
++	struct net_device *net_dev = priv->net_dev;
++	struct dpaa_ceetm *ceetm;
++	unsigned int prev_real;
++	bool any_quarantined = false;
++	int quiesce_rc, i;
++
++	ASSERT_RTNL();
++
++	ceetm = priv->ceetm;
++	if (!ceetm)
++		return;
++
++	/* Unpublish any DSCP map on this port BEFORE PRE_CHANGE so no new HW
++	 * record gets DSCP_FQ_MAP_ENABLE during teardown. */
++	dpaa_ceetm_dscp_teardown_pre(net_dev);
++
++	/* Fence ASK2 admission and withdraw every HW flow targeting this
++	 * port's CEETM LFQIDs BEFORE stopping CEETM mode on the sub-portal. */
++	quiesce_rc = dpaa_fo_notify_egress_change(net_dev,
++						  DPAA_EGRESS_CEETM_PRE_CHANGE,
++						  0);
++
++	/* Clear MURAM DSCP table if quiesce succeeded, or poison handoff if not. */
++	dpaa_ceetm_dscp_teardown_post(net_dev, quiesce_rc == 0);
++
++	/* Stop diverting new SW frames, then wait for in-flight xmit to finish. */
++	smp_store_release(&priv->ceetm, NULL);
++	synchronize_net();
++
++	/* Disable WBFS Group A once per channel before popping all its CQs so
++	 * teardown never stalls waiting on sibling WBFS leaves. Track disable
++	 * failures locally so an earlier single-leaf quarantine on a channel
++	 * never prevents healthy siblings from draining and releasing cleanly. */
++	{
++		bool group_dis_failed[DPAA_CEETM_MAX_CHANS] = { false };
++
++		for (i = 0; i < DPAA_CEETM_MAX_CHANS; i++) {
++			struct dpaa_ceetm_chan *ch = &ceetm->chans[i];
++
++			if (ch->channel && ch->wbfs_group_cfg) {
++				if (qman_ceetm_channel_set_group_cr_eligibility(
++						ch->channel, 0, 0) ||
++				    qman_ceetm_channel_set_group_er_eligibility(
++						ch->channel, 0, 0)) {
++					group_dis_failed[i] = true;
++					ch->quarantined = true;
++				}
++			}
++		}
++
++		for (i = 0; i < DPAA_CEETM_MAX_TXQS; i++) {
++			struct dpaa_ceetm_chan *ch = ceetm->leaf[i].chan;
++			bool force_q = quiesce_rc != 0;
++
++			if (!force_q && ceetm->leaf[i].is_wbfs &&
++			    ch >= ceetm->chans &&
++			    ch < ceetm->chans + DPAA_CEETM_MAX_CHANS &&
++			    group_dis_failed[ch - ceetm->chans])
++				force_q = true;
++			any_quarantined |= dpaa_ceetm_destroy_class(
++				&ceetm->leaf[i], force_q, true, true);
++		}
++	}
++	any_quarantined |= dpaa_ceetm_destroy_class(&ceetm->def,
++						    quiesce_rc != 0, true,
++						    true);
++	if (ceetm->def_chan.quarantined)
++		any_quarantined = true;
++	for (i = 0; i < DPAA_CEETM_MAX_CHANS; i++) {
++		if (!ceetm->chans[i].quarantined)
++			dpaa_ceetm_chan_destroy(&ceetm->chans[i]);
++		if (ceetm->chans[i].quarantined)
++			any_quarantined = true;
++	}
++
++	if (!any_quarantined && ceetm->lni &&
++	    qman_ceetm_lni_release(ceetm->lni))
++		any_quarantined = true;
++
++	if (any_quarantined) {
++		if (ceetm->sp)
++			qman_sp_disable_ceetm_mode(ceetm->sp->dcp_idx,
++						   ceetm->sp->idx);
++		netdev_err(net_dev,
++			   "CEETM teardown had quarantined class(es); LNI/SP retained\n");
++	} else {
++		if (ceetm->sp) {
++			ceetm->sp->lni = NULL;
++			qman_ceetm_sp_release(ceetm->sp);
++		}
++	}
++
++	prev_real = ceetm->prev_real_txqs;
++	if (!prev_real)
++		prev_real = priv->num_tc * dpaa_num_txqs_per_tc();
++	netif_set_real_num_tx_queues(net_dev, prev_real);
++
++	if (!any_quarantined)
++		kfree(ceetm);
++
++	/* Re-open ASK2 egress admission (now back on conventional WQ6 FQs). */
++	dpaa_fo_notify_egress_change(net_dev, DPAA_EGRESS_CEETM_POST_CHANGE, 0);
++	netdev_info(net_dev, "CEETM HTB offload removed\n");
++}
++
++/* A458: Bounded drain of ALL conventional WQ TX FQs (both SW FQ_TYPE_TX and
++ * ASK2 offload FQ_TYPE_TX_NO_CONFIRM on priv->dpaa_fq_list) before switching
++ * the DCP0 sub-portal into CEETM mode (which stops conventional WQ dequeues).
++ * Caller must have paused SW TX (ceetm_tx_paused + netif_tx_disable) and
++ * quiesced ASK2 FE records so no new frames enter these FQs. */
++static int dpaa_ceetm_drain_plain_tx_fqs(struct dpaa_priv *priv)
++{
++	unsigned long deadline = jiffies + msecs_to_jiffies(50);
++	struct dpaa_fq *dpaa_fq;
++
++	for (;;) {
++		bool busy = false;
++
++		list_for_each_entry(dpaa_fq, &priv->dpaa_fq_list, list) {
++			struct qm_mcr_queryfq_np np;
++			int err;
++
++			if (dpaa_fq->fq_type != FQ_TYPE_TX &&
++			    dpaa_fq->fq_type != FQ_TYPE_TX_NO_CONFIRM)
++				continue;
++			memset(&np, 0, sizeof(np));
++			err = qman_query_fq_np(&dpaa_fq->fq_base, &np);
++			if (err)
++				return err;
++			if (be32_to_cpu(np.frm_cnt) & qm_mcr_frm_cnt_mask) {
++				busy = true;
++				break;
++			}
++		}
++		if (!busy)
++			return 0;
++		if (time_after_eq(jiffies, deadline))
++			return -EBUSY;
++		usleep_range(50, 100);
++	}
++}
++
++static int dpaa_ceetm_htb_create(struct net_device *net_dev,
++				 struct tc_htb_qopt_offload *opt)
++{
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct dpaa_ceetm *ceetm;
++	enum qm_dc_portal dcp;
++	unsigned int sp_id;
++	bool stopped_tx = false;
++	u32 channel, budget;
++	int err;
++
++	if (priv->ceetm) {
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "CEETM HTB offload already installed");
++		return -EEXIST;
++	}
++	if (priv->num_tc > 1) {
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "disable mqprio before installing HTB offload");
++		return -EBUSY;
++	}
++
++	/* LS1046A is single-FMan: only DCP0 sub-portals are valid. */
++	channel = fman_port_get_qman_channel_id(priv->mac_dev->port[TX]);
++	if (channel > DPAA_CEETM_DCP0_MAX_CHANNEL) {
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "Tx port is not on FMan DCP0; CEETM unsupported");
++		return -EOPNOTSUPP;
++	}
++	sp_id = channel & DPAA_CEETM_SP_MASK;
++	dcp = qm_dc_portal_fman0;
++
++	ceetm = kzalloc(sizeof(*ceetm), GFP_KERNEL);
++	if (!ceetm)
++		return -ENOMEM;
++	ceetm->base_txq = dpaa_max_num_txqs();
++	ceetm->prev_real_txqs = net_dev->real_num_tx_queues;
++	ceetm->htb_maj = opt->parent_classid;
++	ceetm->defcls = opt->classid;
++
++	dpaa_ceetm_prescaler_once(dcp);
++
++	/* Fence and retire every ASK2 HW flow egressing this port BEFORE
++	 * switching the sub-portal to CEETM mode (which stops WQ6 dequeues).
++	 * Abort cleanly on -EBUSY so live WQ6 flows are never blackholed. */
++	err = dpaa_fo_notify_egress_change(net_dev,
++					   DPAA_EGRESS_CEETM_PRE_CHANGE, 0);
++	if (err) {
++		dpaa_fo_notify_egress_change(net_dev,
++					     DPAA_EGRESS_CEETM_POST_CHANGE, 0);
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "failed to quiesce ASK offload flows before CEETM enable");
++		goto err_free;
++	}
++
++	/* Drain and deactivate any WGFP confirmed TX FQ on this port before
++	 * CEETM claims the sub-portal. */
++	dpaa_wgfp_egress_deactivate(net_dev);
++
++	/* A458: Pause SW TX and drain conventional WQ TX + no-confirm FQs before
++	 * switching the sub-portal to CEETM mode. Publish ceetm_tx_paused and
++	 * synchronize_net() FIRST so any in-flight dpaa_eth_cgscn(0) that read
++	 * false has already exited before netif_tx_disable() stops the queues. */
++	if (netif_running(net_dev)) {
++		WRITE_ONCE(priv->ceetm_tx_paused, true);
++		synchronize_net();
++		netif_tx_disable(net_dev);
++		stopped_tx = true;
++	}
++	err = dpaa_ceetm_drain_plain_tx_fqs(priv);
++	if (err) {
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "plain TX queues did not drain before CEETM enable");
++		goto err_wake_tx;
++	}
++
++	err = qman_ceetm_sp_claim(&ceetm->sp, dcp, sp_id);
++	if (err) {
++		NL_SET_ERR_MSG_MOD(opt->extack, "CEETM sub-portal claim failed");
++		goto err_wake_tx;
++	}
++
++	err = qman_ceetm_lni_claim(&ceetm->lni, dcp, sp_id);
++	if (err) {
++		NL_SET_ERR_MSG_MOD(opt->extack, "CEETM LNI claim failed");
++		goto err_release_sp;
++	}
++
++	err = qman_ceetm_sp_set_lni(ceetm->sp, ceetm->lni);
++	if (err) {
++		NL_SET_ERR_MSG_MOD(opt->extack, "CEETM sub-portal->LNI map failed");
++		goto err_release_lni;
++	}
++
++	err = qman_ceetm_lni_enable_shaper(ceetm->lni, 1, DPAA_CEETM_LNI_OAL);
++	if (err) {
++		NL_SET_ERR_MSG_MOD(opt->extack, "CEETM LNI shaper enable failed");
++		goto err_release_lni;
++	}
++	{
++		struct qm_ceetm_rate inf = QM_CEETM_RATE_INFINITE;
++		struct qm_ceetm_rate zero = { 0, 0 };
++
++		err = qman_ceetm_lni_set_commit_rate(ceetm->lni, &inf,
++						     DPAA_CEETM_BSIZE);
++		if (!err)
++			err = qman_ceetm_lni_set_excess_rate(ceetm->lni, &zero,
++							     DPAA_CEETM_BSIZE);
++		if (err) {
++			NL_SET_ERR_MSG_MOD(opt->extack,
++					   "CEETM LNI shaper rate config failed");
++			goto err_release_lni;
++		}
++	}
++
++	/* Publish BEFORE building the default channel (see DEFECT B notes). */
++	smp_store_release(&priv->ceetm, ceetm);
++
++	budget = dpaa_ceetm_port_frame_budget(priv, READ_ONCE(net_dev->mtu));
++	err = dpaa_ceetm_chan_build(net_dev, ceetm, &ceetm->def_chan, 0,
++				    DPAA_CEETM_DEFAULT_RATE_BPS,
++				    DPAA_CEETM_DEFAULT_RATE_BPS);
++	if (err) {
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "CEETM default channel claim failed");
++		goto err_unpublish;
++	}
++	err = dpaa_ceetm_cq_build(net_dev, &ceetm->def_chan, &ceetm->def,
++				  DPAA_CEETM_CQ_PRIO, false, 0, budget);
++	if (err) {
++		dpaa_ceetm_chan_destroy(&ceetm->def_chan);
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "CEETM default CQ build failed");
++		goto err_unpublish;
++	}
++	smp_store_release(&ceetm->def.used, true);
++	if (stopped_tx) {
++		WRITE_ONCE(priv->ceetm_tx_paused, false);
++		smp_mb();
++		/* Plain-WQ TX FQs were drained to 0 and SW TX now targets CEETM
++		 * LFQs governed by per-CQ CCGRs (not priv->cgr_data); only wake
++		 * if plain CGR did not report congestion while paused. */
++		if (!READ_ONCE(priv->ceetm_cgr_congested))
++			netif_tx_wake_all_queues(net_dev);
++		stopped_tx = false;
++	}
++
++	dpaa_fo_notify_egress_change(net_dev, DPAA_EGRESS_CEETM_POST_CHANGE, 0);
++
++	netdev_info(net_dev,
++		    "CEETM HTB offload installed (sp %u, lni %u, frame-budget %u)\n",
++		    ceetm->sp->idx, ceetm->lni->idx, budget);
++	qman_ceetm_dump_state("install", ceetm->sp, ceetm->lni,
++			      ceetm->def_chan.channel, ceetm->def.cq,
++			      ceetm->def.ccg);
++	return 0;
++
++err_unpublish:
++	smp_store_release(&priv->ceetm, NULL);
++	synchronize_net();
++err_release_lni:
++	qman_ceetm_lni_release(ceetm->lni);
++	ceetm->sp->lni = NULL;
++err_release_sp:
++	qman_ceetm_sp_release(ceetm->sp);
++err_wake_tx:
++	if (stopped_tx) {
++		WRITE_ONCE(priv->ceetm_tx_paused, false);
++		smp_mb();
++		if (!READ_ONCE(priv->ceetm_cgr_congested))
++			netif_tx_wake_all_queues(net_dev);
++	}
++	dpaa_fo_notify_egress_change(net_dev, DPAA_EGRESS_CEETM_POST_CHANGE, 0);
++err_free:
++	kfree(ceetm);
++	return err;
++}
++
++static int dpaa_ceetm_htb_destroy(struct net_device *net_dev,
++				  struct tc_htb_qopt_offload *opt)
++{
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct dpaa_ceetm *ceetm = priv->ceetm;
++	int i;
++
++	if (ceetm) {
++		qman_ceetm_dump_state("destroy", ceetm->sp, ceetm->lni,
++				      ceetm->def_chan.channel, ceetm->def.cq,
++				      ceetm->def.ccg);
++		for (i = 0; i < DPAA_CEETM_MAX_TXQS; i++)
++			if (ceetm->leaf[i].used && ceetm->leaf[i].chan)
++				qman_ceetm_dump_state("leaf",
++						      NULL, NULL,
++						      ceetm->leaf[i].chan->channel,
++						      ceetm->leaf[i].cq,
++						      ceetm->leaf[i].ccg);
++	}
++
++	dpaa_ceetm_teardown(priv);
++	return 0;
++}
++
++static int dpaa_ceetm_htb_leaf_alloc(struct net_device *net_dev,
++				     struct tc_htb_qopt_offload *opt)
++{
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct dpaa_ceetm *ceetm = priv->ceetm;
++	struct dpaa_ceetm_chan *ch = NULL;
++	unsigned int next_active;
++	bool own_chan = false, is_wbfs = false;
++	u64 rate_bps, ceil_bps;
++	u32 budget, share, hw_fqid, minor, wbfs_weight = 0;
++	u8 cq_prio = DPAA_CEETM_CQ_PRIO;
++	int slot, err;
++
++	if (!ceetm) {
++		NL_SET_ERR_MSG_MOD(opt->extack, "HTB offload not initialised");
++		return -EINVAL;
++	}
++
++	minor = TC_H_MIN(opt->classid);
++	if (!minor) {
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "CEETM classid minor must be non-zero");
++		return -EINVAL;
++	}
++	if (dpaa_ceetm_find_slot(ceetm, minor) >= 0) {
++		NL_SET_ERR_MSG_MOD(opt->extack, "CEETM classid already exists");
++		return -EEXIST;
++	}
++
++	for (slot = 0; slot < DPAA_CEETM_MAX_TXQS; slot++)
++		if (!ceetm->leaf[slot].cq && !ceetm->leaf[slot].quarantined)
++			break;
++	if (slot == DPAA_CEETM_MAX_TXQS) {
++		NL_SET_ERR_MSG_MOD(opt->extack, "no free CEETM class queue");
++		return -ENOSPC;
++	}
++
++	budget = dpaa_ceetm_port_frame_budget(priv, READ_ONCE(net_dev->mtu));
++	next_active = dpaa_ceetm_active_cqs(ceetm) + 1;
++	share = budget / next_active;
++	if (share < DPAA_CEETM_MIN_CQ_FRAMES) {
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "CEETM frame budget exhausted for additional leaf");
++		return -ENOSPC;
++	}
++
++	if (opt->parent_classid != TC_HTB_CLASSID_ROOT) {
++		ch = dpaa_ceetm_find_inner_chan(ceetm,
++						TC_H_MIN(opt->parent_classid));
++		if (!ch) {
++			NL_SET_ERR_MSG_MOD(opt->extack,
++					   "DPAA CEETM supports at most 2 levels (root -> channel -> strict CQ 0..7 / WBFS CQ 8..15)");
++			return -EOPNOTSUPP;
++		}
++		if (ch->quarantined) {
++			NL_SET_ERR_MSG_MOD(opt->extack,
++					   "CEETM parent channel is quarantined");
++			return -EBUSY;
++		}
++		if (opt->quantum) {
++			struct qm_ceetm_weight_code wc;
++			int wbfs_cq;
++
++			if (qman_ceetm_ratio2wbfs(opt->quantum, 1, &wc, 0)) {
++				NL_SET_ERR_MSG_MOD(opt->extack,
++						   "CEETM WBFS quantum must be a weight of 1..248");
++				return -ERANGE;
++			}
++			wbfs_cq = dpaa_ceetm_alloc_wbfs_cq(ch);
++			if (wbfs_cq < 0) {
++				NL_SET_ERR_MSG_MOD(opt->extack,
++						   "no free CEETM WBFS class queue on parent channel (max 8)");
++				return -ENOSPC;
++			}
++			is_wbfs = true;
++			wbfs_weight = opt->quantum;
++			cq_prio = (u8)wbfs_cq;
++		} else {
++			cq_prio = min_t(u8, opt->prio,
++					DPAA_CEETM_MAX_CQ_PRIO - 1);
++			if (ch->cq_mask & BIT(cq_prio)) {
++				NL_SET_ERR_MSG_MOD(opt->extack,
++						   "CEETM strict-priority level already in use on parent channel; set distinct prio 0..7 or give quantum 1..248 for WBFS");
++				return -EEXIST;
++			}
++		}
++	}
++
++	if (opt->parent_classid == TC_HTB_CLASSID_ROOT) {
++		err = dpaa_ceetm_parse_rates(opt, &rate_bps, &ceil_bps);
++		if (err)
++			return err;
++	}
++
++	/* Pair PRE_CHANGE with POST_CHANGE so ASK2's transition fence stays
++	 * balanced and any pre-existing HW flow carrying ct->mark == minor
++	 * (previously on defcls) re-admits onto the new leaf class immediately. */
++	err = dpaa_fo_notify_egress_change(net_dev,
++					   DPAA_EGRESS_CEETM_PRE_CHANGE, 0);
++	if (err) {
++		dpaa_fo_notify_egress_change(net_dev,
++					     DPAA_EGRESS_CEETM_POST_CHANGE, 0);
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "failed to quiesce ASK flows before CEETM leaf_alloc");
++		return -EBUSY;
++	}
++
++	if (opt->parent_classid == TC_HTB_CLASSID_ROOT) {
++		/* 1-level root leaf: owns its own CEETM channel at CQ 0. */
++		ch = dpaa_ceetm_alloc_chan(ceetm);
++		if (!ch) {
++			dpaa_fo_notify_egress_change(net_dev,
++						     DPAA_EGRESS_CEETM_POST_CHANGE,
++						     0);
++			NL_SET_ERR_MSG_MOD(opt->extack,
++					   "no free CEETM channel");
++			return -ENOSPC;
++		}
++		err = dpaa_ceetm_chan_build(net_dev, ceetm, ch, minor,
++					    rate_bps, ceil_bps);
++		if (err) {
++			dpaa_fo_notify_egress_change(net_dev,
++						     DPAA_EGRESS_CEETM_POST_CHANGE,
++						     0);
++			NL_SET_ERR_MSG_MOD(opt->extack,
++					   "CEETM leaf channel build failed");
++			return err;
++		}
++		own_chan = true;
++		cq_prio = DPAA_CEETM_CQ_PRIO;
++	}
++
++	err = dpaa_ceetm_cq_build(net_dev, ch, &ceetm->leaf[slot],
++				  cq_prio, is_wbfs, wbfs_weight, share);
++	if (err) {
++		if (own_chan)
++			dpaa_ceetm_chan_destroy(ch);
++		dpaa_fo_notify_egress_change(net_dev,
++					     DPAA_EGRESS_CEETM_POST_CHANGE, 0);
++		NL_SET_ERR_MSG_MOD(opt->extack, "CEETM CQ build failed");
++		return err;
++	}
++	WRITE_ONCE(ceetm->leaf[slot].classid, minor);
++
++	err = netif_set_real_num_tx_queues(net_dev,
++			max_t(unsigned int, net_dev->real_num_tx_queues,
++			      ceetm->base_txq + slot + 1));
++	if (err) {
++		NL_SET_ERR_MSG_MOD(opt->extack, "failed to grow Tx queues");
++		dpaa_ceetm_destroy_class(&ceetm->leaf[slot], false, own_chan,
++					 false);
++		dpaa_fo_notify_egress_change(net_dev,
++					     DPAA_EGRESS_CEETM_POST_CHANGE, 0);
++		return err;
++	}
++
++	/* Shrink sibling CQs to the new share before publishing this leaf. */
++	dpaa_ceetm_rebalance_ccgs(priv, ceetm, READ_ONCE(net_dev->mtu));
++
++	/* Publish the slot last so xmit and ASK2 see a complete class. */
++	smp_store_release(&ceetm->leaf[slot].used, true);
++	opt->qid = ceetm->base_txq + slot;
++	dpaa_ceetm_dscp_resync(net_dev);
++
++	hw_fqid = ceetm->leaf[slot].hw_lfq ?
++		  (ceetm->leaf[slot].hw_lfq->idx & 0x00FFFFFFU) : 0;
++	dpaa_fo_notify_egress_change(net_dev, DPAA_EGRESS_CEETM_POST_CHANGE,
++				     (minor == ceetm->defcls) ? hw_fqid : 0);
++	return 0;
++}
++
++/*
++ * Promote a root-level leaf (parent_classid) into a 2-level inner CEETM
++ * channel and assign its existing Tx queue slot to the first child leaf
++ * (opt->classid) at strict-priority CQ min(opt->prio, 7).
++ */
++static int dpaa_ceetm_htb_leaf_to_inner(struct net_device *net_dev,
++					struct tc_htb_qopt_offload *opt)
++{
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct dpaa_ceetm *ceetm = priv->ceetm;
++	struct dpaa_ceetm_class *cls;
++	struct dpaa_ceetm_chan *ch;
++	u32 parent_minor, child_minor, old_fqid, new_fqid, budget, share;
++	u32 new_weight = 0;
++	u8 old_prio, new_prio;
++	bool new_wbfs = false;
++	int slot, quiesce_rc, err;
++
++	if (!ceetm) {
++		NL_SET_ERR_MSG_MOD(opt->extack, "HTB offload not initialised");
++		return -EINVAL;
++	}
++
++	parent_minor = TC_H_MIN(opt->parent_classid);
++	child_minor = TC_H_MIN(opt->classid);
++	slot = dpaa_ceetm_find_slot(ceetm, parent_minor);
++	if (slot < 0) {
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "parent class not found for CEETM promotion");
++		return -ENOENT;
++	}
++	cls = &ceetm->leaf[slot];
++	ch = cls->chan;
++	if (!ch || ch->is_inner) {
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "DPAA CEETM supports at most 2 levels (root -> channel -> strict CQ 0..7 / WBFS CQ 8..15)");
++		return -EOPNOTSUPP;
++	}
++
++	old_prio = cls->cq_prio;
++	if (opt->quantum) {
++		struct qm_ceetm_weight_code wc;
++
++		if (qman_ceetm_ratio2wbfs(opt->quantum, 1, &wc, 0)) {
++			NL_SET_ERR_MSG_MOD(opt->extack,
++					   "CEETM WBFS quantum must be a weight of 1..248");
++			return -ERANGE;
++		}
++		new_wbfs = true;
++		new_weight = opt->quantum;
++		new_prio = DPAA_CEETM_WBFS_START;
++	} else {
++		new_prio = min_t(u8, opt->prio, DPAA_CEETM_MAX_CQ_PRIO - 1);
++	}
++	old_fqid = cls->hw_lfq ? (cls->hw_lfq->idx & 0x00FFFFFFU) : 0;
++
++	quiesce_rc = dpaa_fo_notify_egress_change(net_dev,
++						  DPAA_EGRESS_CEETM_PRE_CHANGE,
++						  old_fqid);
++	if (quiesce_rc) {
++		dpaa_fo_notify_egress_change(net_dev,
++					     DPAA_EGRESS_CEETM_POST_CHANGE, 0);
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "failed to quiesce ASK flows before CEETM leaf_to_inner");
++		return -EBUSY;
++	}
++
++	smp_store_release(&cls->used, false);
++	synchronize_net();
++
++	if (new_wbfs != cls->is_wbfs || new_prio != old_prio) {
++		budget = dpaa_ceetm_port_frame_budget(priv,
++						      READ_ONCE(net_dev->mtu));
++		share = max_t(u32, budget / max_t(unsigned int,
++						  dpaa_ceetm_active_cqs(ceetm),
++						  1U), 1U);
++		if (dpaa_ceetm_destroy_class(cls, false, false, false)) {
++			dpaa_ceetm_dscp_resync(net_dev);
++			dpaa_fo_notify_egress_change(net_dev,
++						     DPAA_EGRESS_CEETM_POST_CHANGE,
++						     0);
++			NL_SET_ERR_MSG_MOD(opt->extack,
++					   "CEETM CQ drain failed during promotion; channel quarantined");
++			return -EBUSY;
++		}
++		err = dpaa_ceetm_cq_build(net_dev, ch, cls, new_prio,
++					  new_wbfs, new_weight, share);
++		if (err) {
++			/* Attempt to restore parent at old_prio before failing. */
++			if (!dpaa_ceetm_cq_build(net_dev, ch, cls, old_prio,
++						 false, 0, share)) {
++				WRITE_ONCE(cls->classid, parent_minor);
++				smp_store_release(&cls->used, true);
++			}
++			dpaa_ceetm_dscp_resync(net_dev);
++			dpaa_fo_notify_egress_change(net_dev,
++						     DPAA_EGRESS_CEETM_POST_CHANGE,
++						     0);
++			NL_SET_ERR_MSG_MOD(opt->extack,
++					   "CEETM child CQ build failed");
++			return err;
++		}
++	}
++
++	WRITE_ONCE(ch->is_inner, true);
++	dpaa_ceetm_clear_red_state(cls);
++	WRITE_ONCE(cls->red_soft_pending_handle, 0);
++	WRITE_ONCE(cls->classid, child_minor);
++	dpaa_ceetm_rebalance_ccgs(priv, ceetm, READ_ONCE(net_dev->mtu));
++	smp_store_release(&cls->used, true);
++	dpaa_ceetm_dscp_resync(net_dev);
++
++	new_fqid = cls->hw_lfq ? (cls->hw_lfq->idx & 0x00FFFFFFU) : 0;
++	dpaa_fo_notify_egress_change(net_dev, DPAA_EGRESS_CEETM_POST_CHANGE,
++				     (child_minor == ceetm->defcls) ? new_fqid : 0);
++	return 0;
++}
++
++static int dpaa_ceetm_htb_leaf_del(struct net_device *net_dev,
++				   struct tc_htb_qopt_offload *opt)
++{
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct dpaa_ceetm *ceetm = priv->ceetm;
++	struct dpaa_ceetm_class *cls;
++	struct dpaa_ceetm_chan *ch;
++	u32 hw_fqid;
++	int slot, quiesce_rc, err = 0;
++
++	if (!ceetm)
++		return -EINVAL;
++
++	slot = dpaa_ceetm_find_slot(ceetm, TC_H_MIN(opt->classid));
++	if (slot < 0)
++		return -ENOENT;
++	cls = &ceetm->leaf[slot];
++	ch = cls->chan;
++
++	hw_fqid = cls->hw_lfq ? (cls->hw_lfq->idx & 0x00FFFFFFU) : 0;
++
++	/* Fence and retire every ASK2 flow targeting this leaf's hw_lfq BEFORE
++	 * tearing down its CQ/channel. */
++	quiesce_rc = dpaa_fo_notify_egress_change(net_dev,
++						  DPAA_EGRESS_CEETM_PRE_CHANGE,
++						  hw_fqid);
++	if (quiesce_rc && opt->command != TC_HTB_LEAF_DEL_LAST_FORCE) {
++		/* Non-forced delete/demote: abort cleanly BEFORE unpublishing
++		 * cls->used or poisoning a shared 2-level parent channel. */
++		dpaa_fo_notify_egress_change(net_dev,
++					     DPAA_EGRESS_CEETM_POST_CHANGE, 0);
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "failed to quiesce ASK flows before CEETM leaf_del");
++		return -EBUSY;
++	}
++
++	smp_store_release(&cls->used, false);
++	synchronize_net();
++
++	if (opt->command == TC_HTB_LEAF_DEL_LAST && ch && ch->is_inner &&
++	    hweight16(ch->live_cq_mask) == 1) {
++		/* sch_htb demotes the inner parent channel back into a leaf on
++		 * the SAME Tx queue slot when its last child is deleted. */
++		if (cls->is_wbfs || cls->cq_prio != DPAA_CEETM_CQ_PRIO) {
++			u8 old_prio = cls->cq_prio;
++			bool old_wbfs = cls->is_wbfs;
++			u32 old_weight = cls->wbfs_weight;
++			u32 old_classid = cls->classid;
++			u32 budget = dpaa_ceetm_port_frame_budget(priv,
++							READ_ONCE(net_dev->mtu));
++			u32 share = max_t(u32, budget / max_t(unsigned int,
++						dpaa_ceetm_active_cqs(ceetm),
++						1U), 1U);
++
++			if (ch->cq_mask & BIT(DPAA_CEETM_CQ_PRIO)) {
++				/* Strict CQ 0 is held by a quarantined sibling:
++				 * cannot demote cleanly onto CQ 0. */
++				smp_store_release(&cls->used, true);
++				dpaa_fo_notify_egress_change(net_dev,
++							     DPAA_EGRESS_CEETM_POST_CHANGE,
++							     0);
++				NL_SET_ERR_MSG_MOD(opt->extack,
++						   "CEETM CQ 0 quarantined; cannot demote parent channel");
++				return -EBUSY;
++			}
++
++			if (dpaa_ceetm_destroy_class(cls, false, false, false)) {
++				dpaa_ceetm_dscp_resync(net_dev);
++				dpaa_fo_notify_egress_change(net_dev,
++							     DPAA_EGRESS_CEETM_POST_CHANGE,
++							     0);
++				NL_SET_ERR_MSG_MOD(opt->extack,
++						   "CEETM CQ drain failed during demotion; channel quarantined");
++				return -EBUSY;
++			}
++			err = dpaa_ceetm_cq_build(net_dev, ch, cls,
++						  DPAA_CEETM_CQ_PRIO, false, 0,
++						  share);
++			if (err) {
++				if (!dpaa_ceetm_cq_build(net_dev, ch, cls,
++							 old_prio, old_wbfs,
++							 old_weight, share)) {
++					WRITE_ONCE(cls->classid, old_classid);
++					smp_store_release(&cls->used, true);
++				}
++				dpaa_ceetm_dscp_resync(net_dev);
++				dpaa_fo_notify_egress_change(net_dev,
++							     DPAA_EGRESS_CEETM_POST_CHANGE,
++							     0);
++				NL_SET_ERR_MSG_MOD(opt->extack,
++						   "CEETM parent CQ rebuild failed during demotion");
++				return err;
++			}
++		}
++		WRITE_ONCE(ch->is_inner, false);
++		dpaa_ceetm_clear_red_state(cls);
++		WRITE_ONCE(cls->red_soft_pending_handle, 0);
++		WRITE_ONCE(cls->classid, ch->classid);
++		smp_store_release(&cls->used, true);
++		dpaa_ceetm_rebalance_ccgs(priv, ceetm, READ_ONCE(net_dev->mtu));
++		dpaa_ceetm_dscp_resync(net_dev);
++		dpaa_fo_notify_egress_change(net_dev,
++					     DPAA_EGRESS_CEETM_POST_CHANGE, 0);
++		return 0;
++	}
++
++	dpaa_ceetm_destroy_class(cls, quiesce_rc != 0, true, false);
++	dpaa_ceetm_rebalance_ccgs(priv, ceetm, READ_ONCE(net_dev->mtu));
++	dpaa_ceetm_dscp_resync(net_dev);
++
++	dpaa_fo_notify_egress_change(net_dev, DPAA_EGRESS_CEETM_POST_CHANGE, 0);
++	return 0;
++}
++
++static int dpaa_ceetm_htb_node_modify(struct net_device *net_dev,
++				      struct tc_htb_qopt_offload *opt)
++{
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct dpaa_ceetm *ceetm = priv->ceetm;
++	struct dpaa_ceetm_chan *ch;
++	u32 minor = TC_H_MIN(opt->classid);
++	u64 rate_bps, ceil_bps;
++	int slot, err;
++
++	if (!ceetm)
++		return -EINVAL;
++
++	/* Inner 2-level channel rate/ceil modify (live via QMan MC, 0 drops). */
++	ch = dpaa_ceetm_find_inner_chan(ceetm, minor);
++	if (ch) {
++		err = dpaa_ceetm_parse_rates(opt, &rate_bps, &ceil_bps);
++		if (err)
++			return err;
++		err = dpaa_ceetm_chan_set_rates(net_dev, ch, rate_bps, ceil_bps);
++		if (err) {
++			NL_SET_ERR_MSG_MOD(opt->extack,
++					   "failed to update CEETM channel shaper rate");
++			return err;
++		}
++		return 0;
++	}
++
++	slot = dpaa_ceetm_find_slot(ceetm, minor);
++	if (slot < 0)
++		return -ENOENT;
++	ch = ceetm->leaf[slot].chan;
++	if (!ch || !ch->shaped) {
++		NL_SET_ERR_MSG_MOD(opt->extack, "class is not shaped");
++		return -EINVAL;
++	}
++	if (ch->is_inner) {
++		struct dpaa_ceetm_class *cls = &ceetm->leaf[slot];
++
++		if (cls->is_wbfs) {
++			struct qm_ceetm_weight_code wc;
++
++			/* sch_htb passes hopt->quantum == 0 when a rate/ceil
++			 * change omits quantum; keep the existing WBFS weight. */
++			if (!opt->quantum)
++				return 0;
++			if (opt->quantum != cls->wbfs_weight) {
++				int qrc;
++
++				if (qman_ceetm_ratio2wbfs(opt->quantum, 1,
++							  &wc, 0)) {
++					NL_SET_ERR_MSG_MOD(opt->extack,
++							   "CEETM WBFS quantum must be a weight of 1..248");
++					return -ERANGE;
++				}
++				/* Quiesce ASK2 HW flows so equal-weight pool
++				 * membership changes never leave unmarked bulk
++				 * HW flows pinned on an unequal-weight leaf
++				 * (P1-3 fix). */
++				qrc = dpaa_fo_notify_egress_change(
++					net_dev, DPAA_EGRESS_CEETM_PRE_CHANGE,
++					0);
++				if (qrc) {
++					dpaa_fo_notify_egress_change(
++						net_dev,
++						DPAA_EGRESS_CEETM_POST_CHANGE,
++						0);
++					NL_SET_ERR_MSG_MOD(opt->extack,
++							   "failed to quiesce ASK flows before WBFS weight change");
++					return -EBUSY;
++				}
++				err = qman_ceetm_set_queue_weight(cls->cq, &wc);
++				if (!err)
++					WRITE_ONCE(cls->wbfs_weight,
++						   opt->quantum);
++				dpaa_fo_notify_egress_change(
++					net_dev, DPAA_EGRESS_CEETM_POST_CHANGE,
++					0);
++				if (err) {
++					NL_SET_ERR_MSG_MOD(opt->extack,
++							   "failed to update CEETM WBFS queue weight");
++					return err;
++				}
++			}
++			return 0;
++		}
++
++		/* Child strict CQs share their parent inner channel's shaper
++		 * and cannot change CQ index or switch to WBFS in place. */
++		if (opt->quantum) {
++			NL_SET_ERR_MSG_MOD(opt->extack,
++					   "delete and re-add class to switch between strict priority and WBFS");
++			return -EOPNOTSUPP;
++		}
++		if (min_t(u8, opt->prio, DPAA_CEETM_MAX_CQ_PRIO - 1) !=
++		    cls->cq_prio) {
++			NL_SET_ERR_MSG_MOD(opt->extack,
++					   "delete and re-add class to change CEETM priority");
++			return -EOPNOTSUPP;
++		}
++		return 0;
++	}
++
++	err = dpaa_ceetm_parse_rates(opt, &rate_bps, &ceil_bps);
++	if (err)
++		return err;
++	err = dpaa_ceetm_chan_set_rates(net_dev, ch, rate_bps, ceil_bps);
++	if (err) {
++		NL_SET_ERR_MSG_MOD(opt->extack,
++				   "failed to update CEETM shaper rate");
++		return err;
++	}
++	return 0;
++}
++
++static int dpaa_ceetm_htb_query(struct net_device *net_dev,
++				struct tc_htb_qopt_offload *opt)
++{
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct dpaa_ceetm *ceetm = priv->ceetm;
++	int slot;
++
++	if (!ceetm)
++		return -EINVAL;
++
++	slot = dpaa_ceetm_find_slot(ceetm, TC_H_MIN(opt->classid));
++	if (slot < 0)
++		return -ENOENT;
++	opt->qid = ceetm->base_txq + slot;
++	return 0;
++}
++
++int dpaa_ceetm_setup_htb(struct net_device *net_dev, void *type_data)
++{
++	struct tc_htb_qopt_offload *opt = type_data;
++
++	ASSERT_RTNL();
++
++	switch (opt->command) {
++	case TC_HTB_CREATE:
++		return dpaa_ceetm_htb_create(net_dev, opt);
++	case TC_HTB_DESTROY:
++		return dpaa_ceetm_htb_destroy(net_dev, opt);
++	case TC_HTB_LEAF_ALLOC_QUEUE:
++		return dpaa_ceetm_htb_leaf_alloc(net_dev, opt);
++	case TC_HTB_LEAF_TO_INNER:
++		return dpaa_ceetm_htb_leaf_to_inner(net_dev, opt);
++	case TC_HTB_LEAF_DEL:
++	case TC_HTB_LEAF_DEL_LAST:
++	case TC_HTB_LEAF_DEL_LAST_FORCE:
++		return dpaa_ceetm_htb_leaf_del(net_dev, opt);
++	case TC_HTB_NODE_MODIFY:
++		return dpaa_ceetm_htb_node_modify(net_dev, opt);
++	case TC_HTB_LEAF_QUERY_QUEUE:
++		return dpaa_ceetm_htb_query(net_dev, opt);
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++/* Synchronously refresh ASK2 soft-qdisc state when a leaf RED qdisc changes
++ * offload status (withdraw HW flows immediately if falling back to SW). */
++static void dpaa_ceetm_red_sync_ask(struct net_device *net_dev,
++				    bool withdraw_hw)
++{
++	if (withdraw_hw)
++		dpaa_fo_notify_egress_change(net_dev,
++					     DPAA_EGRESS_CEETM_PRE_CHANGE, 0);
++	dpaa_fo_notify_egress_change(net_dev,
++				     DPAA_EGRESS_CEETM_POST_CHANGE, 0);
++}
++
++static u32 dpaa_ceetm_current_share(const struct dpaa_priv *priv,
++				    const struct dpaa_ceetm *ceetm,
++				    unsigned int mtu)
++{
++	unsigned int n = max_t(unsigned int, dpaa_ceetm_active_cqs(ceetm), 1U);
++	u32 budget = dpaa_ceetm_port_frame_budget(priv, mtu);
++
++	return max_t(u32, budget / n, 1U);
++}
++
++int dpaa_ceetm_setup_red(struct net_device *net_dev, void *type_data)
++{
++	struct tc_red_qopt_offload *opt = type_data;
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct dpaa_ceetm *ceetm;
++	struct dpaa_ceetm_class *cls = NULL;
++	const char *refused = NULL;
++	unsigned int mtu;
++	bool running;
++	u32 share;
++	int slot, rc = -EOPNOTSUPP;
++
++	ASSERT_RTNL();
++	ceetm = priv->ceetm;
++	if (!ceetm) {
++		if (opt->command == TC_RED_REPLACE)
++			netdev_warn(net_dev,
++				    "RED qdisc %x: not offloaded: CEETM HTB offload is not installed\n",
++				    TC_H_MAJ(opt->handle) >> 16);
++		return -EOPNOTSUPP;
++	}
++
++	mtu = READ_ONCE(net_dev->mtu);
++	share = dpaa_ceetm_current_share(priv, ceetm, mtu);
++
++	if (opt->parent == TC_H_ROOT) {
++		refused = "root qdisc has no single CEETM class queue";
++	} else if ((TC_H_MAJ(opt->parent) >> 16) != ceetm->htb_maj) {
++		refused = "not grafted directly on an offloaded HTB class";
++	} else if (dpaa_ceetm_find_inner_chan(ceetm, TC_H_MIN(opt->parent))) {
++		refused = "inner CEETM channel has no congestion group";
++	} else {
++		slot = dpaa_ceetm_find_slot(ceetm, TC_H_MIN(opt->parent));
++		if (slot < 0)
++			refused = "no such offloaded HTB leaf class";
++		else
++			cls = &ceetm->leaf[slot];
++	}
++
++	running = cls && cls->red_active && cls->red_handle == opt->handle;
++
++	switch (opt->command) {
++	case TC_RED_REPLACE: {
++		bool had;
++		u32 had_handle, had_min, had_max, had_prob, had_limit;
++
++		if (!refused && opt->set.is_ecn) {
++			refused = "CEETM hardware drops and cannot mark ECN";
++		} else if (!refused && opt->set.is_nodrop) {
++			refused = "CEETM hardware cannot offload nodrop";
++		} else if (!refused &&
++			   (!opt->set.limit || !opt->set.max ||
++			    opt->set.max <= opt->set.min)) {
++			refused = "RED requires limit > 0 and min < max";
++			rc = -EINVAL;
++		} else if (!refused && cls) {
++			had = cls->red_active;
++			had_handle = cls->red_handle;
++			had_min = cls->red_min;
++			had_max = cls->red_max;
++			had_prob = cls->red_prob;
++			had_limit = cls->red_limit;
++
++			cls->red_min = opt->set.min;
++			cls->red_max = opt->set.max;
++			cls->red_prob = opt->set.probability;
++			cls->red_limit = opt->set.limit;
++			if (!dpaa_ceetm_set_ccg_wred(cls, share, mtu)) {
++				if (had && !running) {
++					cls->red_displaced = true;
++					cls->red_displaced_handle = had_handle;
++					cls->red_displaced_min = had_min;
++					cls->red_displaced_max = had_max;
++					cls->red_displaced_prob = had_prob;
++					cls->red_displaced_limit = had_limit;
++				}
++				WRITE_ONCE(cls->red_soft_pending_handle, 0);
++				WRITE_ONCE(cls->red_handle, opt->handle);
++				smp_store_release(&cls->red_active, true);
++				dpaa_ceetm_red_sync_ask(net_dev, false);
++				return 0;
++			}
++			refused = "QMan CEETM rejected WRED CCGR config";
++			rc = -EIO;
++			cls->red_min = had_min;
++			cls->red_max = had_max;
++			cls->red_prob = had_prob;
++			cls->red_limit = had_limit;
++			if (had && !running) {
++				if (dpaa_ceetm_set_ccg_wred(cls, share, mtu)) {
++					dpaa_ceetm_clear_red_state(cls);
++					dpaa_ceetm_set_ccg_frames(cls->ccg,
++								  share);
++				}
++			}
++		}
++
++		if (running && cls) {
++			dpaa_ceetm_clear_red_state(cls);
++			dpaa_ceetm_set_ccg_frames(cls->ccg, share);
++		}
++		if (cls) {
++			/* Latch pending soft-RED handle BEFORE POST_CHANGE so
++			 * ask_tc_qdisc_is_soft() sees the rejected RED even
++			 * though qdisc_create() runs prior to qdisc_graft()
++			 * (P0-2 fix). */
++			WRITE_ONCE(cls->red_soft_pending_handle, opt->handle);
++			dpaa_ceetm_red_sync_ask(net_dev, true);
++		}
++		netdev_warn(net_dev,
++			    "RED qdisc %x: not offloaded: %s\n",
++			    TC_H_MAJ(opt->handle) >> 16,
++			    refused ? refused : "unsupported");
++		return rc;
++	}
++
++	case TC_RED_DESTROY:
++		if (!cls)
++			return -EOPNOTSUPP;
++		if (cls->red_soft_pending_handle == opt->handle)
++			WRITE_ONCE(cls->red_soft_pending_handle, 0);
++		if (cls->red_displaced &&
++		    cls->red_displaced_handle == opt->handle) {
++			cls->red_displaced = false;
++			cls->red_displaced_handle = 0;
++			dpaa_ceetm_red_sync_ask(net_dev, false);
++			return 0;
++		}
++		if (!running) {
++			dpaa_ceetm_red_sync_ask(net_dev, false);
++			return 0;
++		}
++		if (cls->red_displaced) {
++			cls->red_displaced = false;
++			cls->red_min = cls->red_displaced_min;
++			cls->red_max = cls->red_displaced_max;
++			cls->red_prob = cls->red_displaced_prob;
++			cls->red_limit = cls->red_displaced_limit;
++			WRITE_ONCE(cls->red_handle, cls->red_displaced_handle);
++			cls->red_displaced_handle = 0;
++			if (dpaa_ceetm_set_ccg_wred(cls, share, mtu)) {
++				dpaa_ceetm_clear_red_state(cls);
++				dpaa_ceetm_set_ccg_frames(cls->ccg, share);
++			}
++			dpaa_ceetm_red_sync_ask(net_dev, false);
++			return 0;
++		}
++		dpaa_ceetm_clear_red_state(cls);
++		dpaa_ceetm_set_ccg_frames(cls->ccg, share);
++		dpaa_ceetm_red_sync_ask(net_dev, false);
++		return 0;
++
++	case TC_RED_STATS:
++		/* Returning 0 sets TCQ_F_OFFLOADED in qdisc_offload_dump_helper.
++		 * Keep SW bstats/qstats untouched; HW rejects live in CEETM CCG. */
++		return running ? 0 : -EOPNOTSUPP;
++
++	case TC_RED_XSTATS:
++		/* Do not mutate q->stats unlocked against red_enqueue() (P1-3). */
++		return running ? 0 : -EOPNOTSUPP;
++
++	case TC_RED_GRAFT:
++		/* Grafting a user child qdisc under RED cannot be offloaded;
++		 * demote to tail-drop and immediately withdraw HW flows so the
++		 * software child qdisc is never bypassed. */
++		if (opt->child_handle && running && cls) {
++			dpaa_ceetm_clear_red_state(cls);
++			WRITE_ONCE(cls->red_soft_pending_handle, opt->handle);
++			dpaa_ceetm_set_ccg_frames(cls->ccg, share);
++			dpaa_ceetm_red_sync_ask(net_dev, true);
++		}
++		return -EOPNOTSUPP;
++
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++bool dpaa_ceetm_red_soft_pending(struct net_device *dev)
++{
++	struct dpaa_priv *priv;
++	struct dpaa_ceetm *ceetm;
++	bool pending = false;
++	int i;
++
++	if (!dev || !dpaa_get_rx_fman_port(dev))
++		return false;
++
++	priv = netdev_priv(dev);
++	rcu_read_lock();
++	ceetm = smp_load_acquire(&priv->ceetm);
++	if (ceetm) {
++		for (i = 0; i < DPAA_CEETM_MAX_TXQS; i++) {
++			if (!smp_load_acquire(&ceetm->leaf[i].used) ||
++			    READ_ONCE(ceetm->leaf[i].quarantined))
++				continue;
++			if (READ_ONCE(ceetm->leaf[i].red_soft_pending_handle)) {
++				pending = true;
++				break;
++			}
++		}
++	}
++	rcu_read_unlock();
++	return pending;
++}
++EXPORT_SYMBOL_GPL(dpaa_ceetm_red_soft_pending);
++
++bool dpaa_ceetm_red_qdisc_offloaded(struct net_device *dev, u32 handle)
++{
++	struct dpaa_priv *priv;
++	struct dpaa_ceetm *ceetm;
++	bool offloaded = false;
++	int i;
++
++	if (!dev || !handle || !dpaa_get_rx_fman_port(dev))
++		return false;
++
++	priv = netdev_priv(dev);
++	rcu_read_lock();
++	ceetm = smp_load_acquire(&priv->ceetm);
++	if (ceetm) {
++		for (i = 0; i < DPAA_CEETM_MAX_TXQS; i++) {
++			if (!smp_load_acquire(&ceetm->leaf[i].used) ||
++			    READ_ONCE(ceetm->leaf[i].quarantined))
++				continue;
++			if (smp_load_acquire(&ceetm->leaf[i].red_active) &&
++			    READ_ONCE(ceetm->leaf[i].red_handle) == handle) {
++				offloaded = true;
++				break;
++			}
++		}
++	}
++	rcu_read_unlock();
++	return offloaded;
++}
++EXPORT_SYMBOL_GPL(dpaa_ceetm_red_qdisc_offloaded);
++
++struct qman_fq *dpaa_ceetm_egress_fq(struct dpaa_ceetm *ceetm,
++				     int queue_mapping)
++{
++	unsigned int idx;
++
++	if (queue_mapping >= (int)ceetm->base_txq) {
++		idx = queue_mapping - ceetm->base_txq;
++		if (idx < DPAA_CEETM_MAX_TXQS &&
++		    smp_load_acquire(&ceetm->leaf[idx].used))
++			return &ceetm->leaf[idx].fq;
++	}
++	if (smp_load_acquire(&ceetm->def.used))
++		return &ceetm->def.fq;
++	return NULL;
++}
++
++/**
++ * dpaa_ceetm_is_active - report whether CEETM HTB offload owns @dev's egress
++ * @dev: DPAA Ethernet netdev
++ */
++bool dpaa_ceetm_is_active(struct net_device *dev)
++{
++	struct dpaa_priv *priv;
++
++	if (!dev || !dpaa_get_rx_fman_port(dev))
++		return false;
++	priv = netdev_priv(dev);
++	return smp_load_acquire(&priv->ceetm) != NULL;
++}
++EXPORT_SYMBOL_GPL(dpaa_ceetm_is_active);
++
++/**
++ * dpaa_ceetm_fqid_is_live - check if @fqid belongs to an active CEETM leaf
++ * @dev: physical DPAA Ethernet netdev
++ * @fqid: 24-bit CEETM hw_lfq FQID (0xF00xxx)
++ */
++bool dpaa_ceetm_fqid_is_live(struct net_device *dev, u32 fqid)
++{
++	struct dpaa_priv *priv;
++	struct dpaa_ceetm *ceetm;
++	bool live = false;
++	int i;
++
++	if (!dev || !fqid || !dpaa_get_rx_fman_port(dev))
++		return false;
++
++	priv = netdev_priv(dev);
++	rcu_read_lock();
++	ceetm = smp_load_acquire(&priv->ceetm);
++	if (ceetm) {
++		for (i = 0; i < DPAA_CEETM_MAX_TXQS; i++) {
++			struct qm_ceetm_lfq *hw_lfq;
++
++			if (!smp_load_acquire(&ceetm->leaf[i].used) ||
++			    READ_ONCE(ceetm->leaf[i].quarantined))
++				continue;
++			hw_lfq = READ_ONCE(ceetm->leaf[i].hw_lfq);
++			if (hw_lfq && ((hw_lfq->idx & 0x00FFFFFFU) == fqid)) {
++				live = true;
++				break;
++			}
++		}
++	}
++	rcu_read_unlock();
++	return live;
++}
++EXPORT_SYMBOL_GPL(dpaa_ceetm_fqid_is_live);
++
++/**
++ * dpaa_ceetm_offload_egress_fqid - resolve ASK2's no-confirm CEETM hw_lfq FQID
++ * @dev: physical DPAA Ethernet netdev
++ * @classid: HTB major:minor or minor-only classid (from ct->mark), or 0
++ * @fqid: receives the 24-bit CEETM LFQID (0xF00xxx) when CEETM is active,
++ *	or 0 when CEETM is inactive
++ *
++ * Return:
++ *   0 if CEETM is inactive on @dev (caller uses conventional WQ6 TX FQs),
++ *   1 if CEETM is active and @fqid was populated with the target leaf's hw_lfq
++ *     (matching @classid, or falling back to @ceetm->defcls when unmarked or
++ *     not matching any live leaf),
++ *   -EAGAIN if CEETM is active but no live leaf backs @classid or defcls
++ *     (fail closed to software; never target DEFECT-B raw default or WQ6).
++ */
++int dpaa_ceetm_offload_egress_fqid_hashed(struct net_device *dev, u32 classid,
++					  u32 flow_hash, u32 *fqid)
++{
++	struct dpaa_priv *priv;
++	struct dpaa_ceetm *ceetm;
++	struct qm_ceetm_lfq *hw_lfq;
++	u32 want;
++	int slot = -1, ret = -EAGAIN;
++
++	if (!fqid)
++		return -EINVAL;
++	*fqid = 0;
++
++	if (!dev || !dpaa_get_rx_fman_port(dev))
++		return 0;
++
++	priv = netdev_priv(dev);
++	/* RCU read section pairs with synchronize_net() in teardown/leaf_del
++	 * so ceetm and leaf->hw_lfq cannot be freed while we inspect them. */
++	rcu_read_lock();
++	ceetm = smp_load_acquire(&priv->ceetm);
++	if (!ceetm) {
++		ret = 0;
++		goto out_unlock;
++	}
++
++	want = dpaa_ceetm_decode_classid(ceetm, classid);
++	if (want)
++		slot = dpaa_ceetm_find_live_slot(ceetm, want);
++	if (slot < 0 && ceetm->defcls) {
++		slot = dpaa_ceetm_find_live_slot(ceetm, ceetm->defcls);
++		if (slot >= 0)
++			slot = dpaa_ceetm_pick_wbfs_slot(priv, ceetm, slot,
++							 flow_hash);
++	}
++	if (slot < 0)
++		goto out_unlock;
++
++	hw_lfq = READ_ONCE(ceetm->leaf[slot].hw_lfq);
++	if (!hw_lfq)
++		goto out_unlock;
++	*fqid = hw_lfq->idx & 0x00FFFFFFU;
++	ret = 1;
++
++out_unlock:
++	rcu_read_unlock();
++	return ret;
++}
++EXPORT_SYMBOL_GPL(dpaa_ceetm_offload_egress_fqid_hashed);
++
++int dpaa_ceetm_offload_egress_fqid(struct net_device *dev, u32 classid,
++				   u32 *fqid)
++{
++	return dpaa_ceetm_offload_egress_fqid_hashed(dev, classid, 0, fqid);
++}
++EXPORT_SYMBOL_GPL(dpaa_ceetm_offload_egress_fqid);
++
++ssize_t dpaa_ceetm_wbfs_hash_show(struct net_device *net_dev, char *buf)
++{
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++
++	return sysfs_emit(buf, "%u\n", READ_ONCE(priv->ceetm_wbfs_hash) ? 1 : 0);
++}
++
++ssize_t dpaa_ceetm_wbfs_hash_store(struct net_device *net_dev,
++				   const char *buf, size_t count)
++{
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	bool enable;
++	int err;
++
++	err = kstrtobool(buf, &enable);
++	if (err)
++		return err;
++
++	/* Avoid kernfs kn->active vs rtnl_lock ABBA deadlock during
++	 * unregister_netdev() (matches net/core/net-sysfs.c). */
++	if (!rtnl_trylock())
++		return restart_syscall();
++	if (READ_ONCE(net_dev->reg_state) != NETREG_REGISTERED) {
++		rtnl_unlock();
++		return -ENODEV;
++	}
++	if (enable != READ_ONCE(priv->ceetm_wbfs_hash)) {
++		if (priv->ceetm) {
++			err = dpaa_fo_notify_egress_change(
++				net_dev, DPAA_EGRESS_CEETM_PRE_CHANGE, 0);
++			if (err) {
++				dpaa_fo_notify_egress_change(
++					net_dev, DPAA_EGRESS_CEETM_POST_CHANGE,
++					0);
++				rtnl_unlock();
++				return -EBUSY;
++			}
++			WRITE_ONCE(priv->ceetm_wbfs_hash, enable);
++			dpaa_fo_notify_egress_change(
++				net_dev, DPAA_EGRESS_CEETM_POST_CHANGE, 0);
++		} else {
++			WRITE_ONCE(priv->ceetm_wbfs_hash, enable);
++		}
++	}
++	rtnl_unlock();
++	return count;
++}
++
++/* -------------------------------------------------------------------------
++ * G10 Phase 3: Single-port per-packet MURAM DSCP -> CEETM CQ map (F-328).
++ *
++ * Bridges standard Linux clsact egress flower rules:
++ *   tc qdisc add dev ethX clsact
++ *   tc filter add dev ethX egress protocol ip flower ip_dscp <d> \
++ *       action skbedit priority <maj:min>
++ * onto microcode 210.10.1's 64-entry MURAM dscp_fqid_map (at fe_frag_off+28)
++ * and a symmetric lockless SW array consulted by dpaa_ceetm_select_queue().
++ *
++ * Precedence: ct->mark / skb->priority / skb->mark strictly outranks DSCP.
++ * Singleton: only one port per FMan may hold the MURAM table at a time;
++ * turning off drains all HW records on the port via PRE_CHANGE before another
++ * port may claim it (or holds it in RETIRING/poisoned if quiesce fails).
++ * ------------------------------------------------------------------------- */
++
++#define DPAA_CEETM_DSCP_MASK		0xfcU
++#define DPAA_CEETM_DSCP_SHIFT		2
++#define DPAA_CEETM_DSCP_COUNT		64
++
++enum dpaa_ceetm_dscp_state {
++	DPAA_DSCP_OFF = 0,
++	DPAA_DSCP_CLAIMED,
++	DPAA_DSCP_ON,
++	DPAA_DSCP_RETIRING,
++};
++
++struct dpaa_ceetm_dscp_filter {
++	struct list_head list;
++	struct rcu_head rcu;
++	unsigned long cookie;
++	u32 classid;		/* raw HTB handle from action skbedit priority */
++	u32 prio;
++	u32 chain;
++	__be16 n_proto;
++	u8 dscp;
++};
++
++/* All mutations run under RTNL; lockless readers use RCU / acquire-release. */
++static struct net_device *dpaa_ceetm_dscp_owner;
++static enum dpaa_ceetm_dscp_state dpaa_ceetm_dscp_state;
++static bool dpaa_ceetm_dscp_poisoned;
++static LIST_HEAD(dpaa_ceetm_dscp_filters);
++static LIST_HEAD(dpaa_ceetm_dscp_block_cb_list);
++static u32 dpaa_ceetm_dscp_sw_minor[DPAA_CEETM_DSCP_COUNT];
++
++static struct fman *dpaa_ceetm_get_fman(struct net_device *net_dev)
++{
++	struct dpaa_priv *priv;
++
++	if (!net_dev || !dpaa_get_rx_fman_port(net_dev))
++		return NULL;
++	priv = netdev_priv(net_dev);
++	if (!priv->mac_dev || !priv->mac_dev->fman_dev)
++		return NULL;
++	/* Avoid fman_bind() here: it takes a get_device() ref on every call. */
++	return dev_get_drvdata(priv->mac_dev->fman_dev);
++}
++
++static struct dpaa_ceetm_dscp_filter *
++dpaa_ceetm_dscp_find_cookie(unsigned long cookie)
++{
++	struct dpaa_ceetm_dscp_filter *f;
++
++	ASSERT_RTNL();
++	list_for_each_entry(f, &dpaa_ceetm_dscp_filters, list)
++		if (f->cookie == cookie)
++			return f;
++	return NULL;
++}
++
++static bool dpaa_ceetm_dscp_replaces(const struct dpaa_ceetm_dscp_filter *a,
++				     const struct dpaa_ceetm_dscp_filter *b)
++{
++	return a->prio == b->prio && a->chain == b->chain &&
++	       a->n_proto == b->n_proto && a->dscp == b->dscp;
++}
++
++static bool dpaa_ceetm_dscp_dual_stack_pair(const struct dpaa_ceetm_dscp_filter *a,
++					    const struct dpaa_ceetm_dscp_filter *b)
++{
++	return a->dscp == b->dscp && a->classid == b->classid &&
++	       ((a->n_proto == htons(ETH_P_IP) &&
++		 b->n_proto == htons(ETH_P_IPV6)) ||
++		(a->n_proto == htons(ETH_P_IPV6) &&
++		 b->n_proto == htons(ETH_P_IP)));
++}
++
++static int dpaa_ceetm_dscp_resolve_leaf(struct net_device *net_dev,
++					u32 raw_classid, u32 *out_minor,
++					u32 *out_hw_fqid)
++{
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct dpaa_ceetm *ceetm = priv->ceetm;
++	u32 minor;
++	int slot;
++
++	if (!ceetm)
++		return -EOPNOTSUPP;
++	minor = dpaa_ceetm_decode_classid(ceetm, raw_classid);
++	if (!minor)
++		return -EINVAL;
++	slot = dpaa_ceetm_find_slot(ceetm, minor);
++	if (slot < 0 || !ceetm->leaf[slot].used || !ceetm->leaf[slot].hw_lfq)
++		return -ENOENT;
++	if (out_minor)
++		*out_minor = minor;
++	if (out_hw_fqid)
++		*out_hw_fqid = ceetm->leaf[slot].hw_lfq->idx & 0x00FFFFFFU;
++	return 0;
++}
++
++/* Re-resolve every installed DSCP filter into both MURAM and the lockless SW
++ * lookup array. Called under RTNL after any filter or HTB leaf mutation. */
++static void dpaa_ceetm_dscp_resync(struct net_device *net_dev)
++{
++	struct dpaa_ceetm_dscp_filter *f;
++	struct fman *fm;
++	u32 sw_next[DPAA_CEETM_DSCP_COUNT];
++	u32 hw_next[DPAA_CEETM_DSCP_COUNT];
++	unsigned int d;
++
++	ASSERT_RTNL();
++	if (dpaa_ceetm_dscp_owner != net_dev ||
++	    (dpaa_ceetm_dscp_state != DPAA_DSCP_CLAIMED &&
++	     dpaa_ceetm_dscp_state != DPAA_DSCP_ON))
++		return;
++
++	memset(sw_next, 0, sizeof(sw_next));
++	memset(hw_next, 0, sizeof(hw_next));
++
++	list_for_each_entry(f, &dpaa_ceetm_dscp_filters, list) {
++		u32 minor = 0, hw_fqid = 0;
++
++		if (!dpaa_ceetm_dscp_resolve_leaf(net_dev, f->classid,
++						  &minor, &hw_fqid)) {
++			sw_next[f->dscp] = minor;
++			hw_next[f->dscp] = hw_fqid;
++		}
++	}
++
++	fm = dpaa_ceetm_get_fman(net_dev);
++	for (d = 0; d < DPAA_CEETM_DSCP_COUNT; d++) {
++		WRITE_ONCE(dpaa_ceetm_dscp_sw_minor[d], sw_next[d]);
++		if (fm)
++			fman_pcd_dscp_map_set(fm, (u8)d, hw_next[d]);
++	}
++}
++
++static int dpaa_ceetm_dscp_finish_retiring(void)
++{
++	struct net_device *retiring = dpaa_ceetm_dscp_owner;
++	struct fman *fm;
++	int quiesce_rc;
++
++	ASSERT_RTNL();
++	if (dpaa_ceetm_dscp_poisoned)
++		return -EBUSY;
++	if (!retiring || dpaa_ceetm_dscp_state != DPAA_DSCP_RETIRING)
++		return 0;
++
++	quiesce_rc = dpaa_fo_notify_egress_change(retiring,
++						  DPAA_EGRESS_CEETM_PRE_CHANGE,
++						  0);
++	if (quiesce_rc) {
++		dpaa_fo_notify_egress_change(retiring,
++					     DPAA_EGRESS_CEETM_POST_CHANGE, 0);
++		return -EBUSY;
++	}
++
++	fm = dpaa_ceetm_get_fman(retiring);
++	if (fm)
++		fman_pcd_dscp_map_clear_all(fm);
++	smp_store_release(&dpaa_ceetm_dscp_state, DPAA_DSCP_OFF);
++	smp_store_release(&dpaa_ceetm_dscp_owner, NULL);
++	dpaa_fo_notify_egress_change(retiring,
++				     DPAA_EGRESS_CEETM_POST_CHANGE, 0);
++	return 0;
++}
++
++static void dpaa_ceetm_dscp_teardown_pre(struct net_device *net_dev)
++{
++	ASSERT_RTNL();
++	if (dpaa_ceetm_dscp_owner != net_dev)
++		return;
++	smp_store_release(&dpaa_ceetm_dscp_state, DPAA_DSCP_RETIRING);
++}
++
++static void dpaa_ceetm_dscp_teardown_post(struct net_device *net_dev,
++					  bool quiesce_ok)
++{
++	struct dpaa_ceetm_dscp_filter *f, *tmp;
++	struct fman *fm;
++	unsigned int d;
++
++	ASSERT_RTNL();
++	if (dpaa_ceetm_dscp_owner != net_dev)
++		return;
++
++	list_for_each_entry_safe(f, tmp, &dpaa_ceetm_dscp_filters, list) {
++		list_del_rcu(&f->list);
++		kfree_rcu(f, rcu);
++	}
++	for (d = 0; d < DPAA_CEETM_DSCP_COUNT; d++)
++		WRITE_ONCE(dpaa_ceetm_dscp_sw_minor[d], 0);
++
++	if (quiesce_ok) {
++		fm = dpaa_ceetm_get_fman(net_dev);
++		if (fm)
++			fman_pcd_dscp_map_clear_all(fm);
++		smp_store_release(&dpaa_ceetm_dscp_state, DPAA_DSCP_OFF);
++		smp_store_release(&dpaa_ceetm_dscp_owner, NULL);
++	} else {
++		/* Retained HW records may still read MURAM dscp_fqid_map;
++		 * block any future port from overwriting it, and drop the raw
++		 * net_device pointer so it can never dangle after free_netdev. */
++		dpaa_ceetm_dscp_poisoned = true;
++		smp_store_release(&dpaa_ceetm_dscp_state, DPAA_DSCP_OFF);
++		smp_store_release(&dpaa_ceetm_dscp_owner, NULL);
++		netdev_err(net_dev,
++			   "CEETM: DSCP map retained after failed teardown quiesce\n");
++	}
++}
++
++static void dpaa_ceetm_dscp_flush_port(struct net_device *net_dev)
++{
++	struct dpaa_ceetm_dscp_filter *f, *tmp;
++	unsigned int d;
++
++	ASSERT_RTNL();
++	if (dpaa_ceetm_dscp_owner != net_dev)
++		return;
++
++	list_for_each_entry_safe(f, tmp, &dpaa_ceetm_dscp_filters, list) {
++		list_del_rcu(&f->list);
++		kfree_rcu(f, rcu);
++	}
++	for (d = 0; d < DPAA_CEETM_DSCP_COUNT; d++)
++		WRITE_ONCE(dpaa_ceetm_dscp_sw_minor[d], 0);
++
++	if (dpaa_ceetm_dscp_state == DPAA_DSCP_ON ||
++	    dpaa_ceetm_dscp_state == DPAA_DSCP_RETIRING) {
++		smp_store_release(&dpaa_ceetm_dscp_state, DPAA_DSCP_RETIRING);
++		if (dpaa_ceetm_dscp_finish_retiring() &&
++		    net_dev->reg_state >= NETREG_UNREGISTERING) {
++			/* Netdev is going away before flows quiesced: poison
++			 * the MURAM singleton and drop the raw netdev pointer. */
++			dpaa_ceetm_dscp_poisoned = true;
++			smp_store_release(&dpaa_ceetm_dscp_state, DPAA_DSCP_OFF);
++			smp_store_release(&dpaa_ceetm_dscp_owner, NULL);
++		}
++	} else if (dpaa_ceetm_dscp_state == DPAA_DSCP_CLAIMED) {
++		struct fman *fm = dpaa_ceetm_get_fman(net_dev);
++
++		if (fm)
++			fman_pcd_dscp_map_clear_all(fm);
++		smp_store_release(&dpaa_ceetm_dscp_state, DPAA_DSCP_OFF);
++		smp_store_release(&dpaa_ceetm_dscp_owner, NULL);
++	}
++}
++
++void dpaa_ceetm_dscp_netdev_unregister(struct net_device *net_dev)
++{
++	ASSERT_RTNL();
++	if (!net_dev || dpaa_ceetm_dscp_owner != net_dev)
++		return;
++	dpaa_ceetm_dscp_flush_port(net_dev);
++	if (dpaa_ceetm_dscp_owner == net_dev) {
++		dpaa_ceetm_dscp_poisoned = true;
++		smp_store_release(&dpaa_ceetm_dscp_state, DPAA_DSCP_OFF);
++		smp_store_release(&dpaa_ceetm_dscp_owner, NULL);
++	}
++}
++
++static int dpaa_ceetm_dscp_parse(struct flow_cls_offload *f, u8 *dscp,
++				 __be16 *n_proto, u32 *classid)
++{
++	struct netlink_ext_ack *extack = f->common.extack;
++	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
++	const struct flow_action_entry *act;
++	struct flow_match_control control;
++	struct flow_match_basic basic;
++	struct flow_match_ip ip;
++	const unsigned long long allowed =
++		BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
++		BIT_ULL(FLOW_DISSECTOR_KEY_BASIC) |
++		BIT_ULL(FLOW_DISSECTOR_KEY_IP);
++
++	if (rule->match.dissector->used_keys & ~allowed) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "CEETM egress flower supports only ip_dscp");
++		return -EOPNOTSUPP;
++	}
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL)) {
++		flow_rule_match_control(rule, &control);
++		if (control.mask->flags || control.mask->addr_type ||
++		    control.mask->thoff) {
++			NL_SET_ERR_MSG_MOD(extack,
++					   "CEETM egress flower supports only ip_dscp");
++			return -EOPNOTSUPP;
++		}
++	}
++	*n_proto = 0;
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC)) {
++		flow_rule_match_basic(rule, &basic);
++		if (basic.mask->ip_proto) {
++			NL_SET_ERR_MSG_MOD(extack,
++					   "CEETM egress flower supports only ip_dscp");
++			return -EOPNOTSUPP;
++		}
++		*n_proto = basic.key->n_proto & basic.mask->n_proto;
++	}
++	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IP)) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "CEETM egress flower requires an ip_dscp match");
++		return -EOPNOTSUPP;
++	}
++	flow_rule_match_ip(rule, &ip);
++	if (ip.mask->ttl) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "CEETM egress flower does not support ttl match");
++		return -EOPNOTSUPP;
++	}
++	if (ip.mask->tos != DPAA_CEETM_DSCP_MASK) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "CEETM egress flower must match full 6-bit DSCP without ECN bits");
++		return -EOPNOTSUPP;
++	}
++	if (!flow_offload_has_one_action(&rule->action)) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "CEETM egress flower supports exactly one action");
++		return -EOPNOTSUPP;
++	}
++	act = &rule->action.entries[0];
++	if (act->id != FLOW_ACTION_PRIORITY || !act->priority) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "CEETM egress flower supports only skbedit priority <classid>");
++		return -EOPNOTSUPP;
++	}
++
++	*dscp = (ip.key->tos & DPAA_CEETM_DSCP_MASK) >> DPAA_CEETM_DSCP_SHIFT;
++	*classid = act->priority;
++	return 0;
++}
++
++static int dpaa_ceetm_dscp_replace(struct net_device *net_dev,
++				   struct flow_cls_offload *f)
++{
++	struct netlink_ext_ack *extack = f->common.extack;
++	struct dpaa_priv *priv = netdev_priv(net_dev);
++	struct dpaa_ceetm_dscp_filter *flt, *existing;
++	struct fman *fm;
++	__be16 n_proto;
++	u32 classid, minor = 0, hw_fqid = 0;
++	u8 dscp;
++	bool was_on, was_retiring;
++	int err;
++
++	ASSERT_RTNL();
++	if (!f->common.skip_sw) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "CEETM egress DSCP offload requires skip_sw to preserve mark precedence");
++		return -EOPNOTSUPP;
++	}
++	if (!priv->ceetm) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "CEETM HTB offload is not installed on this interface");
++		return -EOPNOTSUPP;
++	}
++	fm = dpaa_ceetm_get_fman(net_dev);
++	if (!fm)
++		return -EOPNOTSUPP;
++
++	err = dpaa_ceetm_dscp_parse(f, &dscp, &n_proto, &classid);
++	if (err)
++		return err;
++
++	err = dpaa_ceetm_dscp_resolve_leaf(net_dev, classid, &minor, &hw_fqid);
++	if (err) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "target HTB offload class not found on this interface");
++		return err;
++	}
++
++	if (dpaa_ceetm_dscp_poisoned) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "hardware DSCP map is quarantined after prior quiesce failure");
++		return -EBUSY;
++	}
++	if (dpaa_ceetm_dscp_owner && dpaa_ceetm_dscp_owner != net_dev) {
++		if (dpaa_ceetm_dscp_finish_retiring()) {
++			NL_SET_ERR_MSG_MOD(extack,
++					   "hardware DSCP map serves one port at a time; another port holds it");
++			return -EBUSY;
++		}
++		if (dpaa_ceetm_dscp_owner && dpaa_ceetm_dscp_owner != net_dev) {
++			NL_SET_ERR_MSG_MOD(extack,
++					   "hardware DSCP map serves one port at a time; another port holds it");
++			return -EBUSY;
++		}
++	}
++
++	flt = kzalloc(sizeof(*flt), GFP_KERNEL);
++	if (!flt)
++		return -ENOMEM;
++	flt->cookie = f->cookie;
++	flt->classid = classid;
++	flt->prio = f->common.prio;
++	flt->chain = f->common.chain_index;
++	flt->n_proto = n_proto;
++	flt->dscp = dscp;
++
++	list_for_each_entry(existing, &dpaa_ceetm_dscp_filters, list) {
++		if (existing->dscp == dscp && existing->cookie != f->cookie &&
++		    !dpaa_ceetm_dscp_replaces(flt, existing) &&
++		    !dpaa_ceetm_dscp_dual_stack_pair(flt, existing)) {
++			kfree(flt);
++			NL_SET_ERR_MSG_MOD(extack,
++					   "another egress filter already claims that DSCP");
++			return -EEXIST;
++		}
++	}
++
++	was_on = (dpaa_ceetm_dscp_owner == net_dev &&
++		  dpaa_ceetm_dscp_state == DPAA_DSCP_ON);
++	was_retiring = (dpaa_ceetm_dscp_owner == net_dev &&
++			dpaa_ceetm_dscp_state == DPAA_DSCP_RETIRING);
++	if (!was_on) {
++		if (!dpaa_ceetm_dscp_owner) {
++			fman_pcd_dscp_map_clear_all(fm);
++			smp_store_release(&dpaa_ceetm_dscp_owner, net_dev);
++		}
++		smp_store_release(&dpaa_ceetm_dscp_state, DPAA_DSCP_CLAIMED);
++	}
++
++	existing = dpaa_ceetm_dscp_find_cookie(f->cookie);
++	if (existing) {
++		existing->classid = classid;
++		existing->dscp = dscp;
++		kfree(flt);
++		flt = existing;
++	} else {
++		list_add_tail_rcu(&flt->list, &dpaa_ceetm_dscp_filters);
++	}
++	dpaa_ceetm_dscp_resync(net_dev);
++
++	if (!was_on) {
++		int qrc;
++
++		/* Retire pre-existing unmarked HW flows on this port so they
++		 * re-admit with DSCP_FQ_MAP_ENABLE set in ENQUEUE word2. */
++		qrc = dpaa_fo_notify_egress_change(net_dev,
++						   DPAA_EGRESS_CEETM_PRE_CHANGE,
++						   0);
++		if (qrc) {
++			if (!existing) {
++				list_del_rcu(&flt->list);
++				kfree_rcu(flt, rcu);
++			}
++			WRITE_ONCE(dpaa_ceetm_dscp_sw_minor[dscp], 0);
++			if (was_retiring) {
++				/* Preserve RETIRING ownership so no other port
++				 * can overwrite MURAM while unquiesced flows
++				 * on @net_dev may still read it. */
++				smp_store_release(&dpaa_ceetm_dscp_state,
++						  DPAA_DSCP_RETIRING);
++			} else {
++				fman_pcd_dscp_map_clear_all(fm);
++				smp_store_release(&dpaa_ceetm_dscp_state,
++						  DPAA_DSCP_OFF);
++				smp_store_release(&dpaa_ceetm_dscp_owner, NULL);
++			}
++			dpaa_fo_notify_egress_change(net_dev,
++						     DPAA_EGRESS_CEETM_POST_CHANGE,
++						     0);
++			NL_SET_ERR_MSG_MOD(extack,
++					   "failed to quiesce ASK flows before enabling DSCP map");
++			return -EBUSY;
++		}
++		smp_store_release(&dpaa_ceetm_dscp_state, DPAA_DSCP_ON);
++		dpaa_fo_notify_egress_change(net_dev,
++					     DPAA_EGRESS_CEETM_POST_CHANGE, 0);
++	}
++	return 0;
++}
++
++static int dpaa_ceetm_dscp_destroy(struct net_device *net_dev,
++				   struct flow_cls_offload *f)
++{
++	struct dpaa_ceetm_dscp_filter *flt;
++
++	ASSERT_RTNL();
++	if (dpaa_ceetm_dscp_owner != net_dev)
++		return -ENOENT;
++	flt = dpaa_ceetm_dscp_find_cookie(f->cookie);
++	if (!flt)
++		return -ENOENT;
++
++	list_del_rcu(&flt->list);
++	dpaa_ceetm_dscp_resync(net_dev);
++	kfree_rcu(flt, rcu);
++
++	if (list_empty(&dpaa_ceetm_dscp_filters) &&
++	    dpaa_ceetm_dscp_state == DPAA_DSCP_ON) {
++		smp_store_release(&dpaa_ceetm_dscp_state, DPAA_DSCP_RETIRING);
++		dpaa_ceetm_dscp_finish_retiring();
++	}
++	return 0;
++}
++
++static int dpaa_ceetm_dscp_block_cb(enum tc_setup_type type, void *type_data,
++				    void *cb_priv)
++{
++	struct net_device *net_dev = cb_priv;
++	struct flow_cls_offload *f = type_data;
++
++	if (!tc_cls_can_offload_and_chain0(net_dev, type_data))
++		return -EOPNOTSUPP;
++	if (type != TC_SETUP_CLSFLOWER)
++		return -EOPNOTSUPP;
++
++	switch (f->command) {
++	case FLOW_CLS_REPLACE:
++		return dpaa_ceetm_dscp_replace(net_dev, f);
++	case FLOW_CLS_DESTROY:
++		return dpaa_ceetm_dscp_destroy(net_dev, f);
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static void dpaa_ceetm_dscp_block_release(void *cb_priv)
++{
++	struct net_device *net_dev = cb_priv;
++
++	dpaa_ceetm_dscp_flush_port(net_dev);
++}
++
++int dpaa_ceetm_setup_dscp_block(struct net_device *net_dev,
++				struct flow_block_offload *f)
++{
++	struct flow_block_cb *block_cb;
++
++	ASSERT_RTNL();
++	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_EGRESS)
++		return -EOPNOTSUPP;
++
++	f->driver_block_list = &dpaa_ceetm_dscp_block_cb_list;
++
++	switch (f->command) {
++	case FLOW_BLOCK_BIND:
++		if (flow_block_cb_is_busy(dpaa_ceetm_dscp_block_cb, net_dev,
++					  &dpaa_ceetm_dscp_block_cb_list))
++			return -EBUSY;
++		block_cb = flow_block_cb_alloc(dpaa_ceetm_dscp_block_cb,
++					       net_dev, net_dev,
++					       dpaa_ceetm_dscp_block_release);
++		if (IS_ERR(block_cb))
++			return PTR_ERR(block_cb);
++		flow_block_cb_add(block_cb, f);
++		list_add_tail(&block_cb->driver_list,
++			      &dpaa_ceetm_dscp_block_cb_list);
++		return 0;
++	case FLOW_BLOCK_UNBIND:
++		block_cb = flow_block_cb_lookup(f->block,
++						dpaa_ceetm_dscp_block_cb,
++						net_dev);
++		if (!block_cb)
++			return -ENOENT;
++		flow_block_cb_remove(block_cb, f);
++		list_del(&block_cb->driver_list);
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++/* Lockless SW TX lookup (called from dpaa_ceetm_select_queue): extract IPv4 or
++ * IPv6 DSCP (including VLAN-tagged frames) without mutating @skb. */
++static u32 dpaa_ceetm_dscp_sw_minor_lookup(struct net_device *net_dev,
++					   const struct sk_buff *skb)
++{
++	union {
++		struct vlan_hdr vlan;
++		struct iphdr ip4;
++		struct ipv6hdr ip6;
++	} _h;
++	const void *h;
++	__be16 proto;
++	int nh_off, i;
++	u8 dscp;
++
++	if (smp_load_acquire(&dpaa_ceetm_dscp_state) != DPAA_DSCP_ON ||
++	    smp_load_acquire(&dpaa_ceetm_dscp_owner) != net_dev)
++		return 0;
++	nh_off = skb_network_offset(skb);
++	if (nh_off < (int)ETH_HLEN)
++		return 0;
++	proto = skb->protocol;
++	/* With the tag in the frame the network header may point at either. */
++	if (eth_type_vlan(proto))
++		nh_off = ETH_HLEN;
++	for (i = 0; i < 2 && eth_type_vlan(proto); i++) {
++		h = skb_header_pointer(skb, nh_off, sizeof(_h.vlan), &_h.vlan);
++		if (!h)
++			return 0;
++		proto = ((const struct vlan_hdr *)h)->h_vlan_encapsulated_proto;
++		nh_off += VLAN_HLEN;
++	}
++	if (proto == htons(ETH_P_IP)) {
++		h = skb_header_pointer(skb, nh_off, sizeof(_h.ip4), &_h.ip4);
++		if (!h)
++			return 0;
++		dscp = ipv4_get_dsfield(h) >> DPAA_CEETM_DSCP_SHIFT;
++	} else if (proto == htons(ETH_P_IPV6)) {
++		h = skb_header_pointer(skb, nh_off, sizeof(_h.ip6), &_h.ip6);
++		if (!h)
++			return 0;
++		dscp = ipv6_get_dsfield(h) >> DPAA_CEETM_DSCP_SHIFT;
++	} else {
++		return 0;
++	}
++	if (dscp >= DPAA_CEETM_DSCP_COUNT)
++		return 0;
++	return READ_ONCE(dpaa_ceetm_dscp_sw_minor[dscp]);
++}
++
++bool dpaa_ceetm_dscp_map_active(struct net_device *dev)
++{
++	if (!dev)
++		return false;
++	return smp_load_acquire(&dpaa_ceetm_dscp_state) == DPAA_DSCP_ON &&
++	       smp_load_acquire(&dpaa_ceetm_dscp_owner) == dev;
++}
++EXPORT_SYMBOL_GPL(dpaa_ceetm_dscp_map_active);
++
++bool dpaa_ceetm_dscp_cookie_offloaded(struct net_device *dev,
++				      unsigned long cookie)
++{
++	struct dpaa_ceetm_dscp_filter *f;
++	bool found = false;
++
++	if (!dev)
++		return false;
++	rcu_read_lock();
++	if (smp_load_acquire(&dpaa_ceetm_dscp_state) == DPAA_DSCP_ON &&
++	    smp_load_acquire(&dpaa_ceetm_dscp_owner) == dev) {
++		list_for_each_entry_rcu(f, &dpaa_ceetm_dscp_filters, list) {
++			if (f->cookie == cookie) {
++				found = true;
++				break;
++			}
++		}
++	}
++	rcu_read_unlock();
++	return found;
++}
++EXPORT_SYMBOL_GPL(dpaa_ceetm_dscp_cookie_offloaded);
++
++/* Lockless check: true iff @classid matches a live HTB offload leaf on @dev.
++ * Used by ASK2 so unrelated non-HTB ct->mark values still consult DSCP map,
++ * matching dpaa_ceetm_select_queue() SW precedence. */
++bool dpaa_ceetm_classid_is_live(struct net_device *dev, u32 classid)
++{
++	struct dpaa_priv *priv;
++	struct dpaa_ceetm *ceetm;
++	u32 minor;
++
++	if (!dev || !classid || !dpaa_get_rx_fman_port(dev))
++		return false;
++	priv = netdev_priv(dev);
++	ceetm = READ_ONCE(priv->ceetm);
++	if (!ceetm)
++		return false;
++	minor = dpaa_ceetm_decode_classid(ceetm, classid);
++	if (!minor)
++		return false;
++	return dpaa_ceetm_find_live_slot(ceetm, minor) >= 0;
++}
++EXPORT_SYMBOL_GPL(dpaa_ceetm_classid_is_live);
+diff --git a/drivers/net/ethernet/freescale/dpaa/dpaa_ceetm.h b/drivers/net/ethernet/freescale/dpaa/dpaa_ceetm.h
+new file mode 100644
+index 000000000..e2a9fb5af
+--- /dev/null
++++ b/drivers/net/ethernet/freescale/dpaa/dpaa_ceetm.h
+@@ -0,0 +1,99 @@
++/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-3-Clause) */
++/*
++ * DPAA1 Ethernet -- QMan CEETM HTB-offload egress shaper consumer.
++ *
++ * Bridges the kernel TC_SETUP_QDISC_HTB offload contract (stock
++ * "tc qdisc add ... htb offload") to the QMan CEETM hierarchical egress
++ * traffic manager exported by <soc/fsl/qman.h>. See dpaa_ceetm.c for the
++ * full mapping description.
++ */
++#ifndef __DPAA_CEETM_H
++#define __DPAA_CEETM_H
++
++#include <linux/netdevice.h>
++#include <linux/fsl/dpaa_flow_offload.h>
++
++/*
++ * Number of extra Tx queues reserved on the netdev for HTB-offload leaf
++ * classes. CEETM exposes up to 32 class-queue channels per LNI, so we
++ * allocate one netdev Tx queue per potential leaf class on top of the
++ * conventional WQ Tx queues (dpaa_max_num_txqs()). The leaf Tx queues
++ * occupy the index range [dpaa_max_num_txqs(), dpaa_max_num_txqs() + 32).
++ */
++#define DPAA_CEETM_MAX_TXQS	32
++
++struct dpaa_priv;
++struct dpaa_ceetm;
++struct qman_fq;
++struct qm_fd;
++struct flow_block_offload;
++
++/* Shared with dpaa_eth.c (F-327). */
++int dpaa_fo_notify_egress_change(struct net_device *net_dev,
++				 enum dpaa_egress_event ev, u32 fqid);
++void dpaa_fd_release(const struct net_device *net_dev,
++		     const struct qm_fd *fd);
++
++#if IS_ENABLED(CONFIG_DPAA_HW_CEETM)
++
++int dpaa_ceetm_setup_htb(struct net_device *net_dev, void *type_data);
++
++int dpaa_ceetm_setup_red(struct net_device *net_dev, void *type_data);
++
++int dpaa_ceetm_setup_dscp_block(struct net_device *net_dev,
++				struct flow_block_offload *f);
++
++void dpaa_ceetm_dscp_netdev_unregister(struct net_device *net_dev);
++
++struct qman_fq *dpaa_ceetm_egress_fq(struct dpaa_ceetm *ceetm,
++				     int queue_mapping);
++
++void dpaa_ceetm_teardown(struct dpaa_priv *priv);
++
++u16 dpaa_ceetm_select_queue(struct net_device *net_dev, struct sk_buff *skb,
++			    struct net_device *sb_dev);
++
++void dpaa_ceetm_update_mtu(struct dpaa_priv *priv, unsigned int mtu);
++
++ssize_t dpaa_ceetm_wbfs_hash_show(struct net_device *net_dev, char *buf);
++ssize_t dpaa_ceetm_wbfs_hash_store(struct net_device *net_dev,
++				   const char *buf, size_t count);
++
++#else /* !CONFIG_DPAA_HW_CEETM */
++
++static inline int dpaa_ceetm_setup_htb(struct net_device *net_dev,
++				       void *type_data)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int dpaa_ceetm_setup_red(struct net_device *net_dev,
++				       void *type_data)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int dpaa_ceetm_setup_dscp_block(struct net_device *net_dev,
++					      struct flow_block_offload *f)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline void dpaa_ceetm_dscp_netdev_unregister(struct net_device *net_dev)
++{
++}
++
++static inline struct qman_fq *dpaa_ceetm_egress_fq(struct dpaa_ceetm *ceetm,
++						   int queue_mapping)
++{
++	return NULL;
++}
++
++static inline void dpaa_ceetm_teardown(struct dpaa_priv *priv) { }
++
++static inline void dpaa_ceetm_update_mtu(struct dpaa_priv *priv,
++					 unsigned int mtu) { }
++
++#endif /* CONFIG_DPAA_HW_CEETM */
++
++#endif /* __DPAA_CEETM_H */
+diff --git a/drivers/net/ethernet/freescale/dpaa/dpaa_flavor.c b/drivers/net/ethernet/freescale/dpaa/dpaa_flavor.c
+new file mode 100644
+index 000000000..cff803661
+--- /dev/null
++++ b/drivers/net/ethernet/freescale/dpaa/dpaa_flavor.c
+@@ -0,0 +1,141 @@
++// SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0-or-later
++/*
++ * dpaa_flavor.c - flavor ops registration for fsl_dpa
++ *
++ * Two RCU-protected singletons (dpaa_pcd_ops, dpaa_qmgmt_ops) plus a single
++ * registration mutex. At most one flavor module may be registered at a
++ * time; second registrant gets -EBUSY. Unregister is synchronous and
++ * waits for in-flight RCU readers via synchronize_rcu().
++ *
++ * Spec: specs/dpaa1-afxdp-modernization-spec.md sec 3 + sec 5.1 (M0).
++ */
++
++#include <linux/export.h>
++#include <linux/list.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/rcupdate.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++
++#include "dpaa_eth.h"
++#include "dpaa_flavor.h"
++
++static DEFINE_MUTEX(dpaa_flavor_lock);
++
++/* Tracker node: one per probed dpaa_priv. Allocated in
++ * dpaa_priv_attach_flavor_ops(), freed in dpaa_priv_detach_flavor_ops().
++ * Stored as a private list in dpaa_flavor.c so we do not need to add a
++ * struct list_head field to struct dpaa_priv (which would shift line
++ * numbers in dpaa_eth.h and break follow-on patches that add their own
++ * fields to struct dpaa_priv).
++ */
++struct dpaa_priv_tracker {
++struct list_head node;
++struct dpaa_priv *priv;
++};
++
++static LIST_HEAD(dpaa_priv_trackers);
++static DEFINE_SPINLOCK(dpaa_priv_list_lock);
++
++static const struct dpaa_pcd_ops   __rcu *dpaa_pcd_ops_global;
++static const struct dpaa_qmgmt_ops __rcu *dpaa_qmgmt_ops_global;
++
++int dpaa_register_flavor_ops(const struct dpaa_pcd_ops *pcd_ops,
++     const struct dpaa_qmgmt_ops *qmgmt_ops)
++{
++struct dpaa_priv_tracker *t;
++unsigned long flags;
++
++if (!pcd_ops && !qmgmt_ops)
++return -EINVAL;
++
++mutex_lock(&dpaa_flavor_lock);
++if (rcu_access_pointer(dpaa_pcd_ops_global) ||
++    rcu_access_pointer(dpaa_qmgmt_ops_global)) {
++mutex_unlock(&dpaa_flavor_lock);
++return -EBUSY;
++}
++rcu_assign_pointer(dpaa_pcd_ops_global,   pcd_ops);
++rcu_assign_pointer(dpaa_qmgmt_ops_global, qmgmt_ops);
++
++/* Retro-attach to every priv that probed before us. */
++spin_lock_irqsave(&dpaa_priv_list_lock, flags);
++list_for_each_entry(t, &dpaa_priv_trackers, node) {
++rcu_assign_pointer(t->priv->pcd_ops,   pcd_ops);
++rcu_assign_pointer(t->priv->qmgmt_ops, qmgmt_ops);
++}
++spin_unlock_irqrestore(&dpaa_priv_list_lock, flags);
++mutex_unlock(&dpaa_flavor_lock);
++return 0;
++}
++EXPORT_SYMBOL_GPL(dpaa_register_flavor_ops);
++
++void dpaa_unregister_flavor_ops(void)
++{
++struct dpaa_priv_tracker *t;
++unsigned long flags;
++
++mutex_lock(&dpaa_flavor_lock);
++rcu_assign_pointer(dpaa_pcd_ops_global,   NULL);
++rcu_assign_pointer(dpaa_qmgmt_ops_global, NULL);
++
++/* Clear every per-priv pointer that referenced the
++ * about-to-be-freed flavor-module text.
++ */
++spin_lock_irqsave(&dpaa_priv_list_lock, flags);
++list_for_each_entry(t, &dpaa_priv_trackers, node) {
++rcu_assign_pointer(t->priv->pcd_ops,   NULL);
++rcu_assign_pointer(t->priv->qmgmt_ops, NULL);
++t->priv->flavor_priv = NULL;
++}
++spin_unlock_irqrestore(&dpaa_priv_list_lock, flags);
++mutex_unlock(&dpaa_flavor_lock);
++synchronize_rcu();
++}
++EXPORT_SYMBOL_GPL(dpaa_unregister_flavor_ops);
++
++void dpaa_priv_attach_flavor_ops(struct dpaa_priv *priv)
++{
++struct dpaa_priv_tracker *t;
++unsigned long flags;
++
++/* Allocate the tracker BEFORE taking the spinlock; kzalloc
++ * may sleep. GFP_KERNEL is safe at probe time.
++ */
++t = kzalloc(sizeof(*t), GFP_KERNEL);
++if (t) {
++t->priv = priv;
++spin_lock_irqsave(&dpaa_priv_list_lock, flags);
++list_add(&t->node, &dpaa_priv_trackers);
++spin_unlock_irqrestore(&dpaa_priv_list_lock, flags);
++}
++
++rcu_read_lock();
++rcu_assign_pointer(priv->pcd_ops,
++   rcu_dereference(dpaa_pcd_ops_global));
++rcu_assign_pointer(priv->qmgmt_ops,
++   rcu_dereference(dpaa_qmgmt_ops_global));
++rcu_read_unlock();
++}
++
++void dpaa_priv_detach_flavor_ops(struct dpaa_priv *priv)
++{
++struct dpaa_priv_tracker *t, *tmp;
++unsigned long flags;
++
++/* Walk-and-prune the tracker list under the spinlock. */
++spin_lock_irqsave(&dpaa_priv_list_lock, flags);
++list_for_each_entry_safe(t, tmp, &dpaa_priv_trackers, node) {
++if (t->priv == priv) {
++list_del(&t->node);
++kfree(t);
++break;
++}
++}
++spin_unlock_irqrestore(&dpaa_priv_list_lock, flags);
++
++rcu_assign_pointer(priv->pcd_ops,   NULL);
++rcu_assign_pointer(priv->qmgmt_ops, NULL);
++priv->flavor_priv = NULL;
++}
+\ No newline at end of file
+diff --git a/drivers/net/ethernet/freescale/dpaa/dpaa_flavor.h b/drivers/net/ethernet/freescale/dpaa/dpaa_flavor.h
+new file mode 100644
+index 000000000..9caadf22a
+--- /dev/null
++++ b/drivers/net/ethernet/freescale/dpaa/dpaa_flavor.h
+@@ -0,0 +1,124 @@
++/* SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0-or-later */
++/*
++ * dpaa_flavor.h - flavor ops abstraction for fsl_dpa
++ *
++ * Two RCU-protected ops tables let an optional in-tree flavor module attach
++ * extra behaviour to fsl_dpa without touching dpaa_eth core:
++ *   - struct dpaa_pcd_ops   : probe-/remove-time PCD setup (CC trees, HM
++ *                              nodes, Policer profiles, CEETM, etc.).
++ *   - struct dpaa_qmgmt_ops : per-queue ingress hooks, XSK pool attach /
++ *                              detach / wakeup.
++ *
++ * With no flavor module loaded both ops pointers are NULL and the core
++ * driver behaves exactly as in mainline.
++ *
++ * Spec: specs/dpaa1-afxdp-modernization-spec.md sec 3 + sec 5.1 (M0).
++ */
++
++#ifndef __DPAA_FLAVOR_H
++#define __DPAA_FLAVOR_H
++
++#include <linux/types.h>
++#include <linux/list.h>
++#include <linux/seq_file.h>
++#include <linux/netlink.h>
++
++struct module;
++struct dpaa_priv;
++struct qman_fq;
++struct qm_dqrr_entry;
++struct xsk_buff_pool;
++struct dpaa_napi_portal;
++
++/**
++ * struct dpaa_pcd_ops - PCD lifecycle operations
++ * @install:     Called from dpaa_eth_probe() AFTER FMan port setup and FQ
++ *               init, BEFORE register_netdev(). Returning non-zero aborts
++ *               probe.
++ * @teardown:    Called from dpaa_remove() BEFORE unregister_netdev().
++ * @reconfig:    Optional runtime reconfiguration (e.g. VyOS commit).
++ * @dump_state:  Optional debugfs / ethtool dump helper.
++ */
++struct dpaa_pcd_ops {
++	int  (*install)(struct dpaa_priv *priv);
++	void (*teardown)(struct dpaa_priv *priv);
++	int  (*reconfig)(struct dpaa_priv *priv, struct nlattr *params);
++	int  (*dump_state)(struct dpaa_priv *priv, struct seq_file *m);
++};
++
++/* Forward declaration -- struct qm_fd is defined in <soc/fsl/qman.h>
++ * but we deliberately do NOT include that header here to keep this
++ * inter-module ABI surface minimal. Callers and implementors of
++ * tx_err_zc must pull in qman.h themselves.
++ */
++struct qm_fd;
++
++/**
++ * struct dpaa_qmgmt_ops - per-queue management operations
++ * @owner:            Pinned across the XSK pool callbacks, which sleep.
++ * @alloc_rx_fqs:     Optional: append flavor-specific RX FQs at probe time.
++ * @rx_hook:          Optional per-frame hook called from the QMan DQRR
++ *                    callback BEFORE the normal RX path. Return true to
++ *                    consume the frame; return false to let the default
++ *                    path handle it.
++ * @xsk_pool_attach:  XDP_SETUP_XSK_POOL attach. NULL = AF_XDP ZC unsupported.
++ * @xsk_pool_detach:  XDP_SETUP_XSK_POOL detach.
++ * @xsk_wakeup:       ndo_xsk_wakeup backend.
++ * @xsk_set_rx_need_wakeup: arm XSK rx-need-wakeup at NAPI completion.
++ * @napi_refill:      M3-3 step 4 - top up BMan pool from XSK fill ring
++ *                    at NAPI completion. Spec sec 6.1.3.
++ * @napi_tx_zc:       M3-3 step 5 - drain XSK Tx ring into the DPAA1
++ *                    egress FQs at NAPI completion, with software
++ *                    xsk_tx_inflight backpressure. Spec sec 6.1.4.
++ * @xsk_set_tx_need_wakeup: arm XSK tx-need-wakeup when in-flight budget
++ *                    is exhausted OR the Tx ring is drained.
++ *                    Spec sec 6.1.4.
++ * @tx_err_zc:        Called from the Tx error FQ callback and the egress
++ *                    ERN handler before the skb cleanup. Returns true when
++ *                    the FD is a zero-copy XSK Tx frame; the callee has
++ *                    then completed the chunk to the XSK ring and the FD
++ *                    must not be cleaned up as an skb. Confirmations of
++ *                    such frames never reach dpaa_tx_conf(): they go to a
++ *                    dedicated FQ owned by the flavor module.
++ * @rx_release:       Called from the RX error FQ callback, in NAPI context,
++ *                    while a pool is attached. Returns true when the FD's
++ *                    buffer belongs to the attached XSK pool; the callee
++ *                    has then returned it to the pool and the FD is
++ *                    consumed. Returns false for any other FD.
++ */
++struct dpaa_qmgmt_ops {
++	int  (*alloc_rx_fqs)(struct dpaa_priv *priv, struct list_head *list);
++	struct module *owner;
++	bool (*rx_hook)(struct dpaa_priv *priv, struct qman_fq *fq,
++			const struct qm_dqrr_entry *dq);
++	int  (*xsk_pool_attach)(struct dpaa_priv *priv,
++				struct xsk_buff_pool *pool, u16 queue_id);
++	int  (*xsk_pool_detach)(struct dpaa_priv *priv, u16 queue_id);
++	int  (*xsk_wakeup)(struct dpaa_priv *priv, u32 queue_id, u32 flags);
++void (*xsk_set_rx_need_wakeup)(struct dpaa_priv *priv,
++       struct dpaa_napi_portal *np);
++void (*napi_refill)(struct dpaa_priv *priv);
++void (*napi_tx_zc)(struct dpaa_priv *priv);
++void (*xsk_set_tx_need_wakeup)(struct dpaa_priv *priv,
++       struct dpaa_napi_portal *np);
++bool (*tx_err_zc)(struct dpaa_priv *priv, const struct qm_fd *fd);
++	bool (*rx_release)(struct dpaa_priv *priv, const struct qm_fd *fd);
++};
++
++#ifdef CONFIG_DPAA_FLAVOR_OPS
++
++int  dpaa_register_flavor_ops(const struct dpaa_pcd_ops *pcd_ops,
++			      const struct dpaa_qmgmt_ops *qmgmt_ops);
++void dpaa_unregister_flavor_ops(void);
++
++void dpaa_priv_attach_flavor_ops(struct dpaa_priv *priv);
++void dpaa_priv_detach_flavor_ops(struct dpaa_priv *priv);
++
++#else  /* !CONFIG_DPAA_FLAVOR_OPS */
++
++static inline void dpaa_priv_attach_flavor_ops(struct dpaa_priv *priv) {}
++static inline void dpaa_priv_detach_flavor_ops(struct dpaa_priv *priv) {}
++
++#endif /* CONFIG_DPAA_FLAVOR_OPS */
++
++#endif /* __DPAA_FLAVOR_H */
+diff --git a/drivers/net/ethernet/freescale/dpaa/dpaa_fman_caps.c b/drivers/net/ethernet/freescale/dpaa/dpaa_fman_caps.c
+new file mode 100644
+index 000000000..a81705de6
+--- /dev/null
++++ b/drivers/net/ethernet/freescale/dpaa/dpaa_fman_caps.c
+@@ -0,0 +1,1168 @@
++// SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0-or-later
++/*
++ * dpaa_fman_caps.c - FMan PCD capability detection + HW-offload stubs
++ *
++ * Observability-only stub for spec sec 3.5 (cap detection) and sec 5.4
++ * (CC steering API).  All productive paths return -ENOTSUPP; the only
++ * runtime knob is the dpaa_fman_caps.force= module parameter which
++ * allows developers to simulate "ucode 210 loaded" for unit testing
++ * downstream consumers without flashing real ucode.
++ *
++ * Spec: specs/dpaa1-afxdp-modernization-spec.md v5.0 sec 3.5 + sec 5.4.
++ */
++
++#include <linux/bitops.h>
++#include <linux/device.h>
++#include <linux/errno.h>
++#include <linux/export.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/moduleparam.h>
++#include <linux/printk.h>
++#include <linux/slab.h>
++#include <linux/types.h>
++#include <linux/delay.h>
++#include <linux/etherdevice.h>
++#include <linux/list.h>
++#include <linux/mutex.h>
++#include <linux/refcount.h>
++
++#include <linux/of.h>
++#include <linux/string.h>
++#include <linux/fsl/fman_pcd.h>
++
++#include "dpaa_fman_caps.h"
++#include "fman.h"
++#include "fman_port.h"
++
++/* dpaa_fman_caps.force=<u32>
++ *
++ * Default 0: report "no PCD caps" matching mainline ucode 106 silicon.
++ * Operators can set bits per FMAN_CAP_* to simulate ucode 210 loaded
++ * for development / CI of downstream consumers.  This will be removed
++ * once the productive ucode-version probe lands (planned: parse FMan
++ * firmware header from MURAM at fman_load_firmware() time).
++ */
++static u32 dpaa_fman_caps_force;
++module_param_named(force, dpaa_fman_caps_force, uint, 0444);
++MODULE_PARM_DESC(force,
++ "Force FMan PCD capability bitmask (FMAN_CAP_* bits) for dev/CI. "
++ "Default 0 = no PCD offload (mainline ucode 106 behaviour).");
++
++/* Cached after first successful DT probe so subsequent dpaa_eth_probe()
++ * calls (one per netdev, 5x on LS1046A board) don't re-walk the DT
++ * for the same firmware blob. -1 = not yet probed; >=0 = cached bitmask.
++ */
++static int dpaa_fman_caps_cached = -1;
++
++/* Map an ASCII version string from the FMan ucode header id field to
++ * the FMAN_CAP_* bitmask documented in spec sec 3.5.  The NXP QEF
++ * header id is always of the form
++ *
++ *   "Microcode version <maj>.<min>.<rev> for <SoC> <rev>"
++ *
++ * with a NUL terminator. We only need <maj> here:
++ *   maj >= 210: PCD primitives are present (CC, HM, POL, PARSER)
++ *               but NOT host-command dispatch (per PR13 hardware probe
++ *               on LS1046A board 2026-05-13 — the standard 210.10.1
++ *               QEF ucode does not implement the HC doorbell).
++ *   maj == 106 (or anything < 210): no PCD primitives.
++ *
++ * Returns the bitmask, or 0 if the id string is unparseable.
++ */
++static u32 dpaa_fman_caps_from_id(const char *id, size_t id_len)
++{
++	const char prefix[] = "Microcode version ";
++	unsigned int major = 0;
++	size_t i;
++
++	if (id_len < sizeof(prefix))
++		return 0;
++	if (memcmp(id, prefix, sizeof(prefix) - 1) != 0)
++		return 0;
++
++	i = sizeof(prefix) - 1;
++	while (i < id_len && id[i] >= '0' && id[i] <= '9') {
++		major = major * 10 + (id[i] - '0');
++		if (major > 9999)
++			return 0;
++		i++;
++}
++	if (i == sizeof(prefix) - 1 || (id[i] != '.' && id[i] != ' '))
++		return 0;
++
++	if (major >= 210)
++		return FMAN_CAP_CC_EXACT_MATCH | FMAN_CAP_HM_NODES |
++		       FMAN_CAP_POLICER_TRTCM | FMAN_CAP_PARSER_SOFTSEQ;
++	return 0;
++}
++
++/* Walk the device tree looking for the FMan firmware blob U-Boot loaded
++ * into MURAM. Layout (see include/soc/fsl/qe/qe.h struct qe_firmware):
++ *   bytes 0..3  __be32 length
++ *   bytes 4..6  magic "QEF"
++ *   byte  7     version (==1 today)
++ *   bytes 8..69 id[62]  NUL-terminated ASCII version string
++ *
++ * On LS1046A board with U-Boot loading from SPI mtd4, this property
++ * is at /soc/fman@1a00000/fman-firmware/fsl,firmware and the id reads
++ * exactly "Microcode version 210.10.1 for LS1043 r1.0".
++ *
++ * Returns the cap bitmask on success, 0 on any DT error / missing blob /
++ * unparseable header. Safe to call before any FMan driver probe.
++ */
++static u32 dpaa_fman_caps_probe_dt(void)
++{
++	struct device_node *fman_np, *fw_np;
++	const u8 *fw;
++	int fw_len;
++	u32 caps;
++
++	fman_np = of_find_compatible_node(NULL, NULL, "fsl,fman");
++	if (!fman_np)
++		return 0;
++
++	fw_np = of_get_child_by_name(fman_np, "fman-firmware");
++	of_node_put(fman_np);
++	if (!fw_np)
++		return 0;
++
++	fw = of_get_property(fw_np, "fsl,firmware", &fw_len);
++	if (!fw || fw_len < 70 /* header(8) + id[62] */) {
++		of_node_put(fw_np);
++		return 0;
++}
++
++	if (fw[4] != 'Q' || fw[5] != 'E' || fw[6] != 'F') {
++		of_node_put(fw_np);
++		return 0;
++}
++
++	/* id field is bytes 8..69 (62 bytes), NUL-terminated. */
++	caps = dpaa_fman_caps_from_id((const char *)&fw[8], 62);
++	of_node_put(fw_np);
++	return caps;
++}
++
++u32 dpaa_fman_get_caps(void)
++{
++	u32 caps;
++
++	/* Operator override (dev/CI) always wins. */
++	if (dpaa_fman_caps_force)
++		return dpaa_fman_caps_force & FMAN_CAP_ALL;
++
++	if (dpaa_fman_caps_cached >= 0)
++		return (u32)dpaa_fman_caps_cached;
++
++	caps = dpaa_fman_caps_probe_dt();
++	dpaa_fman_caps_cached = (int)caps;
++	return caps;
++}
++EXPORT_SYMBOL_GPL(dpaa_fman_get_caps);
++
++void dpaa_fman_caps_log(struct device *dev, u32 caps)
++{
++static bool logged;
++
++if (logged)
++return;
++logged = true;
++
++if (!caps) {
++dev_info(dev,
++ "FMan PCD caps = 0x00 (ucode <210 or DT probe failed; no PCD offload)\n");
++return;
++}
++
++dev_info(dev,
++ "FMan PCD caps = 0x%02x (%s%s%s%s%s)\n",
++ caps,
++ (caps & FMAN_CAP_CC_EXACT_MATCH) ? "CC "     : "",
++ (caps & FMAN_CAP_HM_NODES)       ? "HM "     : "",
++ (caps & FMAN_CAP_POLICER_TRTCM)  ? "POL "    : "",
++ (caps & FMAN_CAP_HC_DISPATCH)    ? "HC "     : "",
++ (caps & FMAN_CAP_PARSER_SOFTSEQ) ? "PARSER"  : "");
++}
++EXPORT_SYMBOL_GPL(dpaa_fman_caps_log);
++
++/* ------------------------------------------------------------------ *
++ * M3-3b stub: CC (Coarse Classification) steering API.
++ *
++ * Productive implementation replaces these bodies in a follow-up patch
++ * per spec sec 5.4.  Until then every entry-point returns -ENOTSUPP so
++ * downstream consumers (af_xdp_pool qband-select, ASK2 flowtable
++ * bridge, vyos-1x set-system-offload-classify CLI) can wire calls
++ * today and gracefully degrade on ucode-106 silicon.
++ * ------------------------------------------------------------------ */
++
++/*
++ * Translate one host-endian struct fman_cc_key into the neutral, BE-ready
++ * struct fman_pcd_cc_hw_key the fman-side installer consumes.  A field
++ * participates iff it (or its mask) is non-zero; multi-byte fields are
++ * converted host->FMan-big-endian here so the silicon-programming layer can
++ * copy them verbatim into MURAM.
++ */
++static void dpaa_cc_key_to_hw(const struct fman_cc_key *k,
++      struct fman_pcd_cc_hw_key *hw)
++{
++memset(hw, 0, sizeof(*hw));
++
++if (k->is_ipv6)
++hw->present |= FMAN_PCD_CC_HW_F_IPV6;
++
++if (k->ethertype) {
++hw->ethertype_be = cpu_to_be16(k->ethertype);
++hw->present |= FMAN_PCD_CC_HW_F_ETHERTYPE;
++}
++if (k->proto) {
++hw->proto = k->proto;
++hw->present |= FMAN_PCD_CC_HW_F_PROTO;
++}
++
++if (k->is_ipv6) {
++/* IPv6 addresses are already network-order byte arrays. */
++memcpy(hw->src_ip6, k->src_ip6, sizeof(hw->src_ip6));
++memcpy(hw->dst_ip6, k->dst_ip6, sizeof(hw->dst_ip6));
++/* Presence keyed on a non-zero address. */
++if (memchr_inv(k->src_ip6, 0, sizeof(k->src_ip6)))
++hw->present |= FMAN_PCD_CC_HW_F_SRC_IP;
++if (memchr_inv(k->dst_ip6, 0, sizeof(k->dst_ip6)))
++hw->present |= FMAN_PCD_CC_HW_F_DST_IP;
++} else {
++if (k->src_ip || k->src_ip_mask) {
++hw->src_ip_be = cpu_to_be32(k->src_ip);
++hw->src_ip_mask_be = k->src_ip_mask ? cpu_to_be32(k->src_ip_mask) : cpu_to_be32(0xffffffffu);
++hw->present |= FMAN_PCD_CC_HW_F_SRC_IP;
++}
++if (k->dst_ip || k->dst_ip_mask) {
++hw->dst_ip_be = cpu_to_be32(k->dst_ip);
++hw->dst_ip_mask_be = k->dst_ip_mask ? cpu_to_be32(k->dst_ip_mask) : cpu_to_be32(0xffffffffu);
++hw->present |= FMAN_PCD_CC_HW_F_DST_IP;
++}
++}
++
++if (k->src_port) {
++hw->src_port_be = cpu_to_be16(k->src_port);
++hw->present |= FMAN_PCD_CC_HW_F_SRC_PORT;
++}
++if (k->dst_port) {
++hw->dst_port_be = cpu_to_be16(k->dst_port);
++hw->present |= FMAN_PCD_CC_HW_F_DST_PORT;
++}
++
++hw->target_qband = k->target_qband;
++hw->target_fqid = k->target_fqid;
++hw->hm_handle = k->hm_handle;
++}
++
++/*
++ * Productive static CC-tree install (spec sec 5.4).  Gates on
++ * FMAN_CAP_CC_EXACT_MATCH (BIT0) BEFORE touching MURAM per spec sec 3.5;
++ * on a board without it (mainline ucode 106) returns -ENOTSUPP so the
++ * flavor layer fails soft.  On the LS1046A board the 210.10.1 QEF blob
++ * lights CC up (caps = 0x17), so this path is live there.
++ *
++ * Translates the host-endian static tree into the neutral fman-side
++ * descriptor and delegates the silicon programming to
++ * fman_pcd_cc_static_install() in fsl_dpaa_fman.ko (which owns the MURAM
++ * allocator).  add_key/remove_key stay -ENOTSUPP: they require the Host
++ * Command doorbell (FMAN_CAP_HC_DISPATCH), which the board's ucode does
++ * not implement.
++ */
++int fman_cc_tree_install(struct fman *fm, u8 port_id,
++ const struct fman_cc_static_tree *spec)
++{
++struct fman_pcd_cc_hw_spec *hw;
++struct fman_port *rxport;
++struct fman_pcd *pcd;
++u32 cc_base;
++u16 i;
++int err;
++
++if (!fm || !spec)
++return -EINVAL;
++if (!(dpaa_fman_get_caps() & FMAN_CAP_CC_EXACT_MATCH))
++return -ENOTSUPP;
++if (spec->num_keys > FMAN_CC_MAX_STATIC_KEYS)
++return -EINVAL;
++
++pcd = fman_get_pcd(fm);
++if (!pcd)
++return -ENXIO;
++
++hw = kzalloc(sizeof(*hw), GFP_KERNEL);
++if (!hw)
++return -ENOMEM;
++
++hw->num_keys = spec->num_keys;
++hw->miss_qband = spec->miss_qband;
++hw->miss_fqid = spec->miss_fqid;
++hw->miss_fe_off = spec->miss_fe_off;
++for (i = 0; i < spec->num_keys; i++)
++dpaa_cc_key_to_hw(&spec->keys[i], &hw->keys[i]);
++
++err = fman_pcd_cc_static_install(pcd, port_id, hw);
++kfree(hw);
++if (err)
++return err;
++
++	/*
++	 * Wire the datapath, SDK FM_PORT_SetPCD order (0115): bind the CC
++	 * root at the RX port (FMBM_RCCB + parser CC-enable bit), THEN flip
++	 * the port's RSS KeyGen scheme to CC next-engine (KGSE_MODE NIA =
++	 * FM_CTL|AC_CC, CCOBASE = 0, CCBS = 0).  Without both halves the
++	 * tree is installed but never walked - the exact silent
++	 * non-enforcement failure mode the policer had (BUG 3 steering).
++	 */
++	err = fman_pcd_cc_static_get_base(pcd, port_id, &cc_base);
++	if (!err) {
++		rxport = fman_port_lookup_rx(fm, port_id);
++		if (!rxport)
++			err = -ENODEV;
++	}
++	if (!err)
++		err = fman_pcd_port_ensure_params_page(pcd, rxport);
++	if (!err)
++		err = fman_port_set_cc_base(rxport, cc_base);
++	if (!err) {
++		err = fman_pcd_kg_port_attach_cc(pcd, port_id, cc_base);
++		if (err)
++			(void)fman_port_set_cc_base(rxport, 0);
++	}
++	if (err) {
++		fman_pcd_cc_static_destroy(pcd, port_id);
++		return err;
++	}
++	return 0;
++}
++EXPORT_SYMBOL_GPL(fman_cc_tree_install);
++
++int fman_cc_tree_add_key(struct fman *fm, u8 port_id,
++ const struct fman_cc_key *key, u32 *handle)
++{
++return -ENOTSUPP;
++}
++EXPORT_SYMBOL_GPL(fman_cc_tree_add_key);
++
++int fman_cc_tree_remove_key(struct fman *fm, u8 port_id, u32 handle)
++{
++return -ENOTSUPP;
++}
++EXPORT_SYMBOL_GPL(fman_cc_tree_remove_key);
++
++void fman_cc_tree_destroy(struct fman *fm, u8 port_id)
++{
++struct fman_pcd *pcd;
++
++if (!fm)
++return;
++if (!(dpaa_fman_get_caps() & FMAN_CAP_CC_EXACT_MATCH))
++return;
++	pcd = fman_get_pcd(fm);
++	if (pcd) {
++		struct fman_port *rxport;
++
++		/*
++		 * Teardown order (0115): detach the KeyGen graft FIRST so no
++		 * new frame dispatches into CC, then clear the port's
++		 * FMBM_RCCB root (and its parser CC-enable bit), then release
++		 * the MURAM tables.
++		 */
++		(void)fman_pcd_kg_port_detach_cc(pcd, port_id);
++		rxport = fman_port_lookup_rx(fm, port_id);
++		if (rxport)
++			(void)fman_port_set_cc_base(rxport, 0);
++	}
++	/* F-135/F-136 + R4b wedge: let in-flight FMan tasks drain after
++	 * detaching/clearing RCCB before freeing live-walked CC/HMTD MURAM. */
++	usleep_range(5000, 6000);
++	fman_pcd_cc_static_destroy(pcd, port_id);
++}
++EXPORT_SYMBOL_GPL(fman_cc_tree_destroy);
++
++
++/* ------------------------------------------------------------------ *
++ * M3-3c stub: HM (Header Manipulation) API.
++ *
++ * Productive implementation replaces these bodies in a follow-up patch
++ * per spec sec 5.5. Until then both entry-points return -ENOTSUPP and
++ * bump the dpaa_priv hw_offload_unavailable counter via the
++ * downstream caller. Spec sec 5.5.
++ * ------------------------------------------------------------------ */
++
++/*
++ * Translate the host-endian ordered-op list (struct fman_hm_spec, private
++ * to fsl_dpa.ko) into the neutral struct fman_pcd_hm_hw_spec the fman-side
++ * installer consumes.  The neutral HM fields carry HOST values (the encoder
++ * in fman_pcd_manip.c assembles the inline payload word and writes it
++ * big-endian via iowrite32be), so this is a one-to-one field copy: VLAN
++ * tpid->tpid_be, vlan_id->vid, pcp->pcp; MPLS name-for-name.  VLAN_STRIP /
++ * MPLS_POP carry no params.
++ */
++static void dpaa_hm_spec_to_hw(const struct fman_hm_spec *spec,
++			      struct fman_pcd_hm_hw_spec *hw)
++{
++	u8 i;
++
++	memset(hw, 0, sizeof(*hw));
++	hw->num_ops = spec->num_ops;
++
++	for (i = 0; i < spec->num_ops; i++) {
++		const struct fman_hm_op *src = &spec->ops[i];
++		struct fman_pcd_hm_hw_op *dst = &hw->ops[i];
++
++		switch (src->type) {
++		case FMAN_HM_OP_VLAN_STRIP:
++			dst->type = FMAN_PCD_HM_HW_OP_VLAN_STRIP;
++			break;
++		case FMAN_HM_OP_VLAN_INSERT:
++			dst->type = FMAN_PCD_HM_HW_OP_VLAN_INSERT;
++			dst->vlan_insert.tpid_be = src->vlan_insert.tpid;
++			dst->vlan_insert.vid = src->vlan_insert.vlan_id;
++			dst->vlan_insert.pcp = src->vlan_insert.pcp;
++			break;
++		case FMAN_HM_OP_MPLS_PUSH:
++			dst->type = FMAN_PCD_HM_HW_OP_MPLS_PUSH;
++			dst->mpls_push.label = src->mpls_push.label;
++			dst->mpls_push.tc = src->mpls_push.tc;
++			dst->mpls_push.s = src->mpls_push.s;
++			dst->mpls_push.ttl = src->mpls_push.ttl;
++			break;
++		case FMAN_HM_OP_MPLS_POP:
++			dst->type = FMAN_PCD_HM_HW_OP_MPLS_POP;
++			break;
++		case FMAN_HM_OP_RMV_ETHERNET:
++			dst->type = FMAN_PCD_HM_HW_OP_RMV_ETHERNET;
++			break;
++		case FMAN_HM_OP_INSRT_GENERIC:
++			dst->type = FMAN_PCD_HM_HW_OP_INSRT_GENERIC;
++			dst->insrt_generic.size = src->insrt_generic.size;
++			memcpy(dst->insrt_generic.hdr, src->insrt_generic.hdr,
++			       sizeof(dst->insrt_generic.hdr));
++			break;
++		case FMAN_HM_OP_IPV4_FORWARD:
++			dst->type = FMAN_PCD_HM_HW_OP_IPV4_FORWARD;
++			dst->ipv4_forward.dec_ttl = src->ipv4_forward.dec_ttl;
++			dst->ipv4_forward.l4_csum = src->ipv4_forward.l4_csum;
++			break;
++		case FMAN_HM_OP_IPV6_FORWARD:
++			dst->type = FMAN_PCD_HM_HW_OP_IPV6_FORWARD;
++			dst->ipv6_forward.dec_hl = src->ipv6_forward.dec_hl;
++			break;
++		}
++	}
++}
++
++/*
++ * Productive HM node install (spec sec 5.5).  Gates on FMAN_CAP_HM_NODES
++ * BEFORE touching MURAM per spec sec 3.5; on a board without it (mainline
++ * ucode 106) returns -ENOTSUPP so the flavor layer fails soft.  On the Mono
++ * Gateway DK the 210.10.1 QEF blob lights HM up (caps = 0x17), so this path
++ * is live there.  Translates the host-endian op list into the neutral
++ * fman-side descriptor and delegates the silicon programming to
++ * fman_pcd_hm_install() in fsl_dpaa_fman.ko (which owns the MURAM
++ * allocator).  On success *handle receives the HMTD MURAM byte offset, the
++ * value a CC action carries as hm_handle.
++ */
++int fman_hm_node_install(struct fman *fm, u8 port_id,
++			 const struct fman_hm_spec *spec, u32 *handle)
++{
++	struct fman_pcd_hm_hw_spec *hw;
++	struct fman_pcd *pcd;
++	int err;
++
++	if (!fm || !spec || !handle)
++		return -EINVAL;
++	*handle = 0;
++	if (!fman_hm_caps_supported())
++		return -ENOTSUPP;
++	if (spec->num_ops == 0 || spec->num_ops > FMAN_HM_MAX_OPS)
++		return -EINVAL;
++
++	pcd = fman_get_pcd(fm);
++	if (!pcd)
++		return -ENXIO;
++
++	hw = kzalloc(sizeof(*hw), GFP_KERNEL);
++	if (!hw)
++		return -ENOMEM;
++
++	dpaa_hm_spec_to_hw(spec, hw);
++
++	err = fman_pcd_hm_install(pcd, port_id, hw, handle);
++	kfree(hw);
++	return err;
++}
++EXPORT_SYMBOL_GPL(fman_hm_node_install);
++
++/*
++ * Productive HM node destroy (spec sec 5.5).  Gates on FMAN_CAP_HM_NODES,
++ * resolves the PCD and delegates to fman_pcd_hm_destroy(), which is
++ * idempotent (a handle matching no live node is a no-op).  Returns 0 on a
++ * board without HM caps (nothing was ever installed).
++ */
++int fman_hm_node_destroy(struct fman *fm, u8 port_id, u32 handle)
++{
++	struct fman_pcd *pcd;
++
++	if (!fm)
++		return 0;
++	if (!fman_hm_caps_supported())
++		return 0;
++	pcd = fman_get_pcd(fm);
++	if (pcd)
++		return fman_pcd_hm_destroy(pcd, port_id, handle);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(fman_hm_node_destroy);
++
++bool fman_hm_caps_supported(void)
++{
++	return (dpaa_fman_get_caps() & FMAN_CAP_HM_NODES) != 0;
++}
++EXPORT_SYMBOL_GPL(fman_hm_caps_supported);
++
++
++/* ------------------------------------------------------------------ *
++ * M3-3d stub: Policer (srTCM/trTCM) API.
++ *
++ * Productive implementation replaces these bodies in a follow-up patch
++ * per spec sec 5.6. Until then fman_policer_install() returns -ENOTSUPP
++ * and fman_policer_destroy() is an idempotent void no-op; downstream
++ * callers bump the dpaa_priv hw_offload_unavailable counter on the
++ * install failure. Spec sec 5.6.
++ * ------------------------------------------------------------------ */
++
++/*
++ * Translate the host-endian struct fman_policer_profile (private to
++ * fsl_dpa.ko) into the neutral struct fman_pcd_plcr_hw_profile the
++ * fman-side installer consumes.  The neutral fields carry HOST values
++ * (bits/sec, bytes); the fman-side encoder does the exp/mant rate-field
++ * and 256-byte burst quantisation.  mode TRTCM->trtcm, color AWARE->
++ * color_aware; rates/bursts copied verbatim.
++ */
++static void dpaa_plcr_prof_to_hw(const struct fman_policer_profile *prof,
++				 struct fman_pcd_plcr_hw_profile *hw)
++{
++memset(hw, 0, sizeof(*hw));
++hw->trtcm = (prof->mode == FMAN_POLICER_MODE_TRTCM);
++hw->color_aware = (prof->color_mode == FMAN_POLICER_COLOR_AWARE);
++hw->cir_bps = prof->cir_bps;
++hw->cbs_bytes = prof->cbs_bytes;
++hw->pir_bps = prof->pir_bps;
++hw->pbs_bytes = prof->pbs_bytes;
++}
++
++/*
++ * Productive policer install (spec sec 5.6).  Gates on
++ * FMAN_CAP_POLICER_TRTCM BEFORE touching MURAM per spec sec 3.5; on a
++ * board without it (mainline ucode 106) returns -ENOTSUPP so the flavor
++ * layer fails soft.  On the LS1046A board the 210.10.1 QEF blob lights
++ * the policer up (caps = 0x17), so this path is live there.  Validates
++ * the rate/burst inputs (cir_bps == 0 -> -EINVAL; a trTCM profile whose
++ * pir_bps < cir_bps -> -ERANGE), translates the host-endian profile into
++ * the neutral descriptor, resolves the PCD via fman_get_pcd(fm), and
++ * delegates the silicon programming to fman_pcd_plcr_install() in
++ * fsl_dpaa_fman.ko (which owns the MURAM allocator + rate encoder).
++ */
++int fman_policer_install(struct fman *fm, u8 port_id, u8 profile_id,
++ const struct fman_policer_profile *prof)
++{
++struct fman_pcd_plcr_hw_profile *hw;
++struct fman_pcd *pcd;
++int err;
++
++if (!fm || !prof)
++return -EINVAL;
++if (!fman_policer_caps_supported())
++return -ENOTSUPP;
++if (prof->cir_bps == 0)
++return -EINVAL;
++if (prof->mode == FMAN_POLICER_MODE_TRTCM &&
++    prof->pir_bps < prof->cir_bps)
++return -ERANGE;
++
++pcd = fman_get_pcd(fm);
++if (!pcd)
++return -ENXIO;
++
++hw = kzalloc(sizeof(*hw), GFP_KERNEL);
++if (!hw)
++return -ENOMEM;
++
++dpaa_plcr_prof_to_hw(prof, hw);
++
++err = fman_pcd_plcr_install(pcd, port_id, profile_id, hw);
++kfree(hw);
++return err;
++}
++EXPORT_SYMBOL_GPL(fman_policer_install);
++
++/*
++ * Productive policer destroy (spec sec 5.6).  Gates on
++ * FMAN_CAP_POLICER_TRTCM, resolves the PCD and delegates to the
++ * idempotent fman_pcd_plcr_destroy() (a (port, slot) matching no live
++ * profile is a no-op).  No-op on a board without policer caps (nothing
++ * was ever installed).
++ */
++void fman_policer_destroy(struct fman *fm, u8 port_id, u8 profile_id)
++{
++struct fman_pcd *pcd;
++
++if (!fm)
++return;
++if (!fman_policer_caps_supported())
++return;
++pcd = fman_get_pcd(fm);
++if (pcd)
++fman_pcd_plcr_destroy(pcd, port_id, profile_id);
++}
++EXPORT_SYMBOL_GPL(fman_policer_destroy);
++
++bool fman_policer_caps_supported(void)
++{
++return (dpaa_fman_get_caps() & FMAN_CAP_POLICER_TRTCM) != 0;
++}
++EXPORT_SYMBOL_GPL(fman_policer_caps_supported);
++
++/* ------------------------------------------------------------------ *
++ * Next-hop HM dedup (spec sec 13.4): one shared HMTD per L3 adjacency.
++ *
++ * A routed flow's per-key CC action references a header-manip handle that
++ * pops the inbound Ethernet header, pushes the egress {dst, src, IPv4}
++ * L2 header and decrements the IPv4 TTL.  Installing one HMTD per *flow*
++ * exhausts MURAM (the M2 CPU gate observed 327x chain_create -ENOMEM at
++ * ~21% load).  Every flow toward the same next hop shares one adjacency
++ * (egress_tx_fqid, src_mac, dst_mac), so we cache a single fman_hm_node
++ * per adjacency and refcount it: MURAM then scales O(next-hops) instead
++ * of O(flows).  Microcode-neutral; mirrors the CDX route/conntrack split.
++ *
++ * The install path sleeps (fman_hm_node_install does GFP_KERNEL) and
++ * callers hold no spinlock, so a plain mutex guards the table.
++ * ------------------------------------------------------------------ */
++struct fman_hm_nexthop {
++	struct list_head	node;
++	struct fman		*fm;
++	u32			egress_tx_fqid;
++	u8			src_mac[ETH_ALEN];
++	u8			dst_mac[ETH_ALEN];
++	u8			port_id;
++	u32			handle;
++	refcount_t		refcount;
++};
++
++static LIST_HEAD(fman_hm_nexthop_cache);
++static DEFINE_MUTEX(fman_hm_nexthop_lock);
++
++static struct fman_hm_nexthop *
++fman_hm_nexthop_lookup(struct fman *fm, u32 egress_tx_fqid,
++		       const u8 *src_mac, const u8 *dst_mac)
++{
++	struct fman_hm_nexthop *nh;
++
++	list_for_each_entry(nh, &fman_hm_nexthop_cache, node) {
++		if (nh->fm == fm &&
++		    nh->egress_tx_fqid == egress_tx_fqid &&
++		    ether_addr_equal(nh->src_mac, src_mac) &&
++		    ether_addr_equal(nh->dst_mac, dst_mac))
++			return nh;
++	}
++	return NULL;
++}
++
++/*
++ * fman_hm_nexthop_get - resolve (and refcount) the shared HM node for an
++ * L3 next-hop adjacency, installing it on first use.  On success *handle
++ * receives the HMTD MURAM offset to embed in a CC FORWARD_FQ_WITH_MANIP
++ * action.  Builds a 3-op spec {RMV_ETHERNET, INSRT_GENERIC(14-byte L2),
++ * IPV4_FORWARD} the first time an adjacency is seen; later flows to the
++ * same next hop share the cached node.  Sleepable; process context only.
++ */
++int fman_hm_nexthop_get(struct fman *fm, u8 port_id, u32 egress_tx_fqid,
++			const u8 *src_mac, const u8 *dst_mac, u32 *handle)
++{
++	struct fman_hm_nexthop *nh;
++	struct fman_hm_spec spec;
++	struct fman_hm_op *op;
++	int err;
++
++	if (!fm || !src_mac || !dst_mac || !handle)
++		return -EINVAL;
++	*handle = 0;
++	if (!fman_hm_caps_supported())
++		return -ENOTSUPP;
++
++	mutex_lock(&fman_hm_nexthop_lock);
++
++	nh = fman_hm_nexthop_lookup(fm, egress_tx_fqid, src_mac, dst_mac);
++	if (nh) {
++		refcount_inc(&nh->refcount);
++		*handle = nh->handle;
++		mutex_unlock(&fman_hm_nexthop_lock);
++		return 0;
++	}
++
++	nh = kzalloc(sizeof(*nh), GFP_KERNEL);
++	if (!nh) {
++		mutex_unlock(&fman_hm_nexthop_lock);
++		return -ENOMEM;
++	}
++
++	memset(&spec, 0, sizeof(spec));
++	spec.num_ops = 3;
++	/* op 0: strip the inbound Ethernet header */
++	spec.ops[0].type = FMAN_HM_OP_RMV_ETHERNET;
++	/* op 1: push the egress {dst, src, ethertype=IPv4} L2 header */
++	op = &spec.ops[1];
++	op->type = FMAN_HM_OP_INSRT_GENERIC;
++	op->insrt_generic.size = 2 * ETH_ALEN + 2;
++	memcpy(&op->insrt_generic.hdr[0], dst_mac, ETH_ALEN);
++	memcpy(&op->insrt_generic.hdr[ETH_ALEN], src_mac, ETH_ALEN);
++	op->insrt_generic.hdr[2 * ETH_ALEN]     = 0x08; /* ETH_P_IP >> 8 */
++	op->insrt_generic.hdr[2 * ETH_ALEN + 1] = 0x00; /* ETH_P_IP & 0xff */
++	/* op 2: routed-frame IPv4 edits (decrement TTL, recompute cksums) */
++	op = &spec.ops[2];
++	op->type = FMAN_HM_OP_IPV4_FORWARD;
++	op->ipv4_forward.dec_ttl = 1;
++	op->ipv4_forward.l4_csum = 1;
++
++	err = fman_hm_node_install(fm, port_id, &spec, &nh->handle);
++	if (err) {
++		kfree(nh);
++		mutex_unlock(&fman_hm_nexthop_lock);
++		return err;
++	}
++
++	nh->fm = fm;
++	nh->egress_tx_fqid = egress_tx_fqid;
++	nh->port_id = port_id;
++	ether_addr_copy(nh->src_mac, src_mac);
++	ether_addr_copy(nh->dst_mac, dst_mac);
++	refcount_set(&nh->refcount, 1);
++	list_add(&nh->node, &fman_hm_nexthop_cache);
++
++	*handle = nh->handle;
++	mutex_unlock(&fman_hm_nexthop_lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(fman_hm_nexthop_get);
++
++/*
++ * fman_hm_nexthop_put - drop a reference taken by fman_hm_nexthop_get().
++ * When the last flow using an adjacency goes away the shared HM node is
++ * destroyed and its MURAM reclaimed.  @handle is the value returned by the
++ * matching _get().  Idempotent for an unknown handle (returns 0).
++ */
++int fman_hm_nexthop_put(struct fman *fm, u8 port_id, u32 handle)
++{
++	struct fman_hm_nexthop *nh, *found = NULL;
++	int err = 0;
++
++	if (!fm)
++		return 0;
++
++	mutex_lock(&fman_hm_nexthop_lock);
++	list_for_each_entry(nh, &fman_hm_nexthop_cache, node) {
++		if (nh->fm == fm && nh->handle == handle) {
++			found = nh;
++			break;
++		}
++	}
++	if (found && refcount_dec_and_test(&found->refcount)) {
++		list_del(&found->node);
++		err = fman_hm_node_destroy(found->fm, found->port_id,
++					   found->handle);
++		kfree(found);
++	}
++	mutex_unlock(&fman_hm_nexthop_lock);
++	return err;
++}
++EXPORT_SYMBOL_GPL(fman_hm_nexthop_put);
++
++/* ------------------------------------------------------------------ *
++ * VLAN HM dedup (T-M6-8 R2): one shared HMTD per VLAN tag-edit adjacency.
++ *
++ * A VLAN flow's per-key CC action references a header-manip handle that
++ * either strips the outermost ingress VLAN tag (POP) or inserts one egress
++ * tag (PUSH).  As with the L3 next-hop dedup, installing one HMTD per *flow*
++ * would exhaust MURAM, so every flow that needs the same tag edit toward the
++ * same egress FQ shares one node keyed by
++ * (is_push, vid, tpid, pcp, egress_tx_fqid) and refcounted.
++ *
++ * The install path sleeps (fman_hm_node_install does GFP_KERNEL) and callers
++ * hold no spinlock, so a plain mutex guards the table.
++ * ------------------------------------------------------------------ */
++struct fman_hm_vlan_ent {
++	struct list_head	node;
++	struct fman		*fm;
++	u32			egress_tx_fqid;
++	u16			vid;
++	u16			tpid;
++	u8			pcp;
++	bool			is_push;
++	u8			port_id;
++	u32			handle;
++	refcount_t		refcount;
++};
++
++static LIST_HEAD(fman_hm_vlan_cache);
++static DEFINE_MUTEX(fman_hm_vlan_lock);
++
++static struct fman_hm_vlan_ent *
++fman_hm_vlan_lookup(struct fman *fm, bool is_push, u16 vid, u16 tpid, u8 pcp,
++		    u32 egress_tx_fqid)
++{
++	struct fman_hm_vlan_ent *v;
++
++	list_for_each_entry(v, &fman_hm_vlan_cache, node) {
++		if (v->fm == fm &&
++		    v->is_push == is_push &&
++		    v->egress_tx_fqid == egress_tx_fqid &&
++		    (!is_push ||
++		     (v->vid == vid && v->tpid == tpid && v->pcp == pcp)))
++			return v;
++	}
++	return NULL;
++}
++
++/*
++ * fman_hm_vlan_get - resolve (and refcount) the shared VLAN HM node for a
++ * tag-edit adjacency, installing it on first use.  @is_push selects INSERT
++ * (push @vid/@tpid/@pcp) vs STRIP (pop the outermost tag).  On success
++ * *handle receives the HMTD MURAM offset to embed as a CC leaf hm_handle.
++ */
++int fman_hm_vlan_get(struct fman *fm, u8 port_id, bool is_push,
++		     u16 vid, u16 tpid, u8 pcp, u32 egress_tx_fqid,
++		     u32 *handle)
++{
++	struct fman_hm_vlan_ent *v;
++	struct fman_hm_spec spec;
++	struct fman_hm_op *op;
++	int err;
++
++	if (!fm || !handle)
++		return -EINVAL;
++	*handle = 0;
++	if (!fman_hm_caps_supported())
++		return -ENOTSUPP;
++	if (is_push && (vid == 0 || vid > 4094))
++		return -EINVAL;
++
++	mutex_lock(&fman_hm_vlan_lock);
++
++	v = fman_hm_vlan_lookup(fm, is_push, vid, tpid, pcp, egress_tx_fqid);
++	if (v) {
++		refcount_inc(&v->refcount);
++		*handle = v->handle;
++		mutex_unlock(&fman_hm_vlan_lock);
++		return 0;
++	}
++
++	v = kzalloc(sizeof(*v), GFP_KERNEL);
++	if (!v) {
++		mutex_unlock(&fman_hm_vlan_lock);
++		return -ENOMEM;
++	}
++
++	memset(&spec, 0, sizeof(spec));
++	spec.num_ops = 1;
++	op = &spec.ops[0];
++	if (is_push) {
++		op->type = FMAN_HM_OP_VLAN_INSERT;
++		op->vlan_insert.vlan_id = vid;
++		op->vlan_insert.tpid = tpid ? tpid : 0x8100;
++		op->vlan_insert.pcp = pcp & 0x7;
++	} else {
++		op->type = FMAN_HM_OP_VLAN_STRIP;
++	}
++
++	err = fman_hm_node_install(fm, port_id, &spec, &v->handle);
++	if (err) {
++		kfree(v);
++		mutex_unlock(&fman_hm_vlan_lock);
++		return err;
++	}
++
++	v->fm = fm;
++	v->egress_tx_fqid = egress_tx_fqid;
++	v->vid = vid;
++	v->tpid = tpid ? tpid : 0x8100;
++	v->pcp = pcp & 0x7;
++	v->is_push = is_push;
++	v->port_id = port_id;
++	refcount_set(&v->refcount, 1);
++	list_add(&v->node, &fman_hm_vlan_cache);
++
++	*handle = v->handle;
++	mutex_unlock(&fman_hm_vlan_lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(fman_hm_vlan_get);
++
++/*
++ * fman_hm_vlan_put - drop a reference taken by fman_hm_vlan_get().  Destroys
++ * the shared HM node and reclaims its MURAM when the last user goes away.
++ * Idempotent for an unknown handle (returns 0).
++ */
++int fman_hm_vlan_put(struct fman *fm, u8 port_id, u32 handle)
++{
++	struct fman_hm_vlan_ent *v, *found = NULL;
++	int err = 0;
++
++	if (!fm)
++		return 0;
++
++	mutex_lock(&fman_hm_vlan_lock);
++	list_for_each_entry(v, &fman_hm_vlan_cache, node) {
++		if (v->fm == fm && v->handle == handle) {
++			found = v;
++			break;
++		}
++	}
++	if (found && refcount_dec_and_test(&found->refcount)) {
++		list_del(&found->node);
++		err = fman_hm_node_destroy(found->fm, found->port_id,
++					   found->handle);
++		kfree(found);
++	}
++	mutex_unlock(&fman_hm_vlan_lock);
++	return err;
++}
++EXPORT_SYMBOL_GPL(fman_hm_vlan_put);
++
++/* ------------------------------------------------------------------ *
++ * VLAN+route HM dedup (T-M6-8 R4a): one shared HMTD that does BOTH the
++ * VLAN tag edit AND the L3 next-hop rewrite for a routed-VLAN flow.
++ *
++ * R3b proved a VLAN-only strip HMTD sustains, but a real routed-VLAN flow
++ * must, in one HMTD chain, edit the tag AND rebuild L2 (dst=next-hop MAC,
++ * src=egress MAC) + decrement the IPv4 TTL - the CC enqueue itself rewrites
++ * nothing.  This composes R2's VLAN op with the next-hop op-set (0119/0120):
++ *   POP+route :  {VLAN_STRIP, RMV_ETHERNET, INSRT_GENERIC(L2), IPV4_FORWARD}
++ *   PUSH+route:  {RMV_ETHERNET, INSRT_GENERIC(L2), IPV4_FORWARD, VLAN_INSERT}
++ * (VLAN_INSERT last so the tag rides the rebuilt L2 header.)
++ *
++ * Refcounted like the other dedup caches, keyed by the full
++ * (is_push, vid, tpid, pcp, dst_mac, src_mac, egress_tx_fqid) adjacency, so
++ * MURAM stays O(routed-VLAN adjacencies) not O(flows).  Sleepable; process
++ * context only.  For a *bridged* (non-routed) VLAN flow keep using the
++ * VLAN-only fman_hm_vlan_get().
++ * ------------------------------------------------------------------ */
++struct fman_hm_vlan_route_ent {
++	struct list_head	node;
++	struct fman		*fm;
++	u32			egress_tx_fqid;
++	u16			vid;
++	u16			tpid;
++	u8			pcp;
++	bool			do_pop;
++	bool			do_push;
++	bool			is_v6;
++	u8			src_mac[ETH_ALEN];
++	u8			dst_mac[ETH_ALEN];
++	u8			port_id;
++	u32			handle;
++	refcount_t		refcount;
++};
++
++static LIST_HEAD(fman_hm_vlan_route_cache);
++static DEFINE_MUTEX(fman_hm_vlan_route_lock);
++
++static struct fman_hm_vlan_route_ent *
++fman_hm_vlan_route_lookup(struct fman *fm, bool do_pop, bool do_push,
++			  bool is_v6, u16 vid, u16 tpid, u8 pcp,
++			  const u8 *src_mac, const u8 *dst_mac,
++			  u32 egress_tx_fqid)
++{
++	struct fman_hm_vlan_route_ent *v;
++
++	list_for_each_entry(v, &fman_hm_vlan_route_cache, node) {
++		if (v->fm == fm &&
++		    v->do_pop == do_pop &&
++		    v->do_push == do_push &&
++		    v->is_v6 == is_v6 &&
++		    v->egress_tx_fqid == egress_tx_fqid &&
++		    ether_addr_equal(v->src_mac, src_mac) &&
++		    ether_addr_equal(v->dst_mac, dst_mac) &&
++		    (!do_push ||
++		     (v->vid == vid && v->tpid == tpid && v->pcp == pcp)))
++			return v;
++	}
++	return NULL;
++}
++
++/*
++ * Ethertype and L3-forward op differ by family; hop-limit decrement (v6)
++ * needs no checksum recompute (no header checksum, hop limit is outside the
++ * L4 pseudo-header) unlike TTL decrement (v4, l4_csum re-covers the pseudo-
++ * header). NXP SDK fm_manip.c BuildHmct, HMCD_OPCODE_IPV6_UPDATE branch.
++ */
++static void fman_hm_vlan_route_l3(struct fman_hm_spec *spec, unsigned int i,
++				  const u8 *dst_mac, const u8 *src_mac,
++				  bool is_v6)
++{
++	struct fman_hm_op *op;
++
++	spec->ops[i].type = FMAN_HM_OP_RMV_ETHERNET;
++	op = &spec->ops[i + 1];
++	op->type = FMAN_HM_OP_INSRT_GENERIC;
++	op->insrt_generic.size = 2 * ETH_ALEN + 2;
++	memcpy(&op->insrt_generic.hdr[0], dst_mac, ETH_ALEN);
++	memcpy(&op->insrt_generic.hdr[ETH_ALEN], src_mac, ETH_ALEN);
++	if (is_v6) {
++		op->insrt_generic.hdr[2 * ETH_ALEN]     = 0x86; /* ETH_P_IPV6 >> 8 */
++		op->insrt_generic.hdr[2 * ETH_ALEN + 1] = 0xdd; /* ETH_P_IPV6 & 0xff */
++	} else {
++		op->insrt_generic.hdr[2 * ETH_ALEN]     = 0x08; /* ETH_P_IP >> 8 */
++		op->insrt_generic.hdr[2 * ETH_ALEN + 1] = 0x00; /* ETH_P_IP & 0xff */
++	}
++	op = &spec->ops[i + 2];
++	if (is_v6) {
++		op->type = FMAN_HM_OP_IPV6_FORWARD;
++		op->ipv6_forward.dec_hl = 1;
++	} else {
++		op->type = FMAN_HM_OP_IPV4_FORWARD;
++		op->ipv4_forward.dec_ttl = 1;
++		op->ipv4_forward.l4_csum = 1;
++	}
++}
++
++/*
++ * fman_hm_vlan_route_get - resolve (and refcount) the shared combined
++ * VLAN-edit + L3-forward HM node for a routed-VLAN adjacency, installing it on
++ * first use.  @do_pop and @do_push are independent: POP-only strips the
++ * ingress tag before the L2/L3 rebuild; PUSH-only inserts (@vid/@tpid/@pcp)
++ * after it; BOTH set builds a same-port VID-to-VID TRANSLATE chain (strip the
++ * old tag, rebuild L2/L3, insert the new tag last) -- e.g. two 802.1Q vifs on
++ * one physical port routing between each other. At least one of @do_pop/
++ * @do_push must be set. @is_v6 selects the L3 rebuild family (IPV4_FORWARD
++ * vs IPV6_FORWARD, and the rebuilt L2 EtherType) and is part of the dedup
++ * key. @dst_mac/@src_mac are the egress next-hop and egress-port MACs. On
++ * success *handle receives the HMTD MURAM offset for a CC leaf hm_handle.
++ * Sleepable; process context only.
++ */
++int fman_hm_vlan_route_get(struct fman *fm, u8 port_id,
++			   bool do_pop, bool do_push, bool is_v6,
++			   u16 vid, u16 tpid, u8 pcp,
++			   const u8 *src_mac, const u8 *dst_mac,
++			   u32 egress_tx_fqid, u32 *handle)
++{
++	struct fman_hm_vlan_route_ent *v;
++	struct fman_hm_spec spec;
++	struct fman_hm_op *op;
++	unsigned int n;
++	int err;
++
++	if (!fm || !src_mac || !dst_mac || !handle)
++		return -EINVAL;
++	*handle = 0;
++	if (!fman_hm_caps_supported())
++		return -ENOTSUPP;
++	if (!do_pop && !do_push)
++		return -EINVAL;
++	if (do_push && (vid == 0 || vid > 4094))
++		return -EINVAL;
++
++	mutex_lock(&fman_hm_vlan_route_lock);
++
++	v = fman_hm_vlan_route_lookup(fm, do_pop, do_push, is_v6, vid, tpid, pcp,
++				      src_mac, dst_mac, egress_tx_fqid);
++	if (v) {
++		refcount_inc(&v->refcount);
++		*handle = v->handle;
++		mutex_unlock(&fman_hm_vlan_route_lock);
++		return 0;
++	}
++
++	v = kzalloc(sizeof(*v), GFP_KERNEL);
++	if (!v) {
++		mutex_unlock(&fman_hm_vlan_route_lock);
++		return -ENOMEM;
++	}
++
++	/*
++	 * Op order matches the vendor fill_actions convention (strip before,
++	 * insert after the L2/L3 rebuild): STRIP (if popping) -> RMV_ETHERNET
++	 * + INSRT_GENERIC(L2) + IPV4_FORWARD -> INSERT (if pushing). A
++	 * translate chain is simply both ends present; the L3 rebuild in the
++	 * middle is identical to the single-edit cases. Max 5 of
++	 * FMAN_HM_MAX_OPS(8).
++	 */
++	memset(&spec, 0, sizeof(spec));
++	n = 0;
++	if (do_pop)
++		spec.ops[n++].type = FMAN_HM_OP_VLAN_STRIP;
++
++	fman_hm_vlan_route_l3(&spec, n, dst_mac, src_mac, is_v6);
++	n += 3;
++
++	if (do_push) {
++		op = &spec.ops[n++];
++		op->type = FMAN_HM_OP_VLAN_INSERT;
++		op->vlan_insert.vlan_id = vid;
++		op->vlan_insert.tpid = tpid ? tpid : 0x8100;
++		op->vlan_insert.pcp = pcp & 0x7;
++	}
++	spec.num_ops = n;
++
++	err = fman_hm_node_install(fm, port_id, &spec, &v->handle);
++	if (err) {
++		kfree(v);
++		mutex_unlock(&fman_hm_vlan_route_lock);
++		return err;
++	}
++
++	v->fm = fm;
++	v->egress_tx_fqid = egress_tx_fqid;
++	v->vid = vid;
++	v->tpid = tpid ? tpid : 0x8100;
++	v->pcp = pcp & 0x7;
++	v->do_pop = do_pop;
++	v->do_push = do_push;
++	v->is_v6 = is_v6;
++	v->port_id = port_id;
++	ether_addr_copy(v->src_mac, src_mac);
++	ether_addr_copy(v->dst_mac, dst_mac);
++	refcount_set(&v->refcount, 1);
++	list_add(&v->node, &fman_hm_vlan_route_cache);
++
++	*handle = v->handle;
++	mutex_unlock(&fman_hm_vlan_route_lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(fman_hm_vlan_route_get);
++
++/*
++ * fman_hm_vlan_route_put - drop a reference taken by fman_hm_vlan_route_get().
++ * Destroys the shared HM node and reclaims its MURAM when the last user goes
++ * away.  Idempotent for an unknown handle (returns 0).
++ */
++int fman_hm_vlan_route_put(struct fman *fm, u8 port_id, u32 handle)
++{
++	struct fman_hm_vlan_route_ent *v, *found = NULL;
++	int err = 0;
++
++	if (!fm)
++		return 0;
++
++	mutex_lock(&fman_hm_vlan_route_lock);
++	list_for_each_entry(v, &fman_hm_vlan_route_cache, node) {
++		if (v->fm == fm && v->handle == handle) {
++			found = v;
++			break;
++		}
++	}
++	if (found && refcount_dec_and_test(&found->refcount)) {
++		list_del(&found->node);
++		err = fman_hm_node_destroy(found->fm, found->port_id,
++					   found->handle);
++		kfree(found);
++	}
++	mutex_unlock(&fman_hm_vlan_route_lock);
++	return err;
++}
++EXPORT_SYMBOL_GPL(fman_hm_vlan_route_put);
++
++MODULE_LICENSE("Dual BSD/GPL");
++MODULE_DESCRIPTION("DPAA1 FMan PCD capability detection + HW-offload stubs");
+\ No newline at end of file
+diff --git a/drivers/net/ethernet/freescale/dpaa/dpaa_fman_caps.h b/drivers/net/ethernet/freescale/dpaa/dpaa_fman_caps.h
+new file mode 100644
+index 000000000..0092149d5
+--- /dev/null
++++ b/drivers/net/ethernet/freescale/dpaa/dpaa_fman_caps.h
+@@ -0,0 +1,614 @@
++/* SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0-or-later */
++/*
++ * dpaa_fman_caps.h - FMan PCD capability bits + HW-offload stub API
++ *
++ * The FMan PCD blocks (CC trees, HM nodes, Policer profiles, HC dispatch,
++ * Parser soft sequences) are unlocked by NXP FMan microcode 210+ which
++ * U-Boot loads into MURAM from SPI mtd4 at SoC bring-up.  Public mainline
++ * 6.18 cannot consume these blocks because:
++ *
++ *   1. There is no in-tree probe that reports the loaded ucode version.
++ *   2. There are no exported helpers (fman_cc_*, fman_hm_*, fman_pol_*).
++ *
++ * This header is the M3-3b stub layer for both gaps.  It defines:
++ *
++ *   - FMAN_CAP_* bits matching dpaa1-afxdp-modernization-spec.md sec 3.5
++ *   - dpaa_fman_get_caps() returning a u32 bitmask of available caps
++ *   - fman_cc_tree_install/add_key/remove_key/destroy stubs returning
++ *     -ENOTSUPP unconditionally (productive implementation lands in
++ *     follow-up patches per spec sec 5.4)
++ *
++ * Until the productive ucode-version detection lands (planned: read
++ * FMan ucode header from MURAM at fman_load_firmware time, or a DT
++ * property "fsl,fman-ucode-version"), dpaa_fman_get_caps() returns 0
++ * unless the operator overrides via the dpaa_fman_caps.force= module
++ * parameter for development testing.
++ *
++ * Spec: specs/dpaa1-afxdp-modernization-spec.md v5.0 sec 3.5 + sec 5.4.
++ */
++
++#ifndef __DPAA_FMAN_CAPS_H
++#define __DPAA_FMAN_CAPS_H
++
++#include <linux/types.h>
++#include <linux/bits.h>
++
++struct device;
++struct fman;
++struct fman_cc_static_tree;
++struct fman_cc_key;
++struct net_device;
++
++/* Spec sec 3.5: FMan PCD capability bitmask.  Each bit indicates that
++ * the loaded FMan microcode supports the corresponding PCD primitive.
++ * Add new bits at the end; do not renumber.
++ */
++#define FMAN_CAP_CC_EXACT_MATCH   BIT(0)   /* ucode 210+: CC trees */
++#define FMAN_CAP_HM_NODES         BIT(1)   /* ucode 210+: HM nodes */
++#define FMAN_CAP_POLICER_TRTCM    BIT(2)   /* ucode 210+: srTCM/trTCM */
++#define FMAN_CAP_HC_DISPATCH      BIT(3)   /* ucode 210+: Host Command */
++#define FMAN_CAP_PARSER_SOFTSEQ   BIT(4)   /* ucode 210+: Parser soft seq */
++
++#define FMAN_CAP_ALL (FMAN_CAP_CC_EXACT_MATCH | FMAN_CAP_HM_NODES | \
++		      FMAN_CAP_POLICER_TRTCM | FMAN_CAP_HC_DISPATCH | \
++		      FMAN_CAP_PARSER_SOFTSEQ)
++
++/**
++ * dpaa_fman_get_caps - return the FMan PCD capability bitmask
++ *
++ * Currently returns the value of the dpaa_fman_caps.force module
++ * parameter (default 0 = "no caps", matching mainline ucode 106
++ * behaviour).  Future revisions will probe the loaded ucode at
++ * runtime and populate this from FMan firmware headers / DT.
++ *
++ * Caller (dpaa_eth_probe) stores the result in priv->fman_caps so
++ * that per-netdev fman_*_install() helpers can short-circuit to
++ * -ENOTSUPP on unsupported silicon/ucode combinations without
++ * touching MURAM.
++ *
++ * Spec sec 3.5: capability layer.
++ */
++u32  dpaa_fman_get_caps(void);
++
++/**
++ * dpaa_fman_caps_log - one-shot KERN_INFO log of the cap bitmask
++ *
++ * Called from dpaa_eth_probe() for the first netdev only.  Emits one
++ * line of the form:
++ *
++ *   fsl_dpa: FMan PCD caps = 0x00 (mainline ucode 106 / no PCD offload)
++ *   fsl_dpa: FMan PCD caps = 0x1F (CC HM POL HC PARSER)
++ *
++ * so operators can confirm at boot whether the cap-detection layer
++ * sees any PCD primitives.  Idempotent across multiple probes.
++ */
++void dpaa_fman_caps_log(struct device *dev, u32 caps);
++
++/* ------------------------------------------------------------------ *
++ * M3-3b STUB API  (spec sec 5.4 CC steering)
++ *
++ * All four helpers below are unconditional -ENOTSUPP stubs in this
++ * patch.  Productive implementations replace the bodies in follow-up
++ * patches (0086+ chain).  The API contract is fixed now so consumers
++ * (af_xdp_pool.ko qband-select, future vyos-1x set-system-offload-
++ * classify CLI, ASK2 flowtable bridge) can call them today and
++ * gracefully degrade on ucode-106 silicon.
++ * ------------------------------------------------------------------ */
++
++int  fman_cc_tree_install(struct fman *fm, u8 port_id,
++			  const struct fman_cc_static_tree *spec);
++int  fman_cc_tree_add_key(struct fman *fm, u8 port_id,
++			  const struct fman_cc_key *key, u32 *handle);
++int  fman_cc_tree_remove_key(struct fman *fm, u8 port_id, u32 handle);
++void fman_cc_tree_destroy(struct fman *fm, u8 port_id);
++
++/* Productive CC (Coarse Classification) data structures (spec sec 5.4).
++ *
++ * The FMan PCD Custom Classifier matches a fixed 5-tuple extracted by
++ * the Parser (post-HXS) against a table of keys held in MURAM; each key
++ * that hits steers the frame to a target RX FQ (and thereby a qband /
++ * CPU per spec sec 5.2). These structs describe the key/tree at the API
++ * boundary; the silicon AD-table / group-table encoding (CONT_LOOKUP AD
++ * format per LS1046A RM 8.7.4.1) is built inside the productive
++ * fman_cc_tree_install()/add_key() bodies (follow-up patch).
++ *
++ * Match semantics: a field participates in the match iff the
++ * corresponding *_mask bit(s) are set; mask 0 = wildcard (don't-care).
++ * All multi-byte fields are host-endian at the API; the install body
++ * converts to the FMan big-endian MURAM layout.
++ */
++
++/* L4 protocol selector for fman_cc_key.proto (IANA numbers). 0 = any. */
++#define FMAN_CC_PROTO_ANY	0
++#define FMAN_CC_PROTO_TCP	6
++#define FMAN_CC_PROTO_UDP	17
++
++/* EtherType selector for fman_cc_key.ethertype (host-endian). 0 = any. */
++#define FMAN_CC_ETHERTYPE_ANY	0x0000
++#define FMAN_CC_ETHERTYPE_IPV4	0x0800
++#define FMAN_CC_ETHERTYPE_IPV6	0x86dd
++
++/**
++ * struct fman_cc_key - one exact/masked CC classification key
++ * @ethertype:    L2 EtherType to match (host-endian), 0 = wildcard
++ * @proto:        L4 protocol (FMAN_CC_PROTO_*), 0 = wildcard
++ * @src_ip:       source IPv4 (host-endian); IPv6 uses src_ip6 instead
++ * @dst_ip:       destination IPv4 (host-endian)
++ * @src_ip6:      source IPv6 (network byte order, 16 bytes)
++ * @dst_ip6:      destination IPv6 (network byte order, 16 bytes)
++ * @src_port:     L4 source port (host-endian), 0 = wildcard
++ * @dst_port:     L4 destination port (host-endian), 0 = wildcard
++ * @src_ip_mask:  prefix-style mask for src_ip (host-endian); 0 = any
++ * @dst_ip_mask:  prefix-style mask for dst_ip (host-endian); 0 = any
++ * @target_qband: qband [0 .. xsk_max_qbands-1] to steer matching frames
++ * @target_fqid:  explicit target frame-queue id for matching frames.
++ *                Non-zero = the leaf AD is the REAL RM 8.7.4.3 hardware
++ *                enqueue-AD: a silicon HIT enqueues directly to this FQ
++ *                (per-key FQ steering).  0 = soft fall-through (the frame
++ *                proceeds to the normal RSS scheme dispatch).  When 0 and
++ *                a consumer wants qband steering it must resolve
++ *                target_qband -> FQID itself (the dpaa flavor layer owns
++ *                that map) and set this field.
++ * @hm_handle:    HM node handle to chain after match (0 = no HM); the
++ *                value returned by fman_hm_node_install() per spec sec 5.5.
++ *                Honoured only with a non-zero @target_fqid.
++ * @is_ipv6:      when true, match src_ip6/dst_ip6 instead of src_ip/dst_ip
++ *
++ * A field is matched iff it (or its mask) is non-zero. The productive
++ * add_key() body rejects a key whose target_qband >= priv->xsk_max_qbands
++ * with -ERANGE and one whose hm_handle is non-zero on a build without
++ * FMAN_CAP_HM_NODES with -ENOTSUPP.
++ */
++struct fman_cc_key {
++	u16 ethertype;
++	u8  proto;
++	u8  is_ipv6;
++	u32 src_ip;
++	u32 dst_ip;
++	u32 src_ip_mask;
++	u32 dst_ip_mask;
++	u8  src_ip6[16];
++	u8  dst_ip6[16];
++	u16 src_port;
++	u16 dst_port;
++	u16 target_qband;
++	u32 target_fqid;
++	u32 hm_handle;
++};
++
++/**
++ * struct fman_cc_static_tree - a port's complete static CC table
++ * @num_keys: number of valid entries in @keys
++ * @miss_qband: qband for frames matching no key (the tree's miss action);
++ *              default 0 maps to the existing RSS-hash default path
++ * @miss_fqid: explicit FQID for frames matching no key; non-zero = the
++ *             miss slot carries a hardware enqueue-AD (steers ALL
++ *             non-matching traffic - use deliberately), 0 = miss traffic
++ *             stays on the existing RSS-hash path (the default)
++ * @keys: the key array, evaluated in order; first match wins
++ *
++ * Passed to fman_cc_tree_install() for the static (default/vpp) lifecycle.
++ * The dynamic (ask) lifecycle builds the same key one-at-a-time via
++ * fman_cc_tree_add_key(). FMAN_CC_MAX_STATIC_KEYS bounds the static tree
++ * at the ~10 KiB MURAM budget from spec sec 3.5 (64 keys x ~150 B; raised
++ * from 32 2026-08-31, T-M6-8 VLAN throughput investigation).
++ */
++#define FMAN_CC_MAX_STATIC_KEYS	64
++
++struct fman_cc_static_tree {
++	u16 num_keys;
++	u16 miss_qband;
++	u32 miss_fqid;
++	/* R4c: non-zero FE_ENTER MURAM AD offset for CC-miss -> ehash. */
++	u32 miss_fe_off;
++	struct fman_cc_key keys[FMAN_CC_MAX_STATIC_KEYS];
++};
++
++/* ------------------------------------------------------------------ *
++ * M3-3c STUB API  (spec sec 5.5 Header Manipulation)
++ *
++ * Header Manipulation (HM) nodes program the FMan PCD HM block to
++ * mutate L2/L3 headers (VLAN push/pop, MAC rewrite, IPv4/IPv6 NAT,
++ * TTL decrement, DSCP rewrite) entirely in silicon after CC matching
++ * and before QMan enqueue. Per spec sec 5.4 chain ordering:
++ *
++ *   Parser \u2192 CC \u2192 HM \u2192 QMan
++ *
++ * Gated on FMAN_CAP_HM_NODES which lights up automatically on ucode
++ * 210+ silicon (verified on LS1046A board 2026-05-28 — "Microcode
++ * version 210.10.1 for LS1043 r1.0" advertises HM_NODES per the
++ * dpaa_fman_caps_from_id() string parser).
++ *
++ * All three helpers below are unconditional -ENOTSUPP stubs in this
++ * patch; the productive implementation lands in a follow-up patch
++ * per spec sec 5.5. The API contract is fixed now so consumers
++ * (af_xdp_pool egress rewrite, ASK2 flowtable bridge, vyos-1x NAT
++ * offload CLI) can wire calls today and gracefully degrade on
++ * ucode-106 silicon.
++ * ------------------------------------------------------------------ */
++
++/* Productive HM (Header Manipulation) spec (spec sec 5.5).
++ *
++ * An HM node is an ordered list of header-mutation operations the FMan
++ * PCD HM block applies in silicon after a CC match and before QMan
++ * enqueue (Parser -> CC -> HM -> QMan). Each op is one TLV entry; the
++ * productive fman_hm_node_install() body walks @ops[0 .. num_ops-1] and
++ * emits the matching HMCT (Header Manipulation Command Table) records
++ * into MURAM, finalising one HMTD (Header Manipulation Table Descriptor)
++ * whose offset becomes the returned @handle (the value a CC action's
++ * HM-pointer field carries per spec sec 5.4).
++ */
++
++/**
++ * enum fman_hm_op_type - one header-manipulation operation kind
++ * @FMAN_HM_OP_VLAN_STRIP:  pop the outermost VLAN tag (ingress)
++ * @FMAN_HM_OP_VLAN_INSERT: push a VLAN tag (uses .vlan_insert)
++ * @FMAN_HM_OP_MPLS_PUSH:   push an MPLS label (uses .mpls_push)
++ * @FMAN_HM_OP_MPLS_POP:    pop the outermost MPLS label
++ *
++ * Per spec sec 5.5 op list: VLAN_STRIP, VLAN_INSERT(vlan_id, tpid),
++ * MPLS_PUSH(label, tc, s, ttl), MPLS_POP. Add new ops at the end; do not
++ * renumber (the value is encoded into the HMCT opcode by the install
++ * body).
++ */
++enum fman_hm_op_type {
++	FMAN_HM_OP_VLAN_STRIP	= 0,
++	FMAN_HM_OP_VLAN_INSERT	= 1,
++	FMAN_HM_OP_MPLS_PUSH	= 2,
++	FMAN_HM_OP_MPLS_POP	= 3,
++	/* L3-forward op-set extension (board patch 0119). */
++	FMAN_HM_OP_RMV_ETHERNET	= 4,
++	FMAN_HM_OP_INSRT_GENERIC = 5,
++	FMAN_HM_OP_IPV4_FORWARD	= 6,
++	/* IPv6 L3-forward counterpart (board patch 0201). */
++	FMAN_HM_OP_IPV6_FORWARD	= 7,
++};
++
++/* Parameters for FMAN_HM_OP_VLAN_INSERT. */
++struct fman_hm_vlan_insert {
++	u16 vlan_id;/* 12-bit VID in the low bits (host-endian) */
++	u16 tpid;/* 0x8100 C-VLAN or 0x88a8 S-VLAN (host-endian) */
++	u8  pcp;/* 3-bit priority code point */
++};
++
++/* Parameters for FMAN_HM_OP_MPLS_PUSH. */
++struct fman_hm_mpls_push {
++	u32 label;/* 20-bit MPLS label (host-endian) */
++	u8  tc;/* 3-bit traffic class */
++	u8  s;/* bottom-of-stack bit */
++	u8  ttl;/* MPLS TTL */
++};
++
++/* Parameters for FMAN_HM_OP_INSRT_GENERIC: @size header bytes inserted at
++ * frame offset 0 (a new outer L2 header).  @size in 1..32.
++ */
++#define FMAN_HM_INSRT_GENERIC_MAX	32
++struct fman_hm_insrt_generic {
++	u8 size;/* header bytes to insert (1..32) */
++	u8 hdr[FMAN_HM_INSRT_GENERIC_MAX];/* the header image */
++};
++
++/* Parameters for FMAN_HM_OP_IPV4_FORWARD: routed-frame IPv4 edits. */
++struct fman_hm_ipv4_forward {
++	u8 dec_ttl;/* nonzero: decrement the IPv4 TTL */
++	u8 l4_csum;/* nonzero: recompute L3+L4 checksums in silicon */
++};
++
++/*
++ * Parameters for FMAN_HM_OP_IPV6_FORWARD: routed-frame IPv6 edits (board
++ * patch 0201). IPv6 has no header checksum and hop-limit is not part of
++ * the L4 pseudo-header, so unlike IPV4_FORWARD there is no l4_csum flag --
++ * decrementing the hop limit needs no checksum recompute at all (NXP SDK
++ * fm_manip.c BuildHmct, HMCD_OPCODE_IPV6_UPDATE branch).
++ */
++struct fman_hm_ipv6_forward {
++	u8 dec_hl;/* nonzero: decrement the IPv6 Hop Limit */
++};
++
++/**
++ * struct fman_hm_op - one entry in an HM node's op list
++ * @type:        which mutation (enum fman_hm_op_type)
++ * @vlan_insert: parameters when @type == FMAN_HM_OP_VLAN_INSERT
++ * @mpls_push:   parameters when @type == FMAN_HM_OP_MPLS_PUSH
++ *
++ * STRIP / POP ops carry no parameters. The union keeps the per-op
++ * footprint small while remaining extensible.
++ */
++struct fman_hm_op {
++	enum fman_hm_op_type type;
++	union {
++		struct fman_hm_vlan_insert vlan_insert;
++		struct fman_hm_mpls_push   mpls_push;
++		struct fman_hm_insrt_generic insrt_generic;
++		struct fman_hm_ipv4_forward  ipv4_forward;
++		struct fman_hm_ipv6_forward  ipv6_forward;
++	};
++};
++
++/**
++ * struct fman_hm_spec - an ordered HM operation list for one node
++ * @num_ops: number of valid entries in @ops
++ * @ops: the operations, applied in array order
++ *
++ * FMAN_HM_MAX_OPS bounds a single node at the ~1 KiB MURAM HM budget
++ * from spec sec 3.5. The productive install body rejects num_ops == 0
++ * or > FMAN_HM_MAX_OPS with -EINVAL.
++ */
++#define FMAN_HM_MAX_OPS	8
++
++struct fman_hm_spec {
++	u8 num_ops;
++	struct fman_hm_op ops[FMAN_HM_MAX_OPS];
++};
++
++/**
++ * fman_hm_node_install - allocate and program a HM node for @port_id
++ *
++ * On success the returned @handle is opaque and must be passed back to
++ * fman_hm_node_destroy() for cleanup. The handle is also the value a
++ * matching CC action's HM-pointer field must carry per spec sec 5.4
++ * chain encoding (Parser \u2192 CC \u2192 HM \u2192 QMan).
++ *
++ * Returns 0 on success and writes @handle; -ENOTSUPP on stub build /
++ * unsupported silicon (will bump priv->hw_offload_unavailable on the
++ * caller side, mirroring the CC steering convention).
++ *
++ * Spec sec 5.5: HM API.
++ */
++int  fman_hm_node_install(struct fman *fm, u8 port_id,
++			  const struct fman_hm_spec *spec, u32 *handle);
++
++/**
++ * fman_hm_node_destroy - release a HM node previously installed
++ *
++ * Idempotent — destroying an already-released or never-installed handle
++ * is a no-op and returns 0. Detaches the node from any CC actions that
++ * still reference it (their AD records are rewritten to bypass HM).
++ *
++ * Spec sec 5.5: HM API.
++ */
++int  fman_hm_node_destroy(struct fman *fm, u8 port_id, u32 handle);
++
++/**
++ * fman_hm_caps_supported - returns true when ucode advertises HM
++ *
++ * Cheap wrapper around (dpaa_fman_get_caps() & FMAN_CAP_HM_NODES).
++ * Provided so consumers can early-skip building HM specs they can't
++ * install anyway.
++ */
++bool fman_hm_caps_supported(void);
++
++/**
++ * fman_hm_nexthop_get - shared HM node for an L3 next-hop adjacency
++ *
++ * Resolves (installing on first use) the dedup'd header-manip node that
++ * rewrites L2 for the (egress_tx_fqid, src_mac, dst_mac) adjacency and
++ * decrements the IPv4 TTL, then bumps its refcount.  On success @handle
++ * receives the HMTD MURAM offset for a CC FORWARD_FQ_WITH_MANIP action.
++ * Many flows toward one next hop share a single node, so MURAM use scales
++ * O(next-hops) not O(flows) (spec sec 13.4).  Sleepable; process context.
++ *
++ * Returns 0 and writes @handle; -ENOTSUPP when ucode lacks HM caps.
++ */
++int  fman_hm_nexthop_get(struct fman *fm, u8 port_id, u32 egress_tx_fqid,
++			 const u8 *src_mac, const u8 *dst_mac, u32 *handle);
++
++/**
++ * fman_hm_nexthop_put - release a next-hop reference from fman_hm_nexthop_get()
++ *
++ * Drops one reference; when the last user of the adjacency goes away the
++ * shared HM node is destroyed and its MURAM reclaimed.  @handle is the
++ * value a prior _get() returned.  Idempotent for an unknown handle.
++ */
++int  fman_hm_nexthop_put(struct fman *fm, u8 port_id, u32 handle);
++
++/**
++ * fman_hm_vlan_get - shared VLAN header-manip node for a tag-edit adjacency
++ *                    (T-M6-8 R2; plans/ASK2-VLAN-REARCH.md)
++ * @is_push:        true = INSERT; false = STRIP
++ * @egress_tx_fqid: egress TX FQ (dedup key)
++ * @handle:         HMTD MURAM offset for a CC leaf hm_handle
++ */
++int  fman_hm_vlan_get(struct fman *fm, u8 port_id, bool is_push,
++		      u16 vid, u16 tpid, u8 pcp, u32 egress_tx_fqid,
++		      u32 *handle);
++
++/** fman_hm_vlan_put - release a VLAN reference from fman_hm_vlan_get() */
++int  fman_hm_vlan_put(struct fman *fm, u8 port_id, u32 handle);
++
++/**
++ * fman_hm_vlan_route_get - combined VLAN-edit + L3 next-hop HM node for a
++ *                          ROUTED-VLAN adjacency (T-M6-8 R4a; translate R4d)
++ * @do_pop:          strip the ingress tag before the L2/L3 rebuild
++ * @do_push:         insert (@vid/@tpid/@pcp) after the L2/L3 rebuild
++ * @is_v6:           the routed frame's L3 family (board patch 0201) --
++ *                   selects IPV4_FORWARD(dec_ttl,l4_csum) vs
++ *                   IPV6_FORWARD(dec_hl) for the L3 rebuild step, and the
++ *                   rebuilt L2 header's EtherType (0x0800 vs 0x86dd). Part
++ *                   of the dedup key: a v4 and v6 flow sharing every other
++ *                   parameter must NEVER share a cached HMTD.
++ * @vid/@tpid/@pcp:  pushed tag params (@do_push only)
++ * @src_mac:         egress-port source MAC for the rebuilt L2 header
++ * @dst_mac:         next-hop destination MAC for the rebuilt L2 header
++ * @egress_tx_fqid:  egress TX FQ (dedup key)
++ * @handle:          on success, HMTD MURAM offset for a CC leaf hm_handle
++ *
++ * @do_pop and @do_push are independent -- POP-only, PUSH-only, or BOTH (a
++ * same-port VID-to-VID TRANSLATE, e.g. two 802.1Q vifs on one physical port
++ * routing to each other) are all valid; at least one must be set. Builds one
++ * HMTD that does the tag edit(s) AND {RMV_ETHERNET, INSRT_GENERIC(L2),
++ * IPV4_FORWARD(dec_ttl,l4_csum) or IPV6_FORWARD(dec_hl)} - everything a
++ * routed-VLAN frame needs. Use fman_hm_vlan_get() (VLAN-only) for a bridged
++ * VLAN flow instead. Refcounted; sleepable; process context.
++ */
++int  fman_hm_vlan_route_get(struct fman *fm, u8 port_id,
++			    bool do_pop, bool do_push, bool is_v6,
++			    u16 vid, u16 tpid, u8 pcp,
++			    const u8 *src_mac, const u8 *dst_mac,
++			    u32 egress_tx_fqid, u32 *handle);
++
++/** fman_hm_vlan_route_put - release a ref from fman_hm_vlan_route_get() */
++int  fman_hm_vlan_route_put(struct fman *fm, u8 port_id, u32 handle);
++
++/* ------------------------------------------------------------------ *
++ * OOT CC-target resolvers (board patch 0121)
++ *
++ * Helpers an out-of-tree PCD consumer (ask.ko) uses to turn a kernel
++ * net_device into the DPAA1 hardware identifiers a static CC tree needs:
++ * the ingress RX fman_port (-> fman_port_get_id() -> port_id key) and an
++ * egress TX frame-queue id (-> fman_cc_key.target_fqid).  Both validate
++ * that the device is DPAA-owned before dereferencing private state.
++ * ------------------------------------------------------------------ */
++struct net_device;
++struct fman_port;
++
++/**
++ * dpaa_get_rx_fman_port - ingress RX fman_port backing a DPAA netdev
++ * @dev: a DPAA-owned net_device
++ *
++ * Returns the RX-side struct fman_port, or NULL when @dev is not a DPAA
++ * interface or has no bound MAC.  Feed the result to fman_port_get_id()
++ * to obtain the BMI hard port id used as the fman_cc_tree_* port key.
++ */
++struct fman_port *dpaa_get_rx_fman_port(struct net_device *dev);
++
++/**
++ * dpaa_get_tx_fqid - egress TX frame-queue id for a DPAA netdev
++ * @dev:   a DPAA-owned net_device (the flow's sink/egress interface)
++ * @queue: egress queue index (< dpaa_max_num_txqs())
++ * @fqid:  out; receives the QMan FQID on success
++ *
++ * Returns 0 and writes @fqid, or -EINVAL/-ENODEV/-ERANGE/-ENOENT.  The
++ * FQID is the target_fqid a CC FORWARD_FQ[_WITH_MANIP] action enqueues to.
++ */
++int dpaa_get_tx_fqid(struct net_device *dev, u32 queue, u32 *fqid);
++
++/* ------------------------------------------------------------------ *
++ * M3-3d STUB API  (spec sec 5.6 Policer)
++ *
++ * Policer profiles program the FMan PCD Policer block to do per-qband
++ * or per-flow ingress rate-limit using srTCM (single-rate three-colour
++ * marker, RFC 2697) or trTCM (two-rate three-colour marker, RFC 2698)
++ * colour-aware marking entirely in silicon. Yellow/red drop decisions
++ * are made in FMan; surviving FDs carry colour state in their status
++ * field for downstream PCD steering.
++ *
++ * Hardware budget: 256 profile slots total per FMan, with a soft
++ * per-netdev budget of 8 (4 per-qband + 4 per-flow) to leave headroom
++ * for ASK2 flowtable bridge and vyos-1x firewall policer offload.
++ *
++ * Gated on FMAN_CAP_POLICER_TRTCM which lights up automatically on
++ * ucode 210+ silicon (verified on LS1046A board 2026-05-28 -- the
++ * standard 210.10.1 QEF blob advertises POLICER_TRTCM per the
++ * dpaa_fman_caps_from_id() string parser).
++ *
++ * All three helpers below are unconditional stubs in this patch
++ * (-ENOTSUPP on install, no-op destroy); the productive implementation
++ * lands in a follow-up patch per spec sec 5.6. The API contract is
++ * fixed now so consumers (vyos-1x firewall limit offload CLI, VPP
++ * per-qband rate-limit, ASK2 nft limit offload backend) can wire calls
++ * today and gracefully degrade on ucode-106 silicon.
++ * ------------------------------------------------------------------ */
++
++/* Productive Policer profile (spec sec 5.6).
++ *
++ * One profile programs the FMan PCD Policer block to meter a flow (or a
++ * whole qband) with a three-colour marker and drop/recolour out-of-profile
++ * traffic in silicon, before QMan enqueue. The marker runs in the
++ * Parser -> CC -> Policer -> HM -> QMan chain (spec sec 5.4): a CC action
++ * whose policer-pointer field carries this profile's slot id arms the
++ * meter for every frame the key matched.
++ *
++ * @mode selects single-rate three-colour (srTCM, RFC 2697 -- CIR + CBS +
++ * EBS, @pir_bps/@pbs_bytes ignored) or two-rate three-colour (trTCM,
++ * RFC 2698 -- CIR + CBS + PIR + PBS). @color_mode selects colour-blind
++ * (ignore any pre-colour the frame already carries) or colour-aware
++ * (honour the incoming colour as the marker's starting point).
++ *
++ * Rates are bits-per-second and bursts are bytes at the API; the
++ * productive install body converts to the FMan exponent/mantissa
++ * rate-field encoding (LS1046A RM 8.7.6: rate exp<<29 | mant<<13,
++ * burst quantised to 256-byte units) and writes the 16-byte MURAM
++ * profile record. The four fman_policer_* entry points stay -ENOTSUPP
++ * stubs until that encoder lands (follow-up patch).
++ */
++
++/* Metering algorithm for fman_policer_profile.mode. */
++enum fman_policer_mode {
++	FMAN_POLICER_MODE_SRTCM	= 0,/* RFC 2697: CIR + CBS + EBS */
++	FMAN_POLICER_MODE_TRTCM	= 1,/* RFC 2698: CIR + CBS + PIR + PBS */
++};
++
++/* Colour-awareness for fman_policer_profile.color_mode. */
++enum fman_policer_color_mode {
++	FMAN_POLICER_COLOR_BLIND	= 0,/* ignore any pre-existing frame colour */
++	FMAN_POLICER_COLOR_AWARE	= 1,/* honour the incoming frame colour */
++};
++
++/**
++ * struct fman_policer_profile - one srTCM/trTCM metering profile
++ * @mode:       srTCM or trTCM (enum fman_policer_mode)
++ * @color_mode: colour-blind or colour-aware (enum fman_policer_color_mode)
++ * @cir_bps:    committed information rate, bits/sec (both modes)
++ * @cbs_bytes:  committed burst size, bytes (both modes)
++ * @pir_bps:    peak information rate, bits/sec (trTCM only; 0 for srTCM)
++ * @pbs_bytes:  peak/excess burst size, bytes (trTCM PBS / srTCM EBS)
++ *
++ * The productive install body rejects @cir_bps == 0 with -EINVAL, a
++ * trTCM profile whose @pir_bps < @cir_bps with -ERANGE, and a rate that
++ * overflows the FMan exponent/mantissa field by saturating at the
++ * silicon ceiling (RM 8.7.6).
++ */
++struct fman_policer_profile {
++	enum fman_policer_mode       mode;
++	enum fman_policer_color_mode color_mode;
++	u64 cir_bps;
++	u32 cbs_bytes;
++	u64 pir_bps;
++	u32 pbs_bytes;
++};
++
++/**
++ * fman_policer_install - allocate slot @profile_id and program profile
++ *
++ * Programs a single policer profile in slot @profile_id on FMan @fm
++ * for port @port_id. The caller is responsible for slot bookkeeping
++ * (selecting a free profile_id within the per-netdev budget of 8);
++ * the productive implementation will reject double-install on the
++ * same slot.
++ *
++ * After install, a matching CC action's policer-pointer field must
++ * carry @profile_id per spec sec 5.4 chain encoding
++ * (Parser -> CC -> Policer -> HM -> QMan).
++ *
++ * Returns 0 on success; -ENOTSUPP on stub build / unsupported silicon
++ * (will bump priv->hw_offload_unavailable on the caller side,
++ * mirroring the CC steering convention); -EINVAL if @prof is NULL.
++ *
++ * Spec sec 5.6: Policer API.
++ */
++int  fman_policer_install(struct fman *fm, u8 port_id, u8 profile_id,
++  const struct fman_policer_profile *prof);
++
++/**
++ * fman_policer_destroy - release policer slot @profile_id
++ *
++ * Idempotent -- destroying an unused or never-installed slot is a
++ * no-op. Detaches the profile from any CC actions that still
++ * reference it (their AD records are rewritten to bypass the
++ * policer).
++ *
++ * Spec sec 5.6: Policer API.
++ */
++void fman_policer_destroy(struct fman *fm, u8 port_id, u8 profile_id);
++
++/**
++ * fman_policer_caps_supported - returns true when ucode advertises Policer
++ *
++ * Cheap wrapper around (dpaa_fman_get_caps() & FMAN_CAP_POLICER_TRTCM).
++ * Provided so consumers can early-skip building policer profiles they
++ * can't install anyway.
++ */
++bool fman_policer_caps_supported(void);
++
++#endif /* __DPAA_FMAN_CAPS_H */
+\ No newline at end of file
+diff --git a/include/linux/fsl/dpaa_flow_offload.h b/include/linux/fsl/dpaa_flow_offload.h
+new file mode 100644
+index 000000000..271d7866e
+--- /dev/null
++++ b/include/linux/fsl/dpaa_flow_offload.h
+@@ -0,0 +1,209 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * NXP DPAA1 (fsl_dpa) flow-offload registration API.
++ *
++ * The dpaa Ethernet driver does not itself implement tc-flower /
++ * nf_flow_table HW offload. Instead it exposes a single registration
++ * slot that an external offload backend can occupy at runtime.
++ *
++ * On NXP LS1046A, the backend is the ASK2 module (ask.ko) which
++ * drives the FMan 210-series microcode running on an offline parser.
++ * See specs/ask2-rewrite-spec.md for the broader design.
++ *
++ * The split exists so the dpaa driver itself does not depend on
++ * ask.ko (which would create a circular module dependency: ask.ko
++ * already depends on FSL_DPAA via Kconfig).
++ *
++ * Single-slot, single-consumer:
++ *   - dpaa_register_flow_offload_handler() returns -EBUSY if a handler
++ *     is already registered.
++ *   - dpaa_unregister_flow_offload_handler() must pass the same ops
++ *     pointer that was registered, or -EINVAL is returned.
++ *
++ * Copyright 2026 Mono Networks / VyOS LS1046A maintainers.
++ */
++
++#ifndef _LINUX_FSL_DPAA_FLOW_OFFLOAD_H
++#define _LINUX_FSL_DPAA_FLOW_OFFLOAD_H
++
++#include <linux/types.h>
++#include <linux/jhash.h>
++#include <linux/string.h>
++#include <linux/byteorder/generic.h>
++
++/* G10 Phase 5b: deterministic 5-tuple hash shared verbatim by SW
++ * (dpaa_ceetm_select_queue) and HW (ask_hw_flow_key_hash) so unmarked flows
++ * land on the exact same WBFS CQ across SW->HW offload handoff. */
++static inline u32 dpaa_ceetm_flow_hash_5tuple(u8 ip_ver, u8 l4_proto,
++					      const void *saddr,
++					      const void *daddr,
++					      __be16 sport, __be16 dport)
++{
++	u32 words[10] = { 0 };
++	size_t alen = (ip_ver == 6) ? 16 : 4;
++
++	if (saddr)
++		memcpy(&words[0], saddr, alen);
++	if (daddr)
++		memcpy(&words[4], daddr, alen);
++	words[8] = ((u32)ntohs(sport) << 16) | ntohs(dport);
++	words[9] = ((u32)ip_ver << 8) | l4_proto;
++	return jhash2(words, ARRAY_SIZE(words), 0x9e3779b9U);
++}
++
++struct module;
++struct net_device;
++struct flow_block_offload;
++struct rtnl_link_stats64;
++
++/**
++ * enum dpaa_egress_event - CEETM egress mode/class lifecycle notifications
++ * @DPAA_EGRESS_CEETM_PRE_CHANGE: issued under RTNL before enabling/disabling
++ *	CEETM on @dev or deleting a CEETM leaf class. The backend must fence
++ *	new admission and withdraw every HW record egressing @dev (or targeting
++ *	@fqid when non-zero); returning a negative errno aborts CEETM create
++ *	or quarantines the departing channel/LFQ on teardown.
++ * @DPAA_EGRESS_CEETM_POST_CHANGE: issued under RTNL after the CEETM change
++ *	completes (or aborts) so the backend can refresh @fqid and resume
++ *	admission.
++ */
++enum dpaa_egress_event {
++	DPAA_EGRESS_CEETM_PRE_CHANGE = 1,
++	DPAA_EGRESS_CEETM_POST_CHANGE = 2,
++};
++
++/**
++ * struct dpaa_flow_offload_ops - external flow-offload backend hooks
++ * @owner:	module owning this ops struct (set with THIS_MODULE).
++ * @setup_tc_block: invoked from dpaa_setup_tc() for TC_SETUP_BLOCK.
++ * 			Must perform the standard FLOW_BLOCK_BIND /
++ * 			FLOW_BLOCK_UNBIND dance against fbo. Returns 0 on
++ * 			success or a negative errno; -EOPNOTSUPP is treated
++ * 			by the upper layer as 'try software fallback'.
++ * @offload_stats: invoked from dpaa_get_stats64() after the software
++ * 			per-CPU counters have been summed, so the backend
++ * 			can fold in hardware-offloaded packets/bytes that
++ * 			bypassed the kernel datapath (ASK2). The counters
++ * 			must be DISJOINT from the software path to avoid
++ * 			double counting; the backend adds into *hw, it does
++ * 			not overwrite. Runs under rcu_read_lock() from a
++ * 			non-sleeping context, so it must not sleep.
++ * @egress_change: optional sleepable callback invoked under RTNL +
++ * 			srcu_read_lock(&dpaa_fo_srcu) around CEETM mode or
++ * 			leaf-class transitions on @dev (G10).
++ */
++struct dpaa_flow_offload_ops {
++	struct module *owner;
++	int (*setup_tc_block)(struct net_device *dev,
++			      struct flow_block_offload *fbo);
++	void (*offload_stats)(struct net_device *dev,
++			      struct rtnl_link_stats64 *hw);
++	int (*egress_change)(struct net_device *dev,
++			     enum dpaa_egress_event ev, u32 fqid);
++};
++
++#if IS_ENABLED(CONFIG_FSL_DPAA)
++int dpaa_register_flow_offload_handler(const struct dpaa_flow_offload_ops *ops);
++int dpaa_unregister_flow_offload_handler(const struct dpaa_flow_offload_ops *ops);
++/* F-199 (T-M7-2 S4): allocate a no-confirm TX FQ for the offload terminal. */
++int dpaa_alloc_offload_tx_fq(struct net_device *dev, u32 *fqid);
++/* F-316: same, with an optional intra-WQ DRR credit (0..0x7fff). */
++int dpaa_alloc_offload_tx_fq_ics(struct net_device *dev, u16 ics_cred,
++				 u32 *fqid);
++#else
++static inline int dpaa_alloc_offload_tx_fq_ics(struct net_device *dev,
++					       u16 ics_cred, u32 *fqid)
++{
++	return -ENODEV;
++}
++static inline int dpaa_alloc_offload_tx_fq(struct net_device *dev, u32 *fqid)
++{
++	return -ENODEV;
++}
++static inline int
++dpaa_register_flow_offload_handler(const struct dpaa_flow_offload_ops *ops)
++{
++	return -ENODEV;
++}
++static inline int
++dpaa_unregister_flow_offload_handler(const struct dpaa_flow_offload_ops *ops)
++{
++	return -ENODEV;
++}
++#endif
++
++/* F-348: fold silicon-offloaded counters into logical upper netdevs */
++#if IS_BUILTIN(CONFIG_FSL_DPAA_ETH)
++void dpaa_accumulate_offload_stats(struct net_device *net_dev,
++				   struct rtnl_link_stats64 *s);
++#else
++static inline void dpaa_accumulate_offload_stats(struct net_device *net_dev,
++						 struct rtnl_link_stats64 *s)
++{
++}
++#endif
++
++#if IS_ENABLED(CONFIG_DPAA_HW_CEETM)
++int dpaa_ceetm_offload_egress_fqid(struct net_device *dev, u32 classid,
++				   u32 *fqid);
++int dpaa_ceetm_offload_egress_fqid_hashed(struct net_device *dev, u32 classid,
++					  u32 flow_hash, u32 *fqid);
++bool dpaa_ceetm_is_active(struct net_device *dev);
++bool dpaa_ceetm_fqid_is_live(struct net_device *dev, u32 fqid);
++bool dpaa_ceetm_dscp_map_active(struct net_device *dev);
++bool dpaa_ceetm_dscp_cookie_offloaded(struct net_device *dev,
++				      unsigned long cookie);
++bool dpaa_ceetm_classid_is_live(struct net_device *dev, u32 classid);
++bool dpaa_ceetm_red_qdisc_offloaded(struct net_device *dev, u32 handle);
++bool dpaa_ceetm_red_soft_pending(struct net_device *dev);
++#else
++static inline int dpaa_ceetm_offload_egress_fqid(struct net_device *dev,
++						 u32 classid, u32 *fqid)
++{
++	if (fqid)
++		*fqid = 0;
++	return 0;
++}
++static inline int dpaa_ceetm_offload_egress_fqid_hashed(struct net_device *dev,
++							u32 classid,
++							u32 flow_hash,
++							u32 *fqid)
++{
++	if (fqid)
++		*fqid = 0;
++	return 0;
++}
++static inline bool dpaa_ceetm_is_active(struct net_device *dev)
++{
++	return false;
++}
++static inline bool dpaa_ceetm_fqid_is_live(struct net_device *dev, u32 fqid)
++{
++	return false;
++}
++static inline bool dpaa_ceetm_dscp_map_active(struct net_device *dev)
++{
++	return false;
++}
++static inline bool dpaa_ceetm_dscp_cookie_offloaded(struct net_device *dev,
++						    unsigned long cookie)
++{
++	return false;
++}
++static inline bool dpaa_ceetm_classid_is_live(struct net_device *dev,
++					      u32 classid)
++{
++	return false;
++}
++static inline bool dpaa_ceetm_red_qdisc_offloaded(struct net_device *dev,
++						  u32 handle)
++{
++	return false;
++}
++static inline bool dpaa_ceetm_red_soft_pending(struct net_device *dev)
++{
++	return false;
++}
++#endif
++
++#endif /* _LINUX_FSL_DPAA_FLOW_OFFLOAD_H */

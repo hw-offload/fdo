@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/hw-offload/fdo/uapi/fdo_cap_schema_v1.json",
+  "title": "Frontier T-FR-P2 Dataplane Capability & Dual-Microcode Status Schema (v1)",
+  "type": "object",
+  "required": ["schema_version", "board_id", "backend", "ports"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "board_id": { "type": "string", "minLength": 1 },
+    "backend": {
+      "type": "object",
+      "required": ["id", "driver", "version", "firmware", "state"],
+      "properties": {
+        "id": { "type": "string" },
+        "driver": { "type": "string" },
+        "version": { "type": "string" },
+        "firmware": { "type": "string" },
+        "ucode_tier": {
+          "type": "string",
+          "enum": ["autonomous-210", "assisted-106", "unknown"]
+        },
+        "ucode_source": {
+          "type": "string",
+          "enum": ["dt", "override", "none"]
+        },
+        "state": {
+          "type": "string",
+          "enum": ["active", "idle", "degraded", "unsupported", "blocked"]
+        },
+        "degraded_reason": { "type": "string" },
+        "flows": {
+          "type": "object",
+          "properties": {
+            "active": { "type": "integer", "minimum": 0 },
+            "max": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "fallback_reasons": {
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "ports": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["ifname", "driver", "owner", "state", "families", "features"],
+        "properties": {
+          "ifname": { "type": "string" },
+          "driver": { "type": "string" },
+          "owner": { "type": "string" },
+          "state": {
+            "type": "string",
+            "enum": ["active", "idle", "degraded", "unsupported", "blocked"]
+          },
+          "max_offload_mtu": { "type": "integer", "minimum": 68 },
+          "families": {
+            "type": "array",
+            "items": { "type": "string", "enum": ["ipv4", "ipv6"] }
+          },
+          "features": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "enum": ["active", "idle", "degraded", "unsupported", "blocked"]
+            }
+          },
+          "counters": {
+            "type": "object",
+            "additionalProperties": { "type": "integer", "minimum": 0 }
+          },
+          "fallback_reasons": {
+            "type": "object",
+            "additionalProperties": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    }
+  }
+}

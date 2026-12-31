@@ -1,0 +1,37 @@
+name: FDO CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  core-and-tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libmnl-dev python3 dpkg-dev
+      - name: Run freestanding C99 gate, golden unit tests, and fdo-ctl build
+        run: make check
+      - name: Run dual-microcode emulator FFI bridge (CI-safe mode)
+        run: make test-emulator
+      - name: Verify shell syntax of fdo-check
+        run: bash -n tools/fdo-check/fdo-check
+      - name: Verify Debian fdo-tools packaging
+        run: |
+          ./packaging/debian/build-fdo-tools-deb.sh 1.0.0 "$(dpkg --print-architecture)" build/deb
+          dpkg-deb -c build/deb/fdo-tools_1.0.0_*.deb
+      - name: Enforce clean-room, freestanding, and hygiene gates
+        run: |
+          if [ -n "$(find . -not -path './.git/*' -not -path './.jj/*' -name '*.bin')" ]; then
+            echo "ERROR: binary firmware blobs are forbidden" >&2; exit 1
+          fi
+          if grep -rnE '#include\s*<(linux/|sys/|stdio\.h|stdlib\.h|string\.h|errno\.h)' core/; then
+            echo "ERROR: forbidden OS/libc include in core/" >&2; exit 1
+          fi
+          if grep -rnE '/home/vyos|/tmp/kilo|/mnt/builds/' --exclude-dir=.git --exclude-dir=.jj --exclude-dir=build --exclude='*.patch' --exclude='ci.yml' .; then
+            echo "ERROR: local host path found" >&2; exit 1
+          fi

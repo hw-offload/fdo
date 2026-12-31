@@ -1,0 +1,10 @@
+# Extraction baseline from hw-offload/vyos-ls1046a-build
+# Track new silicon fixes with:
+#   git -C <vyos-ls1046a-build-dir> log <ROLLING_SHA>..origin/rolling -- \
+#     kernel/fdo/ kernel/common/files/drivers/net/ethernet/freescale/fman/ bin/kernel-fixups/
+SOURCE_REPO="https://github.com/hw-offload/vyos-ls1046a-build.git"
+ROLLING_SHA="ee960c5eb686c45f9c3b4aa73a8d07d5075811c3"
+TRIXIE_SHA="791293f945c232a1134d8a8e50b90ce9bdbeb729"
+ASSEMBLED_KERNEL_VERSION="6.18.68"
+ASSEMBLED_KERNEL_BASE_SHA="be0b1ae66581c6d04bc9ed9db637898b32ba564d"
+ASSEMBLED_KERNEL_HEAD_SHA="0314f5f"
