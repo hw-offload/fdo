@@ -34,8 +34,8 @@ set -ex -o pipefail
 KSRC="${1:?KSRC required as \$1}"
 PKG_DIR="${2:?PKG_DIR required as \$2}"
 
-[ -d "$KSRC" ] || { echo "FATAL: KSRC=$KSRC does not exist"; exit 1; }
-[ -d "$PKG_DIR" ] || { echo "FATAL: PKG_DIR=$PKG_DIR does not exist"; exit 1; }
+[[ -d "$KSRC" ]] || { echo "FATAL: KSRC=$KSRC does not exist"; exit 1; }
+[[ -d "$PKG_DIR" ]] || { echo "FATAL: PKG_DIR=$PKG_DIR does not exist"; exit 1; }
 
 # PR14z2 fix #4 (v2): switch KSRC to the headers-snapshot tree if the
 # bindeb-pkg chain has wiped Module.symvers from the original kernel
@@ -69,21 +69,21 @@ SNAP_DIR="$(dirname "$KSRC")/oot-kernel-snapshot"
 # only Module.symvers.  On 2026-07-18 the bindeb-pkg chain wiped certs/ but
 # left Module.symvers intact, causing FATAL "signing_key.pem missing" because
 # the snapshot guard only triggered on Module.symvers absence.
-if [ ! -f "$KSRC/Module.symvers" ] || \
-   [ ! -x "$KSRC/scripts/sign-file" ] || \
-   [ ! -f "$KSRC/certs/signing_key.pem" ] && \
-   [ -d "$SNAP_DIR" ] && [ -e "$SNAP_DIR/.done" ]; then
+if [[ ( ! -f "$KSRC/Module.symvers" || \
+        ! -x "$KSRC/scripts/sign-file" || \
+        ! -f "$KSRC/certs/signing_key.pem" ) && \
+      -d "$SNAP_DIR" && -e "$SNAP_DIR/.done" ]]; then
     # Resolve the snapshot KSRC. Prefer the convenience symlink; fall back
     # to find under extracted/ if the symlink is missing for some reason.
-    if [ -L "$SNAP_DIR/ksrc" ] || [ -d "$SNAP_DIR/ksrc" ]; then
+    if [[ -L "$SNAP_DIR/ksrc" || -d "$SNAP_DIR/ksrc" ]]; then
         SNAP_KSRC="$(readlink -f "$SNAP_DIR/ksrc" 2>/dev/null || true)"
     else
         SNAP_KSRC="$(find "$SNAP_DIR/extracted/usr/src" -maxdepth 1 -type d -name 'linux-headers-*' 2>/dev/null | head -1)"
     fi
-    if [ -n "$SNAP_KSRC" ] && \
-       [ -f "$SNAP_KSRC/Module.symvers" ] && \
-       [ -x "$SNAP_KSRC/scripts/sign-file" ] && \
-       [ -f "$SNAP_KSRC/certs/signing_key.pem" ]; then
+    if [[ -n "$SNAP_KSRC" && \
+          -f "$SNAP_KSRC/Module.symvers" && \
+          -x "$SNAP_KSRC/scripts/sign-file" && \
+          -f "$SNAP_KSRC/certs/signing_key.pem" ]]; then
         echo "### Original \$KSRC=$KSRC missing build artefacts (post-bindeb-pkg clean)."
         echo "### Switching to snapshot KSRC: $SNAP_KSRC"
         KSRC="$SNAP_KSRC"
@@ -95,10 +95,10 @@ if [ ! -f "$KSRC/Module.symvers" ] || \
     fi
 fi
 
-[ -f "$KSRC/Module.symvers" ] || { echo "FATAL: $KSRC/Module.symvers missing — kernel not built?"; exit 1; }
-[ -x "$KSRC/scripts/sign-file" ] || { echo "FATAL: $KSRC/scripts/sign-file missing — kernel not built?"; exit 1; }
-[ -f "$KSRC/certs/signing_key.pem" ] || { echo "FATAL: $KSRC/certs/signing_key.pem missing — MODULE_SIG_KEYS broken?"; exit 1; }
-[ -f "$KSRC/certs/signing_key.x509" ] || { echo "FATAL: $KSRC/certs/signing_key.x509 missing"; exit 1; }
+[[ -f "$KSRC/Module.symvers" ]] || { echo "FATAL: $KSRC/Module.symvers missing — kernel not built?"; exit 1; }
+[[ -x "$KSRC/scripts/sign-file" ]] || { echo "FATAL: $KSRC/scripts/sign-file missing — kernel not built?"; exit 1; }
+[[ -f "$KSRC/certs/signing_key.pem" ]] || { echo "FATAL: $KSRC/certs/signing_key.pem missing — MODULE_SIG_KEYS broken?"; exit 1; }
+[[ -f "$KSRC/certs/signing_key.x509" ]] || { echo "FATAL: $KSRC/certs/signing_key.x509 missing"; exit 1; }
 
 OOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$OOT_DIR"
@@ -119,7 +119,7 @@ cd "$OOT_DIR"
 # will look for, eliminating the localversion/dirty-marker drift.
 KERNEL_DEB="$(find "$PKG_DIR" -maxdepth 1 -name 'linux-image-*-vyos_*_arm64.deb' \
     ! -name '*-dbg_*' ! -name '*-headers_*' ! -name '*-dbgsym_*' 2>/dev/null | head -1)"
-if [ -n "$KERNEL_DEB" ]; then
+if [[ -n "$KERNEL_DEB" ]]; then
     # Parse "6.18.29-vyos" from "linux-image-6.18.29-vyos_6.18.29-1_arm64.deb"
     KVER="$(basename "$KERNEL_DEB" | sed -E 's/^linux-image-(.+)_[^_]+_arm64\.deb$/\1/')"
     echo "### KVER from $(basename "$KERNEL_DEB"): $KVER"
@@ -128,11 +128,11 @@ else
     # by scripts/setlocalversion when the tree is uncommitted-dirty.
     echo "### no linux-image-*-vyos*.deb in $PKG_DIR — falling back to make kernelrelease"
     KVER="$(make -C "$KSRC" -s kernelrelease 2>/dev/null | sed 's/+$//' || true)"
-    if [ -z "$KVER" ]; then
+    if [[ -z "$KVER" ]]; then
         KVER="$(make -C "$KSRC" -s kernelversion 2>/dev/null || true)"
     fi
 fi
-[ -n "$KVER" ] || { echo "FATAL: could not resolve KVER from $PKG_DIR or $KSRC"; exit 1; }
+[[ -n "$KVER" ]] || { echo "FATAL: could not resolve KVER from $PKG_DIR or $KSRC"; exit 1; }
 
 # Sanity-check: KVER must end with "-vyos" so the produced vyos-fdo-modules
 # .deb's "Depends: linux-image-${KVER}" matches the kernel .deb that
@@ -150,10 +150,10 @@ esac
 # FDO_DRV_VERSION_STR in include/fdo_internal.h) so dpkg-deb version matches
 # what insmod will report.
 FDO_VER="$(grep -E '^MODULE_VERSION' fdo_main.c | sed -nE 's/.*"([^"]+)".*/\1/p' | head -1)"
-if [ -z "$FDO_VER" ] && [ -f include/fdo_internal.h ]; then
+if [[ -z "$FDO_VER" && -f include/fdo_internal.h ]]; then
     FDO_VER="$(grep -E '^#define[[:space:]]+FDO_DRV_VERSION_STR' include/fdo_internal.h | sed -nE 's/.*"([^"]+)".*/\1/p' | head -1)"
 fi
-[ -n "$FDO_VER" ] || FDO_VER="2.1.0"
+[[ -n "$FDO_VER" ]] || FDO_VER="2.1.0"
 
 echo "### FDO OOT module build"
 echo "###   KSRC      = $KSRC"
@@ -172,13 +172,13 @@ rm -f ./*.ko ./*.o ./*.mod ./*.mod.c ./Module.symvers ./modules.order
 # Kconfig hook for the OOT module (the in-tree Kconfig only exists inside
 # the OOT tree itself; the kernel's main config does not know about it).
 DEBUGFS_ARG=""
-[ "${KUNIT:-false}" = "true" ] && DEBUGFS_ARG="CONFIG_NET_FDO_DEBUG_FS=y"
+[[ "${KUNIT:-false}" == "true" ]] && DEBUGFS_ARG="CONFIG_NET_FDO_DEBUG_FS=y"
 make -C "$KSRC" M="$OOT_DIR" \
     CONFIG_NET_FDO=m $DEBUGFS_ARG \
     modules
 
 # Verify the produced .ko exists and is sane.
-[ -f "$OOT_DIR/fdo.ko" ] || { echo "FATAL: fdo.ko was not produced"; exit 1; }
+[[ -f "$OOT_DIR/fdo.ko" ]] || { echo "FATAL: fdo.ko was not produced"; exit 1; }
 file "$OOT_DIR/fdo.ko"
 modinfo "$OOT_DIR/fdo.ko" || true
 
@@ -189,7 +189,7 @@ modinfo "$OOT_DIR/fdo.ko" || true
 # ci-setup-kernel.sh enables it in $KUNIT builds. On a misconfigured
 # build modpost fails loudly on the unresolved kunit_* symbols, so a
 # broken kunit build cannot pass silently.
-if [ "${KUNIT:-false}" = "true" ]; then
+if [[ "${KUNIT:-false}" == "true" ]]; then
     echo "### KUnit build: compiling fdo_kunit.ko test harness"
     make -C "$KSRC" M="$OOT_DIR" \
         CONFIG_NET_FDO=m CONFIG_NET_FDO_KUNIT_TEST=m $DEBUGFS_ARG \
@@ -197,7 +197,7 @@ if [ "${KUNIT:-false}" = "true" ]; then
     # The harness is a SEPARATE module built in the tests/ subdir
     # (tests/Kbuild -> obj-m fdo_kunit.o), so it lands at
     # $OOT_DIR/tests/fdo_kunit.ko, not next to fdo.ko.
-    [ -f "$OOT_DIR/tests/fdo_kunit.ko" ] || { echo "FATAL: tests/fdo_kunit.ko was not produced"; exit 1; }
+    [[ -f "$OOT_DIR/tests/fdo_kunit.ko" ]] || { echo "FATAL: tests/fdo_kunit.ko was not produced"; exit 1; }
     file "$OOT_DIR/tests/fdo_kunit.ko"
 fi
 
@@ -208,11 +208,11 @@ if ! MODINFO="$(readelf -p .modinfo "$OOT_DIR/fdo.ko")" ||
 fi
 for fault in fault_cookie_nth fault_fe_add_tcp fault_fe_delete_tcp fault_sa_alloc_nth fault_fq_alloc_nth; do
     if grep -q "[[:space:]]parmtype=${fault}:" <<< "$MODINFO"; then
-        [ "${KUNIT:-false}" = "true" ] || {
+        [[ "${KUNIT:-false}" == "true" ]] || {
             echo "FATAL: production fdo.ko exposes $fault" >&2
             exit 1
         }
-    elif [ "${KUNIT:-false}" = "true" ]; then
+    elif [[ "${KUNIT:-false}" == "true" ]]; then
         echo "FATAL: debug fdo.ko is missing $fault" >&2
         exit 1
     fi
@@ -225,7 +225,7 @@ done
 # ${GITHUB_WORKSPACE}/ask-persistent-keys path). Image 2323 had same CN but
 # different SKIDs and failed at insmod with "Key was rejected by service".
 PERSISTENT_X509="${GITHUB_WORKSPACE:?GITHUB_WORKSPACE required}/ask-persistent-keys/signing_key.x509"
-[ -f "$PERSISTENT_X509" ] || { echo "FATAL: persistent module signing cert missing: $PERSISTENT_X509"; exit 1; }
+[[ -f "$PERSISTENT_X509" ]] || { echo "FATAL: persistent module signing cert missing: $PERSISTENT_X509"; exit 1; }
 if ! cmp -s "$PERSISTENT_X509" "$KSRC/certs/signing_key.x509"; then
     echo "FATAL: module signing cert mismatch: persistent=$PERSISTENT_X509 snapshot=$KSRC/certs/signing_key.x509"
     exit 1
@@ -237,7 +237,7 @@ echo "### Signing OOT modules with kernel's persistent signing key"
 # fdo_kunit.ko (KUnit builds only) lives in the tests/ subdir; the extra
 # glob is unmatched in production builds and the [ -f ] guard skips it.
 for ko in "$OOT_DIR"/*.ko "$OOT_DIR"/tests/*.ko; do
-    [ -f "$ko" ] || continue
+    [[ -f "$ko" ]] || continue
     "$KSRC/scripts/sign-file" sha512 \
         "$KSRC/certs/signing_key.pem" \
         "$KSRC/certs/signing_key.x509" \
@@ -270,7 +270,7 @@ mkdir -p "$STAGE/DEBIAN"
 mkdir -p "$STAGE/lib/modules/${KVER}/extra"
 
 cp "$OOT_DIR"/*.ko "$STAGE/lib/modules/${KVER}/extra/"
-if [ "${KUNIT:-false}" = "true" ]; then
+if [[ "${KUNIT:-false}" == "true" ]]; then
     cp "$OOT_DIR"/tests/fdo_kunit.ko "$STAGE/lib/modules/${KVER}/extra/"
 fi
 

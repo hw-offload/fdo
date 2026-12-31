@@ -43,7 +43,7 @@ jobs:
           dpkg-deb -c build/deb/fdo-tools_1.0.0_*.deb
       - name: Enforce clean-room, freestanding, and hygiene gates
         run: |
-          if [ -n "$(find . -not -path './.git/*' -not -path './.jj/*' -name '*.bin')" ]; then
+          if [[ -n "$(find . -not -path './.git/*' -not -path './.jj/*' -name '*.bin')" ]]; then
             echo "ERROR: binary firmware blobs are forbidden" >&2; exit 1
           fi
           if grep -rnE '#include\s*<(linux/|sys/|stdio\.h|stdlib\.h|string\.h|errno\.h)' core/; then

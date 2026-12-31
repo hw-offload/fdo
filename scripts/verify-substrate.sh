@@ -39,20 +39,20 @@ while (( $# )); do
     esac
 done
 
-if [ -z "$VERSION" ] || [ -z "$SUBSTRATE" ]; then
+if [[ -z "$VERSION" || -z "$SUBSTRATE" ]]; then
     echo "ERROR: --version and --substrate are required" >&2
     exit 2
 fi
 
 SERIES_DIR="$REPO_ROOT/linux/substrate/$SUBSTRATE"
-if [ ! -f "$SERIES_DIR/series" ]; then
+if [[ ! -f "$SERIES_DIR/series" ]]; then
     echo "ERROR: missing $SERIES_DIR/series" >&2
     exit 1
 fi
 
 ARCH="${ARCH:-arm64}"
-if [ -z "${CROSS_COMPILE+x}" ]; then
-    if [ "$(uname -m)" = "aarch64" ]; then
+if [[ -z "${CROSS_COMPILE+x}" ]]; then
+    if [[ "$(uname -m)" == "aarch64" ]]; then
         CROSS_COMPILE=""
     else
         CROSS_COMPILE="aarch64-linux-gnu-"
@@ -60,11 +60,11 @@ if [ -z "${CROSS_COMPILE+x}" ]; then
 fi
 export ARCH CROSS_COMPILE
 
-if [ -z "$WORK_DIR" ]; then
+if [[ -z "$WORK_DIR" ]]; then
     WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/fdo-verify-${VERSION}.XXXXXX")"
 fi
 cleanup() {
-    if [ "$KEEP_WORK" -eq 0 ] && [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
+    if [[ "$KEEP_WORK" -eq 0 && -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
         cd /
         rm -rf "$WORK_DIR" 2>/dev/null || true
     fi
@@ -76,10 +76,10 @@ mkdir -p "$CACHE_DIR" "$WORK_DIR"
 KDIR="$WORK_DIR/linux-$VERSION"
 
 # 1. Obtain pristine kernel source (tarball if available, else shallow git tag)
-if [ -z "$TARBALL" ] && [ -n "$SOURCE_URL" ]; then
+if [[ -z "$TARBALL" && -n "$SOURCE_URL" ]]; then
     TAR_NAME="$(basename "$SOURCE_URL")"
     TARBALL="$CACHE_DIR/$TAR_NAME"
-    if [ ! -s "$TARBALL" ]; then
+    if [[ ! -s "$TARBALL" ]]; then
         echo "=== Downloading $SOURCE_URL -> $TARBALL ==="
         curl -fSL --retry 3 --retry-delay 5 -o "${TARBALL}.tmp" "$SOURCE_URL"
         mv "${TARBALL}.tmp" "$TARBALL"
@@ -88,7 +88,7 @@ if [ -z "$TARBALL" ] && [ -n "$SOURCE_URL" ]; then
     fi
 fi
 
-if [ -n "$TARBALL" ] && [ -s "$TARBALL" ]; then
+if [[ -n "$TARBALL" && -s "$TARBALL" ]]; then
     echo "=== Extracting $TARBALL ==="
     mkdir -p "$KDIR"
     tar -xf "$TARBALL" --strip-components=1 -C "$KDIR"
@@ -100,7 +100,7 @@ fi
 
 # 2. Apply linux/substrate/<series>/series cleanly via git apply --3way
 cd "$KDIR"
-if [ ! -d .git ]; then
+if [[ ! -d .git ]]; then
     git init -q
     git config user.name "fdo-ci"
     git config user.email "fdo-ci@localhost"
@@ -192,4 +192,4 @@ for sym in $("$NM_BIN" -u "$FDO_O" | awk '{print $2}' | \
 done
 
 echo "PASS: linux-$VERSION (substrate $SUBSTRATE) checked $CHECKED DPAA/FMan/QMan/BMan/CAAM/substrate/nf_flow imports -> $MISSING missing"
-[ "$MISSING" -eq 0 ]
+[[ "$MISSING" -eq 0 ]]

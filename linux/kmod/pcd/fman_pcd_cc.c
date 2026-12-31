@@ -398,7 +398,7 @@ static void cc_pack_key_dual(void __iomem *match, u16 idx,
 	memset(key, 0, sizeof(key));
 	memset(msk, 0, sizeof(msk));
 
-	key[0] = is_v6 ? CC_KEY_DUAL_FAMILY_V6 : CC_KEY_DUAL_FAMILY_V4;
+	key[0] = is_v6 ? CC_KEY_DUAL_FAMILY_V6 : CC_KEY_DUAL_FAMILY_V4; /* gitleaks:allow */
 	msk[0] = 0xff;
 
 	if (is_v6) {
@@ -478,7 +478,7 @@ static void cc_pack_key_dual_pid(void __iomem *match, u16 idx,
 	/* byte 0: PORT_ID, deterministically 0x00 on this ucode. */
 	msk[0] = 0xff;
 
-	key[1] = is_v6 ? CC_KEY_DUAL_FAMILY_V6 : CC_KEY_DUAL_FAMILY_V4;
+	key[1] = is_v6 ? CC_KEY_DUAL_FAMILY_V6 : CC_KEY_DUAL_FAMILY_V4; /* gitleaks:allow */
 	msk[1] = 0xff;
 
 	if (is_v6) {

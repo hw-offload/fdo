@@ -32,6 +32,9 @@
 #include <linux/unaligned.h>	/* F-269: node pointers */
 #include <linux/err.h>
 #include <linux/genalloc.h>
+#if __has_include(<linux/hex.h>)
+#include <linux/hex.h>
+#endif
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/atomic.h>

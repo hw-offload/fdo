@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 if ! command -v spatch >/dev/null 2>&1; then
-    if [ "${COCCI_REQUIRED:-0}" = "1" ]; then
+    if [[ "${COCCI_REQUIRED:-0}" == "1" ]]; then
         echo "ERROR: spatch (coccinelle) is required but not installed" >&2
         exit 1
     fi
@@ -22,7 +22,7 @@ run_rule_target() {
     local target="$2"
     local out rc=0
 
-    if [ -d "$target" ]; then
+    if [[ -d "$target" ]]; then
         out="$(spatch --very-quiet --no-includes --include-headers \
             -D report --sp-file "$SCRIPT_DIR/$rule" --dir "$target")" || rc=$?
     else
@@ -30,11 +30,11 @@ run_rule_target() {
             -D report --sp-file "$SCRIPT_DIR/$rule" "$target")" || rc=$?
     fi
 
-    if [ "$rc" -ne 0 ]; then
+    if [[ "$rc" -ne 0 ]]; then
         echo "=== Coccinelle execution error in $rule on $target (rc=$rc) ===" >&2
         echo "$out" >&2
         FAIL=1
-    elif [ -n "$out" ]; then
+    elif [[ -n "$out" ]]; then
         echo "=== Coccinelle violation in $rule on $target ===" >&2
         echo "$out" >&2
         FAIL=1
@@ -54,7 +54,7 @@ self_test_rule() {
         -D report --sp-file "$SCRIPT_DIR/$rule" "$tmp")" || rc=$?
     rm -f "$tmp"
 
-    if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
+    if [[ "$rc" -ne 0 || -z "$out" ]]; then
         echo "=== Coccinelle self-test FAILED for $rule (rc=$rc, expected a detection) ===" >&2
         echo "$out" >&2
         FAIL=1
@@ -80,4 +80,4 @@ run_rule_target fdo-le-mmio.cocci "$REPO_ROOT/linux/kmod"
 run_rule_target fdo-lock-balance.cocci "$REPO_ROOT/core/src"
 run_rule_target fdo-lock-balance.cocci "$REPO_ROOT/linux/kmod"
 
-[ "$FAIL" -eq 0 ]
+[[ "$FAIL" -eq 0 ]]
