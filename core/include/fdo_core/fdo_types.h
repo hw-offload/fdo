@@ -22,6 +22,8 @@
 #define FDO_ENOSPC     (-28)
 #define FDO_ERANGE     (-34)
 #define FDO_EOPNOTSUPP (-95)
+#define FDO_ETIMEDOUT  (-110)
+#define FDO_EUCLEAN    (-117)
 
 #define FDO_LOG_ERR   3
 #define FDO_LOG_WARN  4

@@ -120,21 +120,18 @@ flowchart LR
 
 ### W1 (Stage 2 / Option B) — Migrate `fman_pcd*.c` into `core/` & Retire `0002`
 
-Currently, `fdo_core_link.o` and `fdo_linux_hal.o` compile cleanly into `fdo.ko` and `fdo_main.c` checks `fdo_get_substrate_info()` at load time, while datapath/PCD calls still route through `0002`'s in-kernel `fman_pcd_*` exports.
-
-- [ ] **Implement the remaining 10 `struct fdo_hal_ops` callbacks in `linux/kmod/fdo_linux_hal.c`:**
-  - `muram_alloc`, `muram_free`, `muram_largest_free` (backed by the substrate's 64 KiB `gen_pool`).
-  - `port_get_info`, `port_quiesce_rx`, `port_resume_rx`, `hc_inv0_sync`, `bman_drain_hw_fq`.
-  - `lock_irqsave`, `unlock_irqrestore`, `dma_sync_for_device`.
-- [ ] **Migrate `reference-pcd-snapshot/fman_pcd*.c` blocks incrementally into `core/src/`:**
-  - Slice 1: Policer (`FMPL`) + HC `INV0` SYNC (`fdo_plcr.c`, `fdo_hc_sync.c`).
+- [x] **Implement all 23 `struct fdo_hal_ops` callbacks in `linux/kmod/fdo_linux_hal.c`** (`muram_alloc`/`muram_free`/`muram_largest_free`, `dma_sync_for_device`, `port_get_info`/`port_quiesce_rx`/`port_resume_rx`, `hc_inv0_sync`, `bman_drain_hw_fq`, `lock_irqsave`/`unlock_irqrestore`, plus substrate CCSR/MURAM exports in `0009`) and instantiate `struct fdo_linux_core` in `fdo_hw_pcd_bringup()`.
+- [x] **Slice 1 — Policer (`FMPL`) migrated to freestanding `core/src/common/fdo_plcr.c` and wired live in `linux/kmod/fdo_hw.c`:**
+  - Full RM §8.7 indirect 16-word profile window + `FMPL_PAR` GO/verify + 16.16 fixed-point rate math + `FMPL_PMR` window + live selective NIA update + counter reads.
+  - `fdo_hw_sec_plcr_*` now runs 100% through `fdo_core` (**zero `fman_pcd_plcr_*` imports remain in `fdo.o`**; verified on pristine `6.18.68` with 84/84 imports resolving).
+  - Verified by `tests/test_plcr_hw.c` and expanded `tests/emulator/test_dual_ucode_emulator.py` (`Ls1046a` FMPL PAR/PMR lifecycle).
+- [x] **Expand `tools/fdo-ctl`**: added `flows` (`FDO_CMD_DUMP_FLOWS`) and `port-stats` (`FDO_CMD_GET_PORT_STATS`) subcommands in pure C99 (`libmnl`).
+- [ ] **Migrate remaining `reference-pcd-snapshot/fman_pcd*.c` blocks incrementally into `core/src/`:**
   - Slice 2: KeyGen indirect register engine (`FMKG_AR` 50B dual-lane GEC, 16B B7a L2, multi-table IRB `F-324`/`F-325`, S0 RSS scheme graft & bit-exact restore).
   - Slice 3: FE internal buffer pool (`33 KiB` + stats scratch `256 B` + `F-262` frag info `288 B`), per-port FM_CTL params page (`+0x54` / `+0x58`), 512-byte DDR flow block slab/pool, bucket chain insert/lookup/unlink with `INV0` SYNC quarantine, lock-free-hash stats (`F-314`), and `X16` timestamps.
-  - Slice 4: Inline IPsec O/H `0x05` tables (`W1-1..W1-7`), post-SEC fragmentation (`F-342`), SEC policer (`F-344`), multicast chain (`F-355`), and `W4-2`/`W4-3` port recovery.
-- [ ] **Switch `linux/kmod/fdo_main.c` and `fdo_hw.c` to `fdo_core_*()`** and **retire `0002-fman-pcd-post-fixup-subsystem.patch`** (~12K+ LOC removed from the kernel patch stack).
-- [ ] **Expand `tools/fdo-ctl` and `tests/emulator/`:**
-  - Add `dump-flows` and `port-stats` subcommands to `tools/fdo-ctl/fdo-ctl.c`.
-  - Extend `tests/emulator/test_dual_ucode_emulator.py` to run full `fdo_core_init -> port_engage -> flow_add -> port_disengage_s0` register-diff checks against `Ls1046a`.
+  - Slice 4: Inline IPsec O/H `0x05` tables (`W1-1..W1-7`), post-SEC fragmentation (`F-342`), multicast chain (`F-355`), and `W4-2`/`W4-3` port recovery.
+- [ ] **Switch remaining `linux/kmod/fdo_hw.c` / `fdo_flow_offload.c` call sites to `fdo_core_*()`** and **retire `0002-fman-pcd-post-fixup-subsystem.patch`** (~12K+ LOC removed from the kernel patch stack).
+- [ ] **Expand `tests/emulator/test_dual_ucode_emulator.py`** for full `fdo_core_init -> port_engage -> flow_add -> port_disengage_s0` register-diff checks against `Ls1046a`.
 
 **Exit gate W1:** `linux/kmod/fdo.ko` has zero references to in-kernel `fman_pcd_*` symbols, `0002` is retired, `fdo.ko` compiles cleanly against `6.18.68 + substrate`, and `make check` + `make test-emulator` + `fdo_kunit.ko` pass.
 

@@ -72,6 +72,7 @@
 #include <uapi/linux/fdo/fdo.h>	/* FDO_FAM_V4 / FDO_FAM_V6 family-mask bits */
 #include "include/fdo_internal.h"
 #include "include/fdo_fman_caps.h"      /* fman_cc_*, fman_hm_*, struct fman */
+#include "include/fdo_linux_hal.h"      /* freestanding core/ HAL bridge */
 
 /*
  * OOT re-declarations of the mainline / board-substrate EXPORT_SYMBOLs the
@@ -703,6 +704,7 @@ struct fdo_hw_port {
 struct fdo_hw_pcd {
 	struct mutex    lock;
 	struct fman     *fman;          /* shared FMan handle (fman_bind) */
+	struct fdo_linux_core *core;    /* freestanding fdo_core instance */
 	struct fdo_hw_port port[FDO_HW_MAX_PORTS];
 
 	/*
@@ -1770,6 +1772,7 @@ int fdo_hw_pcd_bringup(void)
 
 	mutex_init(&h->lock);
 	h->fman = fman;
+	h->core = fdo_linux_core_create(fman);
 	xa_init_flags(&h->flow_cookies, XA_FLAGS_ALLOC1);
 
 	/* F-113: Create kmem_cache for flow cookie entries.
@@ -1872,6 +1875,8 @@ void fdo_hw_pcd_teardown(void)
 	 * never set after C1 removed the Fork-A path. */
 
 	xa_destroy(&h->flow_cookies);
+	fdo_linux_core_destroy(h->core);
+	h->core = NULL;
 	mutex_destroy(&h->lock);
 	if (h->fman)
 		put_device(fman_get_dev(h->fman));
@@ -4770,7 +4775,7 @@ static const struct kernel_param_ops fdo_sec_rate_ops = {
 module_param_cb(sec_rate, &fdo_sec_rate_ops, &fdo_sec_rate_enable, 0644);
 MODULE_PARM_DESC(sec_rate, "Meter outbound LAN->SEC packets via packet-mode FMan policer (default 1)");
 
-static int fdo_hw_sec_plcr_counters_update_locked(struct fman_pcd *pcd,
+static int fdo_hw_sec_plcr_counters_update_locked(struct fdo_hw_pcd *h,
 						  u32 *green, u32 *yellow,
 						  u32 *red_raw)
 {
@@ -4778,10 +4783,10 @@ static int fdo_hw_sec_plcr_counters_update_locked(struct fman_pcd *pcd,
 	int rc;
 
 	lockdep_assert_held(&fdo_sec_plcr_lock);
-	if (!pcd || !READ_ONCE(fdo_sec_plcr.active))
+	if (!h || !h->core || !READ_ONCE(fdo_sec_plcr.active))
 		return -ENOENT;
-	rc = fman_pcd_plcr_read_counters(pcd, 0, fdo_sec_plcr.profile_id,
-					 &g, &y, &r);
+	rc = fdo_linux_core_plcr_read_counters(h->core, fdo_sec_plcr.profile_id,
+					       &g, &y, &r);
 	if (rc)
 		return rc;
 	fdo_sec_plcr.total_drops += (u32)(r - fdo_sec_plcr.last_red);
@@ -4798,37 +4803,24 @@ static int fdo_hw_sec_plcr_counters_update_locked(struct fman_pcd *pcd,
 static int fdo_hw_sec_plcr_install_locked(struct fdo_hw_pcd *h,
 					  u32 cir, u32 pir, u32 cbs, u32 pbs)
 {
-	struct fman_pcd_plcr_hw_profile hw = {};
-	struct fman_pcd *pcd;
 	int rc;
 
 	lockdep_assert_held(&fdo_sec_plcr_lock);
-	if (!h || !h->fman)
+	if (!h || !h->core)
 		return -ENODEV;
 	if (cir < FDO_SEC_PLCR_RATE_MIN || cir > FDO_SEC_PLCR_RATE_MAX ||
 	    pir < cir || pir > FDO_SEC_PLCR_RATE_MAX ||
 	    cbs < FDO_SEC_PLCR_BURST_MIN || cbs > FDO_SEC_PLCR_BURST_MAX ||
 	    pbs < FDO_SEC_PLCR_BURST_MIN || pbs > FDO_SEC_PLCR_BURST_MAX)
 		return -EINVAL;
-	pcd = fman_get_pcd(h->fman);
-	if (!pcd)
-		return -ENODEV;
 
 	if (READ_ONCE(fdo_sec_plcr.active))
-		(void)fdo_hw_sec_plcr_counters_update_locked(pcd, NULL, NULL, NULL);
+		(void)fdo_hw_sec_plcr_counters_update_locked(h, NULL, NULL, NULL);
 
-	hw.trtcm = true;
-	hw.color_aware = false;
-	hw.drop_yellow = false;
-	hw.pkt_mode = true;
-	hw.no_pmr = true;
-	hw.next_nia = FMAN_PCD_PLCR_POST_FE_NIA;
-	hw.cir_bps = cir;
-	hw.cbs_bytes = cbs;
-	hw.pir_bps = pir;
-	hw.pbs_bytes = pbs;
-
-	rc = fman_pcd_plcr_install(pcd, 0, fdo_sec_plcr.profile_id, &hw);
+	rc = fdo_linux_core_plcr_install(h->core, 0, fdo_sec_plcr.profile_id,
+					 cir, pir, cbs, pbs,
+					 FMAN_PCD_PLCR_POST_FE_NIA,
+					 true, false, false, true, true);
 	if (rc)
 		return rc;
 
@@ -4870,13 +4862,12 @@ int fdo_hw_sec_plcr_set(u32 cir, u32 pir, u32 cbs, u32 pbs)
 int fdo_hw_sec_plcr_get_stats(u32 *green, u32 *yellow, u32 *red, u64 *drops)
 {
 	struct fdo_hw_pcd *h = fdo_hw_pcd_get();
-	struct fman_pcd *pcd = (h && h->fman) ? fman_get_pcd(h->fman) : NULL;
 	int rc;
 
-	if (!pcd)
+	if (!h || !h->core)
 		return -ENODEV;
 	mutex_lock(&fdo_sec_plcr_lock);
-	rc = fdo_hw_sec_plcr_counters_update_locked(pcd, green, yellow, red);
+	rc = fdo_hw_sec_plcr_counters_update_locked(h, green, yellow, red);
 	if (!rc && drops)
 		*drops = fdo_sec_plcr.total_drops;
 	mutex_unlock(&fdo_sec_plcr_lock);
@@ -4915,15 +4906,14 @@ static int fdo_devlink_policer_counter_get(struct devlink *devlink,
 					   u64 *p_drops)
 {
 	struct fdo_hw_pcd *h = fdo_hw_pcd_get();
-	struct fman_pcd *pcd = (h && h->fman) ? fman_get_pcd(h->fman) : NULL;
 	int rc;
 
 	if (policer->id != FDO_SEC_PLCR_ID)
 		return -EINVAL;
-	if (!pcd)
+	if (!h || !h->core)
 		return -ENODEV;
 	mutex_lock(&fdo_sec_plcr_lock);
-	rc = fdo_hw_sec_plcr_counters_update_locked(pcd, NULL, NULL, NULL);
+	rc = fdo_hw_sec_plcr_counters_update_locked(h, NULL, NULL, NULL);
 	if (!rc)
 		*p_drops = fdo_sec_plcr.total_drops;
 	mutex_unlock(&fdo_sec_plcr_lock);
@@ -4940,7 +4930,6 @@ static void fdo_hw_sec_plcr_init(void)
 {
 	struct fdo_hw_pcd *h = fdo_hw_pcd_get();
 	struct device *fman_dev;
-	struct fman_pcd *pcd;
 	u32 cir, pir, cbs, pbs;
 #if IS_ENABLED(CONFIG_NET_DEVLINK)
 	struct devlink *dl;
@@ -4948,11 +4937,10 @@ static void fdo_hw_sec_plcr_init(void)
 	int rc;
 
 	WRITE_ONCE(fdo_sec_plcr.enabled, READ_ONCE(fdo_sec_rate_enable));
-	if (!h || !h->fman)
+	if (!h || !h->fman || !h->core)
 		return;
-	pcd = fman_get_pcd(h->fman);
 	fman_dev = fman_get_dev(h->fman);
-	if (!pcd || !fman_dev)
+	if (!fman_dev)
 		return;
 
 	cir = fdo_sec_rate_cir;
@@ -5007,7 +4995,7 @@ static void fdo_hw_sec_plcr_init(void)
 	devlink_register(dl);
 	fdo_sec_plcr.devlink = dl;
 #endif
-	fdo_pr_info("hw: SEC packet-mode policer ready (slot %u, cir=%u pir=%u pps, cbs=%u pbs=%u pkts)\n",
+	fdo_pr_info("hw: SEC packet-mode policer ready via fdo_core (slot %u, cir=%u pir=%u pps, cbs=%u pbs=%u pkts)\n",
 		    fdo_sec_plcr.profile_id, fdo_sec_plcr.cir_pps,
 		    fdo_sec_plcr.pir_pps, fdo_sec_plcr.cbs_pkts,
 		    fdo_sec_plcr.pbs_pkts);
@@ -5016,7 +5004,6 @@ static void fdo_hw_sec_plcr_init(void)
 static void fdo_hw_sec_plcr_exit(void)
 {
 	struct fdo_hw_pcd *h = fdo_hw_pcd_get();
-	struct fman_pcd *pcd = (h && h->fman) ? fman_get_pcd(h->fman) : NULL;
 
 #if IS_ENABLED(CONFIG_NET_DEVLINK)
 	if (fdo_sec_plcr.devlink) {
@@ -5033,8 +5020,10 @@ static void fdo_hw_sec_plcr_exit(void)
 	mutex_lock(&fdo_sec_plcr_lock);
 	if (READ_ONCE(fdo_sec_plcr.active)) {
 		WRITE_ONCE(fdo_sec_plcr.active, false);
-		if (pcd)
-			fman_pcd_plcr_destroy(pcd, 0, fdo_sec_plcr.profile_id);
+		if (h && h->core)
+			(void)fdo_linux_core_plcr_destroy(h->core, 0,
+							  fdo_sec_plcr.profile_id,
+							  false);
 	}
 	mutex_unlock(&fdo_sec_plcr_lock);
 }

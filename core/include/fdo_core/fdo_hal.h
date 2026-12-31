@@ -7,6 +7,13 @@
 
 #define FDO_FMAN_DMA32_LIMIT 0x100000000ULL
 
+/* Well-known HAL spinlock IDs for freestanding core/ serialization */
+#define FDO_HAL_LOCK_PLCR_HW 0U
+#define FDO_HAL_LOCK_KG_HW   1U
+#define FDO_HAL_LOCK_FE_HW   2U
+#define FDO_HAL_LOCK_MURAM   3U
+#define FDO_HAL_MAX_LOCKS    8U
+
 struct fdo_dma_buf {
 	void     *cpu_addr;
 	uint64_t  dma_addr;              /* MUST satisfy dma_addr + size <= 0x100000000ULL */

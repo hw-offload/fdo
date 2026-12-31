@@ -11,7 +11,7 @@ index a7009c9b3..c98cd1c61 100644
  #include <linux/fsl/fman_pcd.h>
  #include "fman_keygen.h"
  
-@@ -1449,6 +1451,89 @@ static int clear_iram(struct fman *fman)
+@@ -1449,6 +1451,141 @@ static int clear_iram(struct fman *fman)
  #define QE_FW_UC_COUNT_OFF	104	/* __be32 instruction word count */
  #define QE_FW_UC_CODE_OFF	108	/* __be32 code byte offset in blob */
  #define QE_FW_UC_MAJOR_OFF	112	/* u8 major, minor, revision */
@@ -25,6 +25,7 @@ index a7009c9b3..c98cd1c61 100644
 +MODULE_PARM_DESC(ucode_override,
 +		 "Optional initramfs QEF filename to override FMan IRAM microcode at boot");
 +
++static struct fman *fdo_sub_fman;
 +static struct fdo_substrate_info fdo_sub_state = {
 +	.magic              = FDO_DPAA1_SUBSTRATE_MAGIC,
 +	.version            = FDO_DPAA1_SUBSTRATE_VERSION,
@@ -89,15 +90,66 @@ index a7009c9b3..c98cd1c61 100644
 +
 +int fdo_get_substrate_info(struct fdo_substrate_info *out)
 +{
++	struct fman *fm;
++
 +	if (!out)
 +		return -EINVAL;
-+	if (smp_load_acquire(&fdo_sub_ready))
-+		*out = fdo_sub_state;
-+	else
-+		*out = fdo_sub_state;
++	(void)smp_load_acquire(&fdo_sub_ready);
++	*out = fdo_sub_state;
++	fm = READ_ONCE(fdo_sub_fman);
++	if (fm && fm->muram) {
++		size_t avail = fman_muram_avail(fm->muram);
++
++		out->muram_pcd_free_bytes = (u32)avail;
++		out->muram_pcd_largest_free = (u32)avail;
++	}
 +	return 0;
 +}
 +EXPORT_SYMBOL_GPL(fdo_get_substrate_info);
++
++void __iomem *fdo_substrate_get_ccsr_base(struct fman *fman)
++{
++	return fman ? fman->base_addr : NULL;
++}
++EXPORT_SYMBOL_GPL(fdo_substrate_get_ccsr_base);
++
++void __iomem *fdo_substrate_get_muram_base(struct fman *fman)
++{
++	if (!fman || !fman->muram)
++		return NULL;
++	return (void __iomem *)fman_muram_offset_to_vbase(fman->muram, 0);
++}
++EXPORT_SYMBOL_GPL(fdo_substrate_get_muram_base);
++
++long fdo_substrate_muram_alloc(struct fman *fman, size_t size)
++{
++	unsigned long off;
++
++	if (!fman || !fman->muram || !size)
++		return -EINVAL;
++	off = fman_muram_alloc(fman->muram, size);
++	if (IS_ERR_VALUE(off))
++		return (long)off;
++	return (long)off;
++}
++EXPORT_SYMBOL_GPL(fdo_substrate_muram_alloc);
++
++void fdo_substrate_muram_free(struct fman *fman, unsigned long offset,
++			      size_t size)
++{
++	if (!fman || !fman->muram || !size)
++		return;
++	fman_muram_free_mem(fman->muram, offset, size);
++}
++EXPORT_SYMBOL_GPL(fdo_substrate_muram_free);
++
++size_t fdo_substrate_muram_avail(struct fman *fman)
++{
++	if (!fman || !fman->muram)
++		return 0;
++	return fman_muram_avail(fman->muram);
++}
++EXPORT_SYMBOL_GPL(fdo_substrate_muram_avail);
  
  /* Upload the FMan controller (FM_CTL) microcode from the DTB into IRAM.
   *
@@ -200,7 +252,7 @@ index a7009c9b3..c98cd1c61 100644
  	for (i = 0; i < wcount; i++) {
  		u32 word = ioread32be(&iram->idata);
  
-@@ -1566,19 +1680,28 @@ static int load_fman_ctrl_code(struct fman *fman)
+@@ -1566,19 +1739,29 @@ static int load_fman_ctrl_code(struct fman *fman)
  			dev_err(fman->dev,
  				"%s: IRAM verify mismatch at word %d (read 0x%08x expect 0x%08x)\n",
  				__func__, i, word, be32_to_cpup(&code[i]));
@@ -212,6 +264,7 @@ index a7009c9b3..c98cd1c61 100644
  	iowrite32be(IRAM_READY, &iram->iready);
  	udelay(1000);
  
++	WRITE_ONCE(fdo_sub_fman, fman);
 +	fdo_sub_state.ucode_family = ucode[QE_FW_UC_MAJOR_OFF];
 +	fdo_sub_state.ucode_major  = ucode[QE_FW_UC_MAJOR_OFF + 1];
 +	fdo_sub_state.ucode_minor  = ucode[QE_FW_UC_MAJOR_OFF + 2];
@@ -233,12 +286,38 @@ index a7009c9b3..c98cd1c61 100644
  }
  
  static u32 get_exception_flag(enum fman_exceptions exception)
+diff --git a/drivers/net/ethernet/freescale/fman/fman_muram.c b/drivers/net/ethernet/freescale/fman/fman_muram.c
+index 84323b9b5..b71a20e12 100644
+--- a/drivers/net/ethernet/freescale/fman/fman_muram.c
++++ b/drivers/net/ethernet/freescale/fman/fman_muram.c
+@@ -128,3 +128,10 @@ void fman_muram_free_mem(struct muram_info *muram, unsigned long offset,
+ 
+ 	gen_pool_free(muram->pool, addr, size);
+ }
++
++size_t fman_muram_avail(struct muram_info *muram)
++{
++	if (!muram || !muram->pool)
++		return 0;
++	return gen_pool_avail(muram->pool);
++}
+diff --git a/drivers/net/ethernet/freescale/fman/fman_muram.h b/drivers/net/ethernet/freescale/fman/fman_muram.h
+index 2e946c6a2..4431886f1 100644
+--- a/drivers/net/ethernet/freescale/fman/fman_muram.h
++++ b/drivers/net/ethernet/freescale/fman/fman_muram.h
+@@ -23,4 +23,6 @@ unsigned long fman_muram_alloc(struct muram_info *muram, size_t size);
+ void fman_muram_free_mem(struct muram_info *muram, unsigned long offset,
+ 			 size_t size);
+ 
++size_t fman_muram_avail(struct muram_info *muram);
++
+ #endif /* __FM_MURAM_EXT */
 diff --git a/include/linux/fsl/fdo_substrate.h b/include/linux/fsl/fdo_substrate.h
 new file mode 100644
 index 000000000..975946793
 --- /dev/null
 +++ b/include/linux/fsl/fdo_substrate.h
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,68 @@
 +/* SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0-or-later */
 +/*
 + * DPAA1 FMan substrate ABI handshake exported to out-of-tree fdo.ko.
@@ -248,6 +327,8 @@ index 000000000..975946793
 +#define __LINUX_FSL_FDO_SUBSTRATE_H
 +
 +#include <linux/types.h>
++
++struct fman;
 +
 +#define FDO_DPAA1_SUBSTRATE_MAGIC    0x46444F31U /* "FDO1" */
 +#define FDO_DPAA1_SUBSTRATE_VERSION  1U
@@ -298,5 +379,10 @@ index 000000000..975946793
 +};
 +
 +int fdo_get_substrate_info(struct fdo_substrate_info *out);
++void __iomem *fdo_substrate_get_ccsr_base(struct fman *fman);
++void __iomem *fdo_substrate_get_muram_base(struct fman *fman);
++long fdo_substrate_muram_alloc(struct fman *fman, size_t size);
++void fdo_substrate_muram_free(struct fman *fman, unsigned long offset, size_t size);
++size_t fdo_substrate_muram_avail(struct fman *fman);
 +
 +#endif /* __LINUX_FSL_FDO_SUBSTRATE_H */
