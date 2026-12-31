@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '0 5 * * *'
+  workflow_dispatch:
 
 jobs:
   core-and-tools:
@@ -18,8 +21,11 @@ jobs:
         run: make check
       - name: Run dual-microcode emulator FFI bridge (CI-safe mode)
         run: make test-emulator
-      - name: Verify shell syntax of fdo-check
-        run: bash -n tools/fdo-check/fdo-check
+      - name: Verify shell syntax of scripts and tools
+        run: |
+          bash -n tools/fdo-check/fdo-check
+          bash -n scripts/verify-substrate.sh
+          python3 -m py_compile scripts/resolve-kernel.py
       - name: Verify Debian fdo-tools packaging
         run: |
           ./packaging/debian/build-fdo-tools-deb.sh 1.0.0 "$(dpkg --print-architecture)" build/deb
@@ -35,3 +41,42 @@ jobs:
           if grep -rnE '/home/vyos|/tmp/kilo|/mnt/builds/' --exclude-dir=.git --exclude-dir=.jj --exclude-dir=build --exclude='*.patch' --exclude='ci.yml' .; then
             echo "ERROR: local host path found" >&2; exit 1
           fi
+
+  resolve-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve live kernel.org lanes (lts-6.18, latest-stable, mainline-rc)
+        id: resolve
+        run: |
+          python3 scripts/resolve-kernel.py
+          MATRIX="$(python3 scripts/resolve-kernel.py --github-matrix)"
+          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+
+  substrate-matrix:
+    needs: [core-and-tools, resolve-matrix]
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.continue_on_error }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.resolve-matrix.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ARM64 kernel cross-compile dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu bc bison flex libssl-dev libelf-dev curl xz-utils
+      - name: Cache upstream kernel tarball (${{ matrix.version }})
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/fdo-kernels
+          key: fdo-kernel-${{ matrix.version }}
+      - name: Verify substrate ${{ matrix.substrate }} + fdo.o on Linux ${{ matrix.version }} (${{ matrix.lane }})
+        run: |
+          ./scripts/verify-substrate.sh \
+            --version "${{ matrix.version }}" \
+            --substrate "${{ matrix.substrate }}" \
+            --source-url "${{ matrix.source_url }}" \
+            --cache-dir "$HOME/.cache/fdo-kernels"
