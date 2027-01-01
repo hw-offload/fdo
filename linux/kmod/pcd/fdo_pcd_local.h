@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Redirect the 17 kernel-shimmed fman_pcd_* symbols to internal fdo_pcd_impl_*
+ * Redirect the 21 kernel-shimmed fman_pcd_* symbols to internal fdo_pcd_impl_*
  * names inside fdo.ko so fdo.ko:
  *   1. Never collides with fman_pcd_shim.c's exported symbols in fsl_dpaa_fman.
  *   2. Calls its own out-of-tree PCD runtime directly with zero kernel imports.
@@ -25,5 +25,9 @@
 #define fman_pcd_port_ensure_params_page fdo_pcd_impl_port_ensure_params_page
 #define fman_pcd_kg_port_attach_oh_cc   fdo_pcd_impl_kg_port_attach_oh_cc
 #define fman_pcd_kg_port_detach_oh_cc   fdo_pcd_impl_kg_port_detach_oh_cc
+#define fman_pcd_kg_port_attach_cc      fdo_pcd_impl_kg_port_attach_cc
+#define fman_pcd_kg_port_detach_cc      fdo_pcd_impl_kg_port_detach_cc
+#define fman_pcd_hm_install             fdo_pcd_impl_hm_install
+#define fman_pcd_hm_destroy             fdo_pcd_impl_hm_destroy
 
 #endif /* FDO_KMOD_PCD_LOCAL_H */

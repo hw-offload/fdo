@@ -2,11 +2,13 @@
 # verify-substrate.sh — Apply linux/substrate/<series>/ onto a pristine Linux
 # kernel, cross-compile all patched DPAA1/FMan/QBMan/CAAM/Netfilter/XFRM
 # subsystems + out-of-tree linux/kmod/fdo.o, and audit symbol resolution.
+# --full-module also links vmlinux and all modules, then builds fdo.ko through
+# modpost against the resulting Module.symvers (much slower).
 #
 # Usage:
 #   scripts/verify-substrate.sh --version 6.18.71 --substrate 6.18 \
 #       [--source-url https://...] [--tarball /path/to/linux.tar.xz] \
-#       [--cache-dir /path/to/cache] [--work-dir /tmp/dir]
+#       [--cache-dir /path/to/cache] [--work-dir /tmp/dir] [--full-module]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,6 +21,7 @@ TARBALL=""
 CACHE_DIR="${TMPDIR:-/tmp}/fdo-kernel-cache"
 WORK_DIR=""
 KEEP_WORK=0
+FULL_MODULE=0
 
 while (( $# )); do
     case "$1" in
@@ -28,8 +31,9 @@ while (( $# )); do
         --tarball)    TARBALL="$2"; shift 2 ;;
         --cache-dir)  CACHE_DIR="$2"; shift 2 ;;
         --work-dir)   WORK_DIR="$2"; KEEP_WORK=1; shift 2 ;;
+        --full-module) FULL_MODULE=1; shift ;;
         -h|--help)
-            sed -n '2,10p' "$0"
+            sed -n '2,11p' "$0"
             exit 0
             ;;
         *)
@@ -192,4 +196,37 @@ for sym in $("$NM_BIN" -u "$FDO_O" | awk '{print $2}' | \
 done
 
 echo "PASS: linux-$VERSION (substrate $SUBSTRATE) checked $CHECKED DPAA/FMan/QMan/BMan/CAAM/substrate/nf_flow imports -> $MISSING missing"
-[[ "$MISSING" -eq 0 ]]
+if [[ "$MISSING" -ne 0 ]]; then
+    exit 1
+fi
+
+if [[ "$FULL_MODULE" -eq 0 ]]; then
+    exit 0
+fi
+
+# 7. Link the whole kernel: vmlinux catches built-in callers of symbols that
+# only fdo.ko provides, and Module.symvers gives modpost real export data.
+echo "=== Linking vmlinux and all modules (full Module.symvers) ==="
+make ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" -j"$(nproc)" vmlinux modules >/dev/null
+echo "PASS: linux-$VERSION vmlinux links with substrate $SUBSTRATE"
+
+echo "=== Building linux/kmod/fdo.ko through modpost ==="
+MODPOST_LOG="$WORK_DIR/fdo-modpost.log"
+make -C "$KDIR" M="$WORK_DIR/fdo-src/linux/kmod" \
+    ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" CONFIG_NET_FDO=m \
+    -j"$(nproc)" modules 2>&1 | tee "$MODPOST_LOG"
+if grep -E 'modpost: .*(undefined|Module\.symvers is missing)' "$MODPOST_LOG"; then
+    echo "FAIL: modpost could not resolve fdo.ko against linux-$VERSION" >&2
+    exit 1
+fi
+
+FDO_KO="$WORK_DIR/fdo-src/linux/kmod/fdo.ko"
+KREL="$(make -s ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" kernelrelease)"
+"${CROSS_COMPILE}objcopy" -O binary --only-section=.modinfo "$FDO_KO" "$WORK_DIR/fdo.modinfo"
+MODINFO="$(tr '\0' '\n' < "$WORK_DIR/fdo.modinfo")"
+VERMAGIC="$(sed -n 's/^vermagic=//p' <<<"$MODINFO")"
+if [[ "$VERMAGIC" != "$KREL "* ]]; then
+    echo "FAIL: fdo.ko vermagic '$VERMAGIC' does not match kernel release '$KREL'" >&2
+    exit 1
+fi
+echo "PASS: fdo.ko vermagic '$VERMAGIC'; depends=$(sed -n 's/^depends=//p' <<<"$MODINFO")"

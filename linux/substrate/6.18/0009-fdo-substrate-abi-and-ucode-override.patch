@@ -477,10 +477,10 @@ index 3643af61b..4dac48dc2 100644
  #endif /* __FM_MURAM_EXT */
 diff --git a/drivers/net/ethernet/freescale/fman/fman_pcd_shim.c b/drivers/net/ethernet/freescale/fman/fman_pcd_shim.c
 new file mode 100644
-index 000000000..98bf7399c
+index 000000000..c5e6fc92a
 --- /dev/null
 +++ b/drivers/net/ethernet/freescale/fman/fman_pcd_shim.c
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,307 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Thin in-kernel FMan PCD callback shim.
@@ -735,6 +735,59 @@ index 000000000..98bf7399c
 +	up_read(&fdo_pcd_ops_sem);
 +}
 +EXPORT_SYMBOL_GPL(fman_pcd_kg_port_detach_oh_cc);
++
++int fman_pcd_kg_port_attach_cc(struct fman_pcd *pcd, u8 hw_port_id,
++			       u32 cc_group_off)
++{
++	int rc = -EOPNOTSUPP;
++
++	down_read(&fdo_pcd_ops_sem);
++	if (fdo_pcd_active_ops && fdo_pcd_active_ops->kg_port_attach_cc)
++		rc = fdo_pcd_active_ops->kg_port_attach_cc(pcd, hw_port_id,
++							   cc_group_off);
++	up_read(&fdo_pcd_ops_sem);
++	return rc;
++}
++EXPORT_SYMBOL_GPL(fman_pcd_kg_port_attach_cc);
++
++/* Idempotent: with no provider nothing can be attached. */
++int fman_pcd_kg_port_detach_cc(struct fman_pcd *pcd, u8 hw_port_id)
++{
++	int rc = 0;
++
++	down_read(&fdo_pcd_ops_sem);
++	if (fdo_pcd_active_ops && fdo_pcd_active_ops->kg_port_detach_cc)
++		rc = fdo_pcd_active_ops->kg_port_detach_cc(pcd, hw_port_id);
++	up_read(&fdo_pcd_ops_sem);
++	return rc;
++}
++EXPORT_SYMBOL_GPL(fman_pcd_kg_port_detach_cc);
++
++int fman_pcd_hm_install(struct fman_pcd *pcd, u8 port_id,
++			const struct fman_pcd_hm_hw_spec *spec, u32 *handle)
++{
++	int rc = -EOPNOTSUPP;
++
++	down_read(&fdo_pcd_ops_sem);
++	if (fdo_pcd_active_ops && fdo_pcd_active_ops->hm_install)
++		rc = fdo_pcd_active_ops->hm_install(pcd, port_id, spec, handle);
++	up_read(&fdo_pcd_ops_sem);
++	return rc;
++}
++EXPORT_SYMBOL_GPL(fman_pcd_hm_install);
++
++/* Idempotent: with no provider no node can be live. */
++int fman_pcd_hm_destroy(struct fman_pcd *pcd, u8 port_id, u32 handle)
++{
++	int rc = 0;
++
++	down_read(&fdo_pcd_ops_sem);
++	if (fdo_pcd_active_ops && fdo_pcd_active_ops->hm_destroy)
++		rc = fdo_pcd_active_ops->hm_destroy(pcd, port_id, handle);
++	up_read(&fdo_pcd_ops_sem);
++	return rc;
++}
++EXPORT_SYMBOL_GPL(fman_pcd_hm_destroy);
 diff --git a/drivers/net/ethernet/freescale/fman/fman_port.c b/drivers/net/ethernet/freescale/fman/fman_port.c
 index 696c35d05..e359489bd 100644
 --- a/drivers/net/ethernet/freescale/fman/fman_port.c
@@ -845,10 +898,10 @@ index 000000000..9198d8a8a
 +#endif /* __LINUX_FSL_FDO_SUBSTRATE_H */
 diff --git a/include/linux/fsl/fman_pcd.h b/include/linux/fsl/fman_pcd.h
 new file mode 100644
-index 000000000..354e8a855
+index 000000000..156f42d9b
 --- /dev/null
 +++ b/include/linux/fsl/fman_pcd.h
-@@ -0,0 +1,1339 @@
+@@ -0,0 +1,1345 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * include/linux/fsl/fman_pcd.h - Public API of the FMan PCD subsystem.
@@ -2182,6 +2235,12 @@ index 000000000..354e8a855
 +	int  (*kg_port_attach_oh_cc)(struct fman_pcd *pcd, u8 hw_port_id,
 +				     u32 cc_group_off, u8 *scheme_id_out);
 +	void (*kg_port_detach_oh_cc)(struct fman_pcd *pcd, u8 scheme_id);
++	int  (*kg_port_attach_cc)(struct fman_pcd *pcd, u8 hw_port_id,
++				  u32 cc_group_off);
++	int  (*kg_port_detach_cc)(struct fman_pcd *pcd, u8 hw_port_id);
++	int  (*hm_install)(struct fman_pcd *pcd, u8 port_id,
++			   const struct fman_pcd_hm_hw_spec *spec, u32 *handle);
++	int  (*hm_destroy)(struct fman_pcd *pcd, u8 port_id, u32 handle);
 +};
 +
 +int  fdo_pcd_ops_register(const struct fdo_pcd_ops *ops);

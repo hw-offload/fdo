@@ -34,6 +34,10 @@ static const struct fdo_pcd_ops fdo_kmod_pcd_ops = {
 	.port_ensure_params_page = fman_pcd_port_ensure_params_page,
 	.kg_port_attach_oh_cc   = fman_pcd_kg_port_attach_oh_cc,
 	.kg_port_detach_oh_cc   = fman_pcd_kg_port_detach_oh_cc,
+	.kg_port_attach_cc      = fman_pcd_kg_port_attach_cc,
+	.kg_port_detach_cc      = fman_pcd_kg_port_detach_cc,
+	.hm_install             = fman_pcd_hm_install,
+	.hm_destroy             = fman_pcd_hm_destroy,
 };
 
 int fdo_pcd_runtime_init(struct fman *fm)
