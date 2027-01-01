@@ -2,7 +2,7 @@
 
 **Target Repository:** `hw-offload/fdo`
 **Source Repository:** `hw-offload/vyos-ls1046a-build`
-**Extraction Baseline:** `SYNC_BASELINE` (`rolling` `496bd0b3349e`, `trixie` `64396e72dd44`, assembled `linux-6.18.68` `0314f5f` over pristine `be0b1ae`)
+**Channel Sync and Substrate Provenance:** [`SYNC_BASELINE`](../SYNC_BASELINE)
 
 This document records:
 1. The exact ownership split between `hw-offload/fdo` (DPAA1 hardware offload) and `hw-offload/vyos-ls1046a-build` (all other VyOS Frontier enhancements).
@@ -173,7 +173,8 @@ All non-FDO VyOS enhancements (VPP AF_XDP, WGFP, Tailscale/ML-KEM, PQ crypto, Su
 
 ### W4 — Shadow-Build & Cold-Boot DUT Qualification (Both Channels)
 
-- [ ] Sync any silicon commits landed on `rolling`/`trixie` since `SYNC_BASELINE` into `hw-offload/fdo`.
+- [ ] Before each shadow build, sync any FDO-owned fixes landed after the channel tips in `SYNC_BASELINE`.
+  - The current sync includes the IPv6 multicast routing table and administratively down port fixes from `rolling` `7a3a1bad` and `trixie` `d10be786`. The `rolling` Linux 6.18 software multicast timestamp fix stays in Frontier and must still be applied in its external build path.
 - [ ] Iterate in the lab with `FDO_SOURCE=external bin/dev-build.sh kernel` on cold-booted DUTs, confirming `pcd-snapshot diff` == 0 across S0 <-> S1 and coexistence with VPP AF_XDP (`S2`) and WGFP.
 - [ ] Run manual CI ISO builds with `FDO_SOURCE=external` on both `rolling` (`6.18.x`) and `trixie` (`7.4.x`), passing `bin/ci-verify-iso-manifest.py` and all 7 mandatory exact-ISO release gates (`bin/qualify-iso.py`) A/B against `FDO_SOURCE=in-tree`.
 

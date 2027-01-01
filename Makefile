@@ -36,11 +36,11 @@ UNIT_TESTS := \
 	test_ipsec_mc_hc \
 	test_telemetry
 
-.PHONY: all check check-freestanding test-unit test-asan test-coverage test-emulator cocci-check libfdo_core fdo-ctl kmod clean
+.PHONY: all check check-freestanding test-unit test-mc-intake test-asan test-coverage test-emulator cocci-check libfdo_core fdo-ctl kmod clean
 
 all: check
 
-check: check-freestanding test-unit fdo-ctl
+check: check-freestanding test-unit test-mc-intake fdo-ctl
 
 check-freestanding:
 	@tests/test_freestanding_compile.sh
@@ -57,6 +57,9 @@ test-unit:
 		$(CC) $(CFLAGS_HOST) $(CORE_INC) tests/$$t.c $(CORE_SRCS) -o tests/bin/$$t; \
 		./tests/bin/$$t; \
 	done
+
+test-mc-intake:
+	@CC="$(CC)" python3 tests/test_mc_intake.py
 
 test-asan:
 	@mkdir -p tests/bin/asan
