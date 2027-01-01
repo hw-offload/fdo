@@ -1,0 +1,12 @@
+# DPAA1 Offload Substrate Series for Linux 6.12 LTS (OpenWrt layerscape/armv8_64b)
+# Apply with: git apply --3way <patch>
+# Source baseline: pristine kernel.org linux-6.12.124, ported from linux/substrate/6.18
+0001-fman-core-port-keygen-substrate.patch
+0002-nf-flowtable-closing-state-backport.patch
+0003-qbman-pfdr-cache-clean-and-ceetm.patch
+0004-dpaa-ceetm-flavor-caps-headers.patch
+0005-dpaa-eth-offload-tx-wq6-cgr-and-hooks.patch
+0006-caam-qi-esp-sa-offload.patch
+0007-net-xfrm-and-nf-flowtable-offload.patch
+0008-nf-flow-offload-xfrm-interface.patch
+0009-fdo-substrate-abi-and-ucode-override.patch

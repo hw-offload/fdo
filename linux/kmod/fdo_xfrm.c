@@ -2937,9 +2937,28 @@ static struct notifier_block fdo_xfrm_netdev_nb = {
 	.notifier_call = fdo_xfrm_netdev_event,
 };
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 16, 0)
+/* Before Linux 6.16 the state callbacks take no device: xso.dev is the port. */
+static int fdo_xfrm_state_add_nodev(struct xfrm_state *x,
+				    struct netlink_ext_ack *extack)
+{
+	return fdo_xfrm_state_add(x->xso.dev, x, extack);
+}
+
+static void fdo_xfrm_state_delete_nodev(struct xfrm_state *x)
+{
+	fdo_xfrm_state_delete(x->xso.dev, x);
+}
+#endif
+
 static const struct xfrmdev_ops fdo_xfrmdev_ops = {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 16, 0)
+	.xdo_dev_state_add	= fdo_xfrm_state_add_nodev,
+	.xdo_dev_state_delete	= fdo_xfrm_state_delete_nodev,
+#else
 	.xdo_dev_state_add	= fdo_xfrm_state_add,
 	.xdo_dev_state_delete	= fdo_xfrm_state_delete,
+#endif
 	.xdo_dev_state_update_stats = fdo_xfrm_state_update_stats,
 	.xdo_dev_state_advance_esn = fdo_xfrm_advance_esn,
 	.xdo_dev_policy_add	= fdo_xfrm_policy_add,

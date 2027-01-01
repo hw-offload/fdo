@@ -135,7 +135,7 @@ flowchart LR
   - Fixed `F-262`/`F-344`/`F-358` `ENQUEUE_PKT` word2 (`+12`) and `PREEMPTIVE_CHECKS` (`mtu_offset`/`op_mask`) wire offsets in `fdo_210_fe_emit.c` to match proven silicon (`fman_pcd.c:3912-3924`).
   - Verified by `tests/test_ehash_lifecycle.c` and live emulated `soc.fman.muram` lifecycle tests in `tests/emulator/test_dual_ucode_emulator.py`.
 - [x] **Automated CI verification hardened:**
-  - Live `kernel.org/releases.json` daily + PR ARM64 cross-compile matrix (`lts-6.18`, `latest-stable`, auto-deduplicated `mainline-rc` canary) via `scripts/resolve-kernel.py` and `scripts/verify-substrate.sh`.
+  - Live `kernel.org/releases.json` daily + PR ARM64 cross-compile matrix (`lts-6.18`, `lts-6.12`, `latest-stable`, auto-deduplicated `mainline-rc` canary) via `scripts/resolve-kernel.py` and `scripts/verify-substrate.sh`.
   - Read-only Coccinelle (`spatch`) silicon invariant checker (`scripts/cocci/`, `make cocci-check`) with built-in negative self-tests enforcing `GFP_DMA32`, MMIO `memcpy_toio`/`memset_io` discipline, and lock/unlock return balance.
 - [x] **Slice 4A — Remaining freestanding silicon blocks migrated into `core/` (`48f14ebec318`):**
   - HC `INV0` SYNC (`core/include/fdo_core/fdo_hc.h`, `core/src/common/fdo_hc_sync.c`: `F-285` 140B `t_HcFrame` encoder/verifier + `F-293` permanent `inv0_faulted` latch).
@@ -193,7 +193,8 @@ All non-FDO VyOS enhancements (VPP AF_XDP, WGFP, Tailscale/ML-KEM, PQ crypto, Su
 
 - [ ] **Gate 0 Licensing & Provenance Sign-Off (`LICENSING.md`)**: complete copyright-holder and clean-room audit before applying dual BSD/GPL SPDX headers to `core/`, `uapi/`, and `tools/fdo-ctl/`.
 - [ ] **Dual-Microcode `106.4.18` / `108.4.9` Hardware Validation**: cold-boot DUT verification of Tier 106-A (RSS + `T-FR-X7` L4CV/hash + FMPL + CEETM), Tier 106-B (Soft Parser + masked CC ACLs), and opt-in Tier 106-C (MURAM CC+HM cache), plus boot-time volatile IRAM override.
-- [ ] **OpenWrt `6.12` LTS**: backport `linux/substrate/6.18/` to `linux/substrate/6.12/` and validate `packaging/openwrt/` in OpenWrt `layerscape/armv8_64b` SDK.
+- [x] **OpenWrt `6.12` LTS substrate**: `linux/substrate/6.18/` backported to `linux/substrate/6.12/` (same patch split, verified on `6.12.124` with `--full-module`; `lts-6.12` CI hard gate).
+- [ ] **OpenWrt `6.12` packaging**: validate `packaging/openwrt/` in the OpenWrt `layerscape/armv8_64b` SDK and on hardware.
 - [ ] **FreeBSD / OPNsense**: implement `freebsd/kmod/{fdo_freebsd_main,fdo_freebsd_pf,fdo_freebsd_rx_assist,fdo_freebsd_ctl}.c` and substrates for Path A (`freebsd-16` non-NCSW `sys/dev/dpaa`, recommended) and/or Path B (`opnsense-26.7` FreeBSD 15.1 with NCSW PCD handoff).
 
 ---

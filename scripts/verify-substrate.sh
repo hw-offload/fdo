@@ -139,6 +139,9 @@ done
 
 # 4. Build patched kernel subsystems
 echo "=== Building patched subsystems (ARCH=$ARCH CROSS_COMPILE=${CROSS_COMPILE:-native}) ==="
+# Linux 6.12 keeps the flow path lookup in nft_flow_offload.c.
+PATH_OBJ=()
+[[ -f net/netfilter/nf_flow_table_path.c ]] && PATH_OBJ=(net/netfilter/nf_flow_table_path.o)
 make ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" -j"$(nproc)" \
     drivers/net/ethernet/freescale/fman/built-in.a \
     drivers/net/ethernet/freescale/dpaa/built-in.a \
@@ -149,7 +152,7 @@ make ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" -j"$(nproc)" \
     net/netfilter/nf_flow_table_core.o \
     net/netfilter/nf_flow_table_ip.o \
     net/netfilter/nf_flow_table_offload.o \
-    net/netfilter/nf_flow_table_path.o \
+    "${PATH_OBJ[@]}" \
     net/netfilter/nft_flow_offload.o \
     net/xfrm/built-in.a
 

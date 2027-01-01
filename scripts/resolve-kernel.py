@@ -5,6 +5,8 @@ and map each target lane to the matching linux/substrate/<major>.<minor>/ series
 
 Lanes:
   - lts-6.18      (hard gate): highest longterm matching ^6.18(.y)?$
+  - lts-6.12      (hard gate): highest longterm matching ^6.12(.y)?$ (OpenWrt), only
+                               while linux/substrate/6.12/series exists
   - latest-stable (hard gate): highest non-RC stable/mainline release (tracks 7.4 -> 7.4.y -> 7.5 automatically)
   - mainline-rc   (canary):    highest overall mainline/stable (tracks 7.5-rc1 the day it lands;
                                automatically deduplicated when identical to latest-stable)
@@ -101,6 +103,19 @@ def resolve_lanes(releases, root_dir):
             "substrate": pick_substrate(best[0][:2], substrates),
             "continue_on_error": False,
         })
+
+    # 1b. lts-6.12 (OpenWrt LTS). Never borrow another series for this lane.
+    if any(mm == (6, 12) for mm, _ in substrates):
+        lts612 = [p for p in parsed if p[1] == "longterm" and p[0][:2] == (6, 12)]
+        if lts612:
+            best = max(lts612, key=lambda x: x[0])
+            lanes.append({
+                "lane": "lts-6.12",
+                "version": best[2],
+                "source_url": best[3],
+                "substrate": "6.12",
+                "continue_on_error": False,
+            })
 
     # 2. latest-stable (highest non-RC across mainline/stable; survives 7.4 -> 7.5 EOL automatically)
     non_rc = [p for p in parsed if p[1] in ("mainline", "stable") and p[0][3] is True]

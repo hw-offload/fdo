@@ -8,8 +8,18 @@
 
 #include <linux/device.h>
 #include <linux/io.h>
+#include <linux/list.h>
 #include <linux/types.h>
 #include <linux/fsl/fman_pcd.h>
+
+/* Added to <linux/list.h> in Linux 6.18. */
+#ifndef list_last_entry_or_null
+#define list_last_entry_or_null(ptr, type, member) ({ \
+	struct list_head *head__ = (ptr); \
+	struct list_head *pos__ = READ_ONCE(head__->prev); \
+	pos__ != head__ ? list_entry(pos__, type, member) : NULL; \
+})
+#endif
 
 struct fman;
 struct fman_port;

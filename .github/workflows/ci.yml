@@ -96,7 +96,7 @@ jobs:
           if [[ -n "$changes" ]]; then
             echo "full-link=true" >> "$GITHUB_OUTPUT"
           fi
-      - name: Resolve live kernel.org lanes (lts-6.18, latest-stable, mainline-rc)
+      - name: Resolve live kernel.org lanes (lts-6.18, lts-6.12, latest-stable, mainline-rc)
         id: resolve
         env:
           PR_FULL_LINK: ${{ steps.changed.outputs.full-link }}
