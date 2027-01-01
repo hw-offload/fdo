@@ -69,25 +69,25 @@ static bool parse_u32_arg(const char *s, unsigned long max_val, uint32_t *out)
 
 static void json_put_str(const char *s)
 {
-	const unsigned char *p = (const unsigned char *)(s ? s : "");
-
 	putchar('"');
-	for (; *p != '\0'; p++) {
-		unsigned char c = *p;
+	if (s) {
+		for (; *s != '\0'; s++) {
+			unsigned char c = (unsigned char)*s;
 
-		if (c == '"' || c == '\\') {
-			putchar('\\');
-			putchar((int)c);
-		} else if (c == '\n') {
-			fputs("\\n", stdout);
-		} else if (c == '\r') {
-			fputs("\\r", stdout);
-		} else if (c == '\t') {
-			fputs("\\t", stdout);
-		} else if (c < 0x20U) {
-			printf("\\u%04x", (unsigned int)c);
-		} else {
-			putchar((int)c);
+			if (c == '"' || c == '\\') {
+				putchar('\\');
+				putchar((int)c);
+			} else if (c == '\n') {
+				fputs("\\n", stdout);
+			} else if (c == '\r') {
+				fputs("\\r", stdout);
+			} else if (c == '\t') {
+				fputs("\\t", stdout);
+			} else if (c < 0x20U) {
+				printf("\\u%04x", (unsigned int)c);
+			} else {
+				putchar((int)c);
+			}
 		}
 	}
 	putchar('"');
