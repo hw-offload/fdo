@@ -73,6 +73,8 @@ FDO behavior does not change; `fdo.ko` and `fdo-check` map onto this schema with
 
 `backend` may also carry two optional objects for counters that a backend keeps globally rather than per port: `flows` (`active`, `max`) and `fallback_reasons` (the canonical reason keys below). `fdo-dpaa1` reports both there; its per-port `hw_flows_*` and fallback counters stay zero.
 
+The standalone FDO probe uses kernel engagement and the live family mask to attribute ports to FDO. It reports configured-but-unconfirmed offload as degraded rather than claiming FDO ownership. Aggregate hardware traffic counters can show that an engaged port has handled traffic, but they do not prove which features were used; feature states therefore do not become `active` from those counters alone.
+
 ## Enumerated states and fallback reasons
 
 ### Feature / port states

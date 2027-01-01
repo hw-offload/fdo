@@ -975,6 +975,7 @@ static int parse_qos_msg(const struct nlmsghdr *nlh)
 	struct genlmsghdr *genl;
 	const char *ifname = "?";
 	uint8_t kind = 0, pid = 0, act = 0, dscp = 0, red_off = 0;
+	bool red_known = false;
 	uint32_t prof = 0;
 	uint64_t g = 0, y = 0, r = 0, rd = 0;
 
@@ -1003,7 +1004,10 @@ static int parse_qos_msg(const struct nlmsghdr *nlh)
 			if (attr_ok(attr, MNL_TYPE_U8)) dscp = mnl_attr_get_u8(attr);
 			break;
 		case FDO_QOS_ATTR_RED_OFFLOADED:
-			if (attr_ok(attr, MNL_TYPE_U8)) red_off = mnl_attr_get_u8(attr);
+			if (attr_ok(attr, MNL_TYPE_U8)) {
+				red_off = mnl_attr_get_u8(attr);
+				red_known = true;
+			}
 			break;
 		case FDO_QOS_ATTR_GREEN_PACKETS:
 			if (attr_ok(attr, MNL_TYPE_U64)) g = mnl_attr_get_u64(attr);
@@ -1027,10 +1031,12 @@ static int parse_qos_msg(const struct nlmsghdr *nlh)
 		printf("{\"kind\":\"%s\",\"ifname\":", kind == 1 ? "policer" : "ceetm");
 		json_put_str(ifname);
 		printf(",\"port_id\":%u,\"profile_id\":%u,\"active\":%u,"
-		       "\"dscp_map_active\":%u,\"red_offloaded\":%u,"
-		       "\"green_packets\":%" PRIu64 ",\"yellow_packets\":%" PRIu64
+		       "\"dscp_map_active\":%u", pid, prof, act, dscp);
+		if (red_known)
+			printf(",\"red_offloaded\":%u", red_off);
+		printf(",\"green_packets\":%" PRIu64 ",\"yellow_packets\":%" PRIu64
 		       ",\"red_packets\":%" PRIu64 ",\"red_drops\":%" PRIu64 "}",
-		       pid, prof, act, dscp, red_off, g, y, r, rd);
+		       g, y, r, rd);
 		json_obj_end();
 		return MNL_CB_OK;
 	}
@@ -1040,8 +1046,12 @@ static int parse_qos_msg(const struct nlmsghdr *nlh)
 		       " yellow=%" PRIu64 " red=%" PRIu64 " drops=%" PRIu64 "\n",
 		       ifname, prof, act, g, y, r, rd);
 	} else {
-		printf("ceetm   %-12s port=0x%02x active=%u dscp_map=%u red_offload=%u\n",
-		       ifname, pid, act, dscp, red_off);
+		printf("ceetm   %-12s port=0x%02x active=%u dscp_map=%u red_offload=",
+		       ifname, pid, act, dscp);
+		if (red_known)
+			printf("%u\n", red_off);
+		else
+			puts("unknown");
 	}
 	return MNL_CB_OK;
 }

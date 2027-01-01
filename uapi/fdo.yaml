@@ -467,6 +467,7 @@ attribute-sets:
         type: u8
       - name: red-offloaded
         type: u8
+        doc: Optional RED offload status. Absent when per-qdisc state is unknown.
       - name: green-packets
         type: u64
       - name: yellow-packets

@@ -36,11 +36,23 @@ jobs:
           bash -n scripts/verify-substrate.sh
           bash -n scripts/cocci/run-cocci.sh
           shellcheck -S warning scripts/verify-substrate.sh scripts/cocci/run-cocci.sh tests/test_freestanding_compile.sh
-          python3 -m py_compile scripts/resolve-kernel.py
+          python3 -m py_compile scripts/resolve-kernel.py scripts/check-channel-drift.py \
+            tools/fdo-check/frontier_capability.py tools/fdo-check/fdo_check_capability.py \
+            tests/test_mc_intake.py tests/test_fdo_check.py
       - name: Verify Debian fdo-tools packaging
         run: |
           ./packaging/debian/build-fdo-tools-deb.sh 1.0.0 "$(dpkg --print-architecture)" build/deb
-          dpkg-deb -c build/deb/fdo-tools_1.0.0_*.deb
+          deb="$(echo build/deb/fdo-tools_1.0.0_*.deb)"
+          contents="$(dpkg-deb -c "$deb")"
+          printf '%s\n' "$contents"
+          for module in frontier_capability fdo_check_capability; do
+            if ! grep -q "/usr/lib/fdo-tools/python/${module}\.py$" <<<"$contents"; then
+              echo "ERROR: fdo-tools lacks ${module}.py" >&2; exit 1
+            fi
+          done
+          if ! dpkg-deb -f "$deb" Depends | grep -qw python3; then
+            echo "ERROR: fdo-tools ships Python tools but does not depend on python3" >&2; exit 1
+          fi
       - name: Enforce clean-room, freestanding, and hygiene gates
         run: |
           if [[ -n "$(find . -not -path './.git/*' -not -path './.jj/*' -name '*.bin')" ]]; then
@@ -53,24 +65,54 @@ jobs:
             echo "ERROR: local host path found" >&2; exit 1
           fi
 
-  resolve-matrix:
+  # A channel moving on should not block unrelated PRs; scheduled runs fail.
+  channel-drift:
     runs-on: ubuntu-latest
-    outputs:
-      matrix: ${{ steps.resolve.outputs.matrix }}
+    continue-on-error: ${{ github.event_name == 'pull_request' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Check rolling/trixie for unsynced FDO-owned changes
+        run: python3 scripts/check-channel-drift.py
+
+  resolve-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      pr-full-link: ${{ steps.changed.outputs.full-link }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Detect kernel build inputs changed by the pull request
+        id: changed
+        if: github.event_name == 'pull_request'
+        run: |
+          changes="$(git diff --name-only HEAD^1 HEAD -- \
+            core/ linux/ uapi/ scripts/fdo-ci.config scripts/verify-substrate.sh \
+            scripts/resolve-kernel.py .github/workflows/ci.yml)"
+          if [[ -n "$changes" ]]; then
+            echo "full-link=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Resolve live kernel.org lanes (lts-6.18, latest-stable, mainline-rc)
         id: resolve
+        env:
+          PR_FULL_LINK: ${{ steps.changed.outputs.full-link }}
         run: |
-          python3 scripts/resolve-kernel.py
           MATRIX="$(python3 scripts/resolve-kernel.py --github-matrix)"
+          if [[ "$PR_FULL_LINK" == true ]]; then
+            jq -e 'any(.include[]; .lane == "lts-6.18" and .continue_on_error == false)' \
+              <<<"$MATRIX" >/dev/null
+          fi
           echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
 
   substrate-matrix:
     needs: [core-and-tools, resolve-matrix]
     runs-on: ubuntu-latest
+    # Full vmlinux + modules cross-build: ~5 GB, ~7.5 min on 32 cores.
+    timeout-minutes: 150
     continue-on-error: ${{ matrix.continue_on_error }}
     strategy:
       fail-fast: false
@@ -88,10 +130,18 @@ jobs:
         with:
           path: ~/.cache/fdo-kernels
           key: fdo-kernel-${{ matrix.version }}
-      - name: Verify substrate ${{ matrix.substrate }} + fdo.o on Linux ${{ matrix.version }} (${{ matrix.lane }})
+      # Kernel-changing PRs link the LTS lane; other events link all lanes.
+      - name: Verify substrate ${{ matrix.substrate }} + fdo on Linux ${{ matrix.version }} (${{ matrix.lane }})
+        env:
+          FULL_MODULE: ${{ github.event_name != 'pull_request' || (needs.resolve-matrix.outputs.pr-full-link == 'true' && matrix.lane == 'lts-6.18') }}
         run: |
+          args=()
+          if [[ "$FULL_MODULE" == true ]]; then
+            args+=(--full-module)
+          fi
           ./scripts/verify-substrate.sh \
             --version "${{ matrix.version }}" \
             --substrate "${{ matrix.substrate }}" \
             --source-url "${{ matrix.source_url }}" \
-            --cache-dir "$HOME/.cache/fdo-kernels"
+            --cache-dir "$HOME/.cache/fdo-kernels" \
+            "${args[@]}"

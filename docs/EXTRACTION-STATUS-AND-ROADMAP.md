@@ -147,12 +147,16 @@ flowchart LR
   - Moved the PCD runtime out of the kernel patch stack into out-of-tree `linux/kmod/pcd/` (with `fman_pcd_plcr_core.c` delegating all policer ops to freestanding `core/src/common/fdo_plcr.c` and `fdo_pcd_shim_provider.c` registering `struct fdo_pcd_ops` with the thin in-kernel `fman_pcd_shim.c` in `0009`).
   - Deleted `linux/substrate/{6.18,7.4}/0002-fman-pcd-post-fixup-subsystem.patch` (~26K LOC removed across both kernel series), dropped `CONFIG_FSL_FMAN_PCD`, and removed the obsolete `reference-pcd-snapshot/` directory.
   - Hardened `scripts/verify-substrate.sh` to enforce **0 in-kernel `fman_pcd_*` imports** in `fdo.o` and 100% `__export_symbol_*` resolution across all substrate imports (verified on both `6.18` and `7.4`).
+- [x] **`vmlinux` link gap left by Slice 4B fixed:**
+  - Built-in `dpaa_fman_caps.c` still called `fman_pcd_hm_install`, `fman_pcd_hm_destroy`, `fman_pcd_kg_port_attach_cc` and `fman_pcd_kg_port_detach_cc`, which only `fdo.ko` defines, so a kernel with substrate `0009` did not link. The old check built archives and `fdo.o` only, so it missed this.
+  - The four calls now go through `struct fdo_pcd_ops` (21 ops) and the `fman_pcd_shim.c` wrappers in `0009` for `6.18` and `7.4`.
+  - `scripts/verify-substrate.sh --full-module` links `vmlinux` plus all modules, builds `fdo.ko` through modpost and checks its vermagic. CI runs it on push, schedule and manual runs. Verified on Linux `6.18.71` and `7.4`; the pre-fix `6.18` substrate fails with the four undefined references.
 - [x] **Unified OS-Neutral Observability & Instrumentation API (`docs/telemetry-api.md`):**
   - Freestanding `core/include/fdo_core/fdo_telemetry.h` + `core/src/common/fdo_telemetry.c` (`fdo_health_collect_core()`, deterministic `fdo_health_eval()` with 11 reason bits, port/QoS/QBMan telemetry structs, 100% `gcov` line coverage in `tests/test_telemetry.c`).
   - Additive UAPI (`uapi/fdo.yaml`, canonical `uapi/include/uapi/linux/fdo/fdo.h`, FreeBSD `uapi/fdo_ioctl.h`) exposing `GET_HEALTH`, `GET_HW_PORTS`, `GET_QOS_STATS`, `GET_QBMAN_STATS`, `DUMP_SAS`/`FLUSH_SAS`, runtime `FDO_CAP_*`, and `FDO_MCGRP_EVENTS` broadcasts (`READY`, `GOING_DOWN`, `PORT_ENGAGED`/`DISENGAGED`, `SA_ADDED`/`REMOVED`).
   - Pure-C99 `tools/fdo-ctl` (`--json`, `summary`, `watch [--count N]`, `health`, `hw-ports`, `qos`, `qbman`, `sas`, `flows`, `port-stats`) with zero Python dependencies.
 
-**Exit gate W1: PASSED** (`linux/kmod/fdo.o` has 0 in-kernel `fman_pcd_*` imports, `0002` is deleted from `6.18` and `7.4`, 97/97 substrate imports resolved with `KCFLAGS="-Werror"`, and `make check` + `make test-asan` + `make test-emulator` + CI matrix pass).
+**Exit gate W1: build gate passed; runtime wiring incomplete.** `0002` is deleted from `6.18` and `7.4`, `fdo.o` has 0 in-kernel `fman_pcd_*` imports, 97/97 substrate imports resolve with `KCFLAGS="-Werror"`, `vmlinux` and `fdo.ko` link on both series, and `make check` + `make test-asan` + `make test-emulator` pass. Linux still programs PCD through the legacy provider in `linux/kmod/pcd/`, and bring-up continues if the portable core fails; moving the runtime onto `core/` is still open. Nothing here has run on hardware yet.
 
 ### W2 — Add `linux/substrate/7.4/` (VyOS Frontier `trixie`)
 
@@ -174,6 +178,7 @@ All non-FDO VyOS enhancements (VPP AF_XDP, WGFP, Tailscale/ML-KEM, PQ crypto, Su
 ### W4 — Shadow-Build & Cold-Boot DUT Qualification (Both Channels)
 
 - [ ] Before each shadow build, sync any FDO-owned fixes landed after the channel tips in `SYNC_BASELINE`.
+  - `scripts/check-channel-drift.py` lists FDO-owned Frontier commits after `SYNC_BASELINE` on each channel and checks that vendored files (`tools/fdo-check/frontier_capability.py`) still match both channels byte for byte. It exits 0 when in sync, 1 on drift, 2 on error; the `channel-drift` CI job runs it.
   - The current sync includes the IPv6 multicast routing table and administratively down port fixes from `rolling` `7a3a1bad` and `trixie` `d10be786`. The `rolling` Linux 6.18 software multicast timestamp fix stays in Frontier and must still be applied in its external build path.
 - [ ] Iterate in the lab with `FDO_SOURCE=external bin/dev-build.sh kernel` on cold-booted DUTs, confirming `pcd-snapshot diff` == 0 across S0 <-> S1 and coexistence with VPP AF_XDP (`S2`) and WGFP.
 - [ ] Run manual CI ISO builds with `FDO_SOURCE=external` on both `rolling` (`6.18.x`) and `trixie` (`7.4.x`), passing `bin/ci-verify-iso-manifest.py` and all 7 mandatory exact-ISO release gates (`bin/qualify-iso.py`) A/B against `FDO_SOURCE=in-tree`.

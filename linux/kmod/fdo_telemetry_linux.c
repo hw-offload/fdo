@@ -25,7 +25,6 @@ extern size_t fdo_substrate_muram_avail(struct fman *fman);
 /* Declared in 0004 dpaa_ceetm (include/linux/fsl/dpaa_ceetm.h when built) */
 extern bool dpaa_ceetm_is_active(struct net_device *dev);
 extern bool dpaa_ceetm_dscp_map_active(struct net_device *dev);
-extern bool dpaa_ceetm_red_qdisc_offloaded(struct net_device *dev, u32 handle);
 
 /* 0001 FMan BMI stats + port helpers */
 struct fman_port_bmi_stats {
@@ -470,7 +469,6 @@ static size_t fdo_collect_qos(struct fdo_qos_row *rows, size_t max_rows)
 		row->q.ifindex         = (u32)dev->ifindex;
 		row->q.active          = dpaa_ceetm_is_active(dev) ? 1U : 0U;
 		row->q.dscp_map_active = dpaa_ceetm_dscp_map_active(dev) ? 1U : 0U;
-		row->q.red_offloaded   = dpaa_ceetm_red_qdisc_offloaded(dev, 0) ? 1U : 0U;
 		strscpy(row->ifname, dev->name, sizeof(row->ifname));
 		n++;
 	}
@@ -507,7 +505,6 @@ int fdo_telemetry_get_qos_dumpit(struct sk_buff *skb,
 		    nla_put_u32(skb, FDO_QOS_ATTR_PROFILE_ID, q->profile_id) ||
 		    nla_put_u8(skb,  FDO_QOS_ATTR_ACTIVE, q->active) ||
 		    nla_put_u8(skb,  FDO_QOS_ATTR_DSCP_MAP_ACTIVE, q->dscp_map_active) ||
-		    nla_put_u8(skb,  FDO_QOS_ATTR_RED_OFFLOADED, q->red_offloaded) ||
 		    nla_put_u64_64bit(skb, FDO_QOS_ATTR_GREEN_PACKETS, q->green_packets, FDO_QOS_ATTR_UNSPEC) ||
 		    nla_put_u64_64bit(skb, FDO_QOS_ATTR_YELLOW_PACKETS, q->yellow_packets, FDO_QOS_ATTR_UNSPEC) ||
 		    nla_put_u64_64bit(skb, FDO_QOS_ATTR_RED_PACKETS, q->red_packets, FDO_QOS_ATTR_UNSPEC) ||

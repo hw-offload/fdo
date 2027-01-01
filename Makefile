@@ -36,11 +36,11 @@ UNIT_TESTS := \
 	test_ipsec_mc_hc \
 	test_telemetry
 
-.PHONY: all check check-freestanding test-unit test-mc-intake test-asan test-coverage test-emulator cocci-check libfdo_core fdo-ctl kmod clean
+.PHONY: all check check-freestanding test-unit test-mc-intake test-fdo-check test-asan test-coverage test-emulator cocci-check libfdo_core fdo-ctl kmod clean
 
 all: check
 
-check: check-freestanding test-unit test-mc-intake fdo-ctl
+check: check-freestanding test-unit test-mc-intake test-fdo-check fdo-ctl
 
 check-freestanding:
 	@tests/test_freestanding_compile.sh
@@ -60,6 +60,12 @@ test-unit:
 
 test-mc-intake:
 	@CC="$(CC)" python3 tests/test_mc_intake.py
+
+# Exits non-zero unless the document validates against the capability contract.
+test-fdo-check:
+	@python3 tests/test_fdo_check.py
+	@bash tools/fdo-check/fdo-check --capability-json >/dev/null
+	@echo "PASS: fdo-check --capability-json (schema-valid without VyOS modules)"
 
 test-asan:
 	@mkdir -p tests/bin/asan
