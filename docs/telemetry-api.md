@@ -24,12 +24,17 @@ FDO exposes a complete, OS-neutral introspection API so any downstream OS (VyOS 
 | `dump-flows` / `get-flow` / `flush-flows` | `FDO_IOC_FLUSH_FLOWS` | `fdo-ctl flows` / `flush-flows` | Full offloaded flow table (5-tuple, NAT/PAT, HW flow ID, packets, bytes, timestamps) |
 | `dump-sas` / `flush-sas` | `FDO_IOC_FLUSH_SAS` | `fdo-ctl sas` / `flush-sas` | Live CAAM/XFRM offloaded IPsec SAs (`hw_sa_id`, `spi`, `family`, `dst`, `reqid`, `dir`, `packets`, `bytes`) |
 | `engage` / `disengage` | `FDO_IOC_ENGAGE` / `DISENGAGE` | `fdo-ctl engage` / `disengage` | Per-port S0 <-> S1 dataplane transitions |
+| *(composite)* | — | `fdo-ctl [--json] summary` | One-shot full-system snapshot (`info`, `muram`, `health`, `hw-ports`, `qos`, `qbman`, `sas`) |
+| `FDO_MCGRP_EVENTS` | — | `fdo-ctl [--json] watch [--count N]` | Live multicast event stream (`READY`, `GOING_DOWN`, `PORT_ENGAGED`/`DISENGAGED`, `SA_ADDED`/`REMOVED`, health alarms) |
+
+Every read subcommand in `fdo-ctl` supports `--json` (strict RFC 8259 JSON, or NDJSON for `watch`) with zero Python dependencies so OpenWrt `ubus`/LuCI, VyView, Prometheus collectors, and OPNsense scripts can consume hardware telemetry directly.
 
 ## Asynchronous Multicast Events (`FDO_MCGRP_EVENTS`)
 
 `fdo.ko` broadcasts `FDO_ATTR_EVENT` messages to the `events` multicast group with nanosecond timestamp, reason code, and message string on:
 - `FDO_EVENT_READY` / `FDO_EVENT_GOING_DOWN` (module lifecycle)
 - `FDO_EVENT_PORT_ENGAGED` / `FDO_EVENT_PORT_DISENGAGED` (port transitions)
+- `FDO_EVENT_SA_ADDED` / `FDO_EVENT_SA_REMOVED` (IPsec SA hardware add/delete)
 - `FDO_EVENT_UCODE_ERROR`, `FDO_EVENT_HEALTH_DEGRADED`, `FDO_EVENT_HEALTH_FAULTED` (silicon alarms)
 
 ## Deterministic Health Verdict (`fdo_health_eval()`)

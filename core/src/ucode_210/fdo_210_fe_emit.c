@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * QEF 210.10.1 FE-VM opcode chain & wire parameter emitter.
- * Byte-exact match to reference-pcd-snapshot/fman_pcd.c:3635-3910:
+ * Byte-exact match to linux/kmod/pcd/fman_pcd.c:3635-3910:
  *   - 0x05 PREEMPTIVE_CHECKS (8B) when egress_mtu != 0 (F-262)
  *   - 0x04 UPDATE_ETH_RX_STATS (4B: stats_off) + 0x11 STRIP_ETH_HDR (0B) +
  *     0x12 STRIP_ALL_VLAN_HDRS (12B) for any VLAN/PPPoE/tunnel edit (0x11 NEVER leads)

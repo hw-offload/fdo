@@ -488,13 +488,12 @@ MODULE_PARM_DESC(ipsec_vti, "With ipsec_steer: outbound flows through XFRM inter
 
 /*
  * strongSwan marks its tunnel SAs af-unspec: one SA carries IPv4 and IPv6. The
- * SEC then has to write the EtherType per packet (SEC RM 9.1.9.1), which no
- * board has proven yet. Off: such SAs are not steered inbound. Read when an SA
- * is installed.
+ * SEC then has to write the EtherType per packet (SEC RM 9.1.9.1). Off: such SAs are
+ * not steered inbound. Read when an SA is installed.
  */
-static bool fdo_ipsec_in_mixed;
+static bool fdo_ipsec_in_mixed = true;
 module_param_named(ipsec_in_mixed, fdo_ipsec_in_mixed, bool, 0444);
-MODULE_PARM_DESC(ipsec_in_mixed, "With ipsec_steer: inbound SAs for both IP versions (strongSwan) bypass the CPUs (default: false)");
+MODULE_PARM_DESC(ipsec_in_mixed, "With ipsec_steer: inbound SAs for both IP versions (strongSwan) bypass the CPUs (default: true)");
 
 /* Stays 0 if the SEC writes the EtherType. */
 static unsigned long fdo_ipsec_in_relabelled;
@@ -2556,6 +2555,10 @@ static int fdo_xfrm_state_add(struct net_device *dev, struct xfrm_state *x,
 		}
 		mutex_unlock(&fdo_xfrm_esp_lock);
 	}
+	fdo_genl_notify_event(FDO_EVENT_SA_ADDED, 0, be32_to_cpu(x->id.spi),
+			      x->xso.dir == XFRM_DEV_OFFLOAD_OUT ? 1U : 0U,
+			      x->xso.dir == XFRM_DEV_OFFLOAD_OUT ?
+			      "ipsec outbound sa added" : "ipsec inbound sa added");
 	return 0;
 }
 
@@ -2571,6 +2574,10 @@ static void fdo_xfrm_state_delete(struct net_device *dev, struct xfrm_state *x)
 	spin_lock_bh(&fdo_xfrm_lock);
 	list_del(&sa->list);
 	spin_unlock_bh(&fdo_xfrm_lock);
+	fdo_genl_notify_event(FDO_EVENT_SA_REMOVED, 0, be32_to_cpu(x->id.spi),
+			      x->xso.dir == XFRM_DEV_OFFLOAD_OUT ? 1U : 0U,
+			      x->xso.dir == XFRM_DEV_OFFLOAD_OUT ?
+			      "ipsec outbound sa removed" : "ipsec inbound sa removed");
 	queue_work(fdo_walk_wq, &sa->work);
 }
 

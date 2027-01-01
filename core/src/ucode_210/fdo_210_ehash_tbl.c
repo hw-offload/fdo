@@ -6,7 +6,7 @@
  * stats/timestamp reader.
  *
  * Strictly freestanding C99 (zero libc or OS headers). Every wire offset and
- * teardown invariant matches linux/substrate/6.18/reference-pcd-snapshot/fman_pcd.c.
+ * teardown invariant matches linux/kmod/pcd/fman_pcd.c.
  */
 #include "fdo_core/fdo_210_ehash.h"
 #include "fdo_core/fdo_crc64.h"

@@ -2,7 +2,7 @@
 
 **Target Repository:** `hw-offload/fdo`
 **Source Repository:** `hw-offload/vyos-ls1046a-build`
-**Extraction Baseline:** `SYNC_BASELINE` (`rolling` `ee960c5e`, `trixie` `791293f9`, assembled `linux-6.18.68` `0314f5f` over pristine `be0b1ae`)
+**Extraction Baseline:** `SYNC_BASELINE` (`rolling` `496bd0b3349e`, `trixie` `64396e72dd44`, assembled `linux-6.18.68` `0314f5f` over pristine `be0b1ae`)
 
 This document records:
 1. The exact ownership split between `hw-offload/fdo` (DPAA1 hardware offload) and `hw-offload/vyos-ls1046a-build` (all other VyOS Frontier enhancements).
@@ -145,8 +145,12 @@ flowchart LR
   - Verified by `tests/test_ipsec_mc_hc.c` (19 freestanding C99 units, 9/9 unit + ASan/UBSan tests) and extended `tests/emulator/test_dual_ucode_emulator.py` (HC/MC/port-`0x10` S0-diff == 0 on live `fman_emu.soc.Ls1046a`).
 - [x] **Slice 4B — `0002-fman-pcd-post-fixup-subsystem.patch` retired from both `6.18` and `7.4`:**
   - Moved the PCD runtime out of the kernel patch stack into out-of-tree `linux/kmod/pcd/` (with `fman_pcd_plcr_core.c` delegating all policer ops to freestanding `core/src/common/fdo_plcr.c` and `fdo_pcd_shim_provider.c` registering `struct fdo_pcd_ops` with the thin in-kernel `fman_pcd_shim.c` in `0009`).
-  - Deleted `linux/substrate/{6.18,7.4}/0002-fman-pcd-post-fixup-subsystem.patch` (~26K LOC removed across both kernel series) and dropped `CONFIG_FSL_FMAN_PCD`.
-  - Hardened `scripts/verify-substrate.sh` to enforce **0 in-kernel `fman_pcd_*` imports** in `fdo.o` and 100% `__export_symbol_*` resolution across all substrate imports (verified 97/97 on both `6.18` and `7.4`).
+  - Deleted `linux/substrate/{6.18,7.4}/0002-fman-pcd-post-fixup-subsystem.patch` (~26K LOC removed across both kernel series), dropped `CONFIG_FSL_FMAN_PCD`, and removed the obsolete `reference-pcd-snapshot/` directory.
+  - Hardened `scripts/verify-substrate.sh` to enforce **0 in-kernel `fman_pcd_*` imports** in `fdo.o` and 100% `__export_symbol_*` resolution across all substrate imports (verified on both `6.18` and `7.4`).
+- [x] **Unified OS-Neutral Observability & Instrumentation API (`docs/telemetry-api.md`):**
+  - Freestanding `core/include/fdo_core/fdo_telemetry.h` + `core/src/common/fdo_telemetry.c` (`fdo_health_collect_core()`, deterministic `fdo_health_eval()` with 11 reason bits, port/QoS/QBMan telemetry structs, 100% `gcov` line coverage in `tests/test_telemetry.c`).
+  - Additive UAPI (`uapi/fdo.yaml`, canonical `uapi/include/uapi/linux/fdo/fdo.h`, FreeBSD `uapi/fdo_ioctl.h`) exposing `GET_HEALTH`, `GET_HW_PORTS`, `GET_QOS_STATS`, `GET_QBMAN_STATS`, `DUMP_SAS`/`FLUSH_SAS`, runtime `FDO_CAP_*`, and `FDO_MCGRP_EVENTS` broadcasts (`READY`, `GOING_DOWN`, `PORT_ENGAGED`/`DISENGAGED`, `SA_ADDED`/`REMOVED`).
+  - Pure-C99 `tools/fdo-ctl` (`--json`, `summary`, `watch [--count N]`, `health`, `hw-ports`, `qos`, `qbman`, `sas`, `flows`, `port-stats`) with zero Python dependencies.
 
 **Exit gate W1: PASSED** (`linux/kmod/fdo.o` has 0 in-kernel `fman_pcd_*` imports, `0002` is deleted from `6.18` and `7.4`, 97/97 substrate imports resolved with `KCFLAGS="-Werror"`, and `make check` + `make test-asan` + `make test-emulator` + CI matrix pass).
 

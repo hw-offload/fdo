@@ -3,8 +3,8 @@
 #   git -C <vyos-ls1046a-build-dir> log <ROLLING_SHA>..origin/rolling -- \
 #     kernel/fdo/ kernel/common/files/drivers/net/ethernet/freescale/fman/ bin/kernel-fixups/
 SOURCE_REPO="https://github.com/hw-offload/vyos-ls1046a-build.git"
-ROLLING_SHA="e6e917659972317467835136159de7d1d81b7203"
-TRIXIE_SHA="b33a0f9c3413cdcca77ca6f535a30e4617ba6450"
+ROLLING_SHA="496bd0b3349e2f79568891edbf2e7a7b535878c2"
+TRIXIE_SHA="64396e72dd4404de46cdbf54b841c45787f944f6"
 ASSEMBLED_KERNEL_VERSION="6.18.68"
 ASSEMBLED_KERNEL_BASE_SHA="be0b1ae66581c6d04bc9ed9db637898b32ba564d"
 ASSEMBLED_KERNEL_HEAD_SHA="0314f5f"
